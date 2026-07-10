@@ -1119,3 +1119,176 @@ TEST_F(SdkTestAutoResumeTransfers, disabled_survives_fetchnodes_from_servers)
     megaApi[0]->setAutoResumeTransfers(true);
     ASSERT_EQ(API_OK, synchronousCancelTransfers(0, MegaTransfer::TYPE_UPLOAD));
 }
+
+/**
+ * @brief Temporary upload sources across teardown.
+ *
+ * A temporary upload source (isSourceTemporary = true) must survive a
+ * cache-preserving teardown so the resumed transfer can still read it, but must
+ * still be deleted on a full logout, where the transfer is not recoverable.
+ */
+class SdkTestTransferTempSource: public SdkTest
+{
+protected:
+    void SetUp() override
+    {
+        SdkTest::SetUp();
+        ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    }
+
+    // Upload a temporary source into a new folder while uploads are paused, so it is still
+    // pending at the teardown. Returns the folder and the session to resume.
+    void queueTempUpload(const char* folderName,
+                         const fs::path& path,
+                         MegaHandle& folder,
+                         std::unique_ptr<char[]>& session)
+    {
+        auto rootNode = makeUniqueFrom(megaApi[0]->getRootNode());
+        auto [errCode, handle] = createRemoteFolder(0, folderName, rootNode.get());
+        ASSERT_EQ(errCode, API_OK) << "Failed to create remote folder";
+        folder = handle;
+        auto folderNode = makeUniqueFrom(megaApi[0]->getNodeByHandle(folder));
+        ASSERT_TRUE(folderNode);
+
+        megaApi[0]->pauseTransfers(true, MegaTransfer::TYPE_UPLOAD);
+        MegaUploadOptions opts;
+        opts.mtime = MegaApi::INVALID_CUSTOM_MOD_TIME;
+        opts.isSourceTemporary = true;
+        megaApi[0]->startUpload(path.string().c_str(), folderNode.get(), nullptr, &opts, nullptr);
+        ASSERT_TRUE(waitForTransferCount(megaApi[0].get(), MegaTransfer::TYPE_UPLOAD, 1))
+            << "Upload did not appear in the queue";
+
+        session.reset(dumpSession());
+        ASSERT_TRUE(session) << "Cannot dump session";
+    }
+
+    static bool waitForDeletion(const fs::path& path)
+    {
+        return WaitFor(
+            [&path]()
+            {
+                return !fs::exists(path);
+            },
+            20000);
+    }
+
+    // The teardown clears the pause, so the resumed upload runs; once done, its source goes.
+    void expectResumedUploadCompletes(const char* session, MegaHandle folder, const fs::path& path)
+    {
+        ASSERT_TRUE(fs::exists(path)) << "Temporary upload source was deleted at the teardown";
+        ASSERT_NO_FATAL_FAILURE(resumeSession(session));
+        ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+        ASSERT_TRUE(waitForEvent(
+            [this, folder]()
+            {
+                auto node = makeUniqueFrom(megaApi[0]->getNodeByHandle(folder));
+                auto children =
+                    node ? makeUniqueFrom(megaApi[0]->getChildren(node.get())) : nullptr;
+                return children && children->size() == 1;
+            },
+            120))
+            << "Resumed temporary-source upload did not complete";
+        ASSERT_TRUE(waitForDeletion(path))
+            << "Temporary upload source was not deleted after the resumed upload finished";
+    }
+};
+
+TEST_F(SdkTestTransferTempSource, temp_source_preserved_after_local_logout)
+{
+    sdk_test::LocalTempFile localFile(fs::current_path() / "tempsource_locallogout.dat", 64);
+    MegaHandle folder = INVALID_HANDLE;
+    std::unique_ptr<char[]> session;
+    ASSERT_NO_FATAL_FAILURE(
+        queueTempUpload("TempSrcLocalLogout", localFile.getPath(), folder, session));
+
+    ASSERT_NO_FATAL_FAILURE(locallogout());
+
+    ASSERT_NO_FATAL_FAILURE(
+        expectResumedUploadCompletes(session.get(), folder, localFile.getPath()));
+}
+
+TEST_F(SdkTestTransferTempSource, temp_source_preserved_after_api_destruction)
+{
+    sdk_test::LocalTempFile localFile(fs::current_path() / "tempsource_destruction.dat", 64);
+    MegaHandle folder = INVALID_HANDLE;
+    std::unique_ptr<char[]> session;
+    ASSERT_NO_FATAL_FAILURE(
+        queueTempUpload("TempSrcDestruction", localFile.getPath(), folder, session));
+
+    // Destroy MegaApi (it keeps the cache) and create a new one on the same cache folder.
+    megaApi[0].reset();
+    ASSERT_NO_FATAL_FAILURE(configureTestInstance(0, mApi[0].email, mApi[0].pwd, false));
+
+    ASSERT_NO_FATAL_FAILURE(
+        expectResumedUploadCompletes(session.get(), folder, localFile.getPath()));
+}
+
+TEST_F(SdkTestTransferTempSource, temp_source_deleted_after_resume_by_remote_copy)
+{
+    sdk_test::LocalTempFile localFile(fs::current_path() / "tempsource_remotecopy.dat", 64);
+    MegaHandle folder = INVALID_HANDLE;
+    std::unique_ptr<char[]> session;
+    ASSERT_NO_FATAL_FAILURE(
+        queueTempUpload("TempSrcRemoteCopy", localFile.getPath(), folder, session));
+
+    // Another session uploads the same file elsewhere, so the resume copies that node instead.
+    ASSERT_NO_FATAL_FAILURE(loginSameAccountsForTest(0));
+    auto rootNode = makeUniqueFrom(megaApi[1]->getRootNode());
+    ASSERT_EQ(API_OK,
+              doStartUpload(1,
+                            nullptr,
+                            localFile.getPath().string().c_str(),
+                            rootNode.get(),
+                            nullptr,
+                            MegaApi::INVALID_CUSTOM_MOD_TIME,
+                            nullptr,
+                            false,
+                            false,
+                            nullptr));
+    ASSERT_NO_FATAL_FAILURE(locallogout());
+
+    ASSERT_NO_FATAL_FAILURE(
+        expectResumedUploadCompletes(session.get(), folder, localFile.getPath()));
+}
+
+TEST_F(SdkTestTransferTempSource, temp_source_deleted_when_resume_drops_upload)
+{
+    sdk_test::LocalTempFile localFile(fs::current_path() / "tempsource_dropped.dat", 64);
+    MegaHandle folder = INVALID_HANDLE;
+    std::unique_ptr<char[]> session;
+    ASSERT_NO_FATAL_FAILURE(
+        queueTempUpload("TempSrcDropped", localFile.getPath(), folder, session));
+
+    // The resume drops an upload whose target folder is gone.
+    auto folderNode = makeUniqueFrom(megaApi[0]->getNodeByHandle(folder));
+    ASSERT_EQ(API_OK, doDeleteNode(0, folderNode.get()));
+    ASSERT_NO_FATAL_FAILURE(locallogout());
+    const auto path = localFile.getPath();
+    ASSERT_TRUE(fs::exists(path)) << "Temporary upload source was deleted at the teardown";
+
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get()));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+    ASSERT_TRUE(waitForDeletion(path))
+        << "Temporary upload source was not deleted when the resume dropped the upload";
+}
+
+TEST_F(SdkTestTransferTempSource, temp_source_deleted_after_full_logout)
+{
+    sdk_test::LocalTempFile localFile(fs::current_path() / "tempsource_logout.dat", 64);
+    MegaHandle folder = INVALID_HANDLE;
+    std::unique_ptr<char[]> session;
+    ASSERT_NO_FATAL_FAILURE(queueTempUpload("TempSrcLogout", localFile.getPath(), folder, session));
+
+    // Resume the upload first: a resumed transfer must lose its source on a full logout too.
+    ASSERT_NO_FATAL_FAILURE(locallogout());
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get()));
+    megaApi[0]->pauseTransfers(true, MegaTransfer::TYPE_UPLOAD); // before fetchnodes resumes it
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+    ASSERT_TRUE(waitForTransferCount(megaApi[0].get(), MegaTransfer::TYPE_UPLOAD, 1))
+        << "Upload was not resumed";
+
+    ASSERT_NO_FATAL_FAILURE(logout(0, false, maxTimeout));
+
+    ASSERT_TRUE(waitForDeletion(localFile.getPath()))
+        << "Temporary upload source should be deleted on full logout";
+}

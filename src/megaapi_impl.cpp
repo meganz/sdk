@@ -10146,7 +10146,7 @@ void MegaApiImpl::abortScRequests(const error e)
 }
 
 // clears backups/requests/transfers notifying failure with EACCESS (and resets total up/down bytes)
-void MegaApiImpl::abortPendingActions(error preverror)
+void MegaApiImpl::abortPendingActions(error preverror, TransferFinishReason transferFinishReason)
 {
     if (!preverror)
     {
@@ -10191,7 +10191,9 @@ void MegaApiImpl::abortPendingActions(error preverror)
         {
             fireOnTransferStart(transfer);
             transfer->setState(MegaTransfer::STATE_FAILED);
-            fireOnTransferFinish(transfer, std::make_unique<MegaErrorPrivate>(preverror));
+            fireOnTransferFinish(transfer,
+                                 std::make_unique<MegaErrorPrivate>(preverror),
+                                 transferFinishReason);
         }
 
         // clear existing transfers
@@ -10212,7 +10214,9 @@ void MegaApiImpl::abortPendingActions(error preverror)
                 }
 
                 transfer->setState(MegaTransfer::STATE_FAILED);
-                fireOnTransferFinish(transfer, std::make_unique<MegaErrorPrivate>(preverror));
+                fireOnTransferFinish(transfer,
+                                     std::make_unique<MegaErrorPrivate>(preverror),
+                                     transferFinishReason);
             }
         }
         assert(transferMap.empty());
@@ -14866,14 +14870,17 @@ void MegaApiImpl::file_resume(string* d, direction_t* type, uint32_t dbid, FileR
 
         data.file = file;
         MegaTransferPrivate* transfer = file->getTransfer();
+        transfer->fingerprint_filetype = FILENODE; // not serialized; a cached upload is a file
         data.inboxTarget = transfer->getInboxTarget();
         std::shared_ptr<Node> parent = client->nodebyhandle(transfer->getParentHandle());
         sharedNode_vector nodes = client->mNodeManager.getNodesByFingerprint(*file);
         const char *name = transfer->getFileName();
 
-        auto removeFile = [this, &data, &transfer]()
+        auto removeFile = [this, &data, &transfer, dbid]()
         {
             TransferDbCommitter committer(client->tctable);
+            data.file->dbid = dbid;
+            client->filecachedel(data.file, &committer); // also deletes a temporary source
             delete data.file;
             delete transfer; // committer needed here
             // Stored to clean the Transfer
@@ -17054,7 +17061,13 @@ void MegaApiImpl::logout_result(error e, MegaRequestPrivate* request)
         requestMap.erase(request->getTag());
 
         error preverror = (error)request->getParamType();
-        abortPendingActions(preverror);
+        // A cache-preserving local logout keeps unfinished transfers for resume; a full or forced
+        // (ESID / BLOCKED) logout discards them.
+        const TransferFinishReason reason =
+            (!request->getFlag() && preverror != API_ESID && preverror != API_EBLOCKED) ?
+                TransferFinishReason::TeardownPreserving :
+                TransferFinishReason::TeardownWiping;
+        abortPendingActions(preverror, reason);
 
         waitingRequest = RETRY_NONE;
 
@@ -18898,7 +18911,9 @@ void MegaApiImpl::fireOnTransferStart(MegaTransferPrivate *transfer)
     }
 }
 
-void MegaApiImpl::fireOnTransferFinish(MegaTransferPrivate *transfer, unique_ptr<MegaErrorPrivate> e)
+void MegaApiImpl::fireOnTransferFinish(MegaTransferPrivate* transfer,
+                                       unique_ptr<MegaErrorPrivate> e,
+                                       TransferFinishReason reason)
 {
     assert(threadId == std::this_thread::get_id());
     transfer->setNotificationNumber(++notificationNumber);
@@ -18926,8 +18941,12 @@ void MegaApiImpl::fireOnTransferFinish(MegaTransferPrivate *transfer, unique_ptr
         LOG_info << "Transfer (" << transfer->getTransferString() << ") finished. File: " << transfer->getFileName();
     }
 
-    if (transfer->getType() == MegaTransfer::TYPE_UPLOAD && transfer->isSourceFileTemporary() &&
-        transfer->fingerprint_filetype == FILENODE && transfer->getPath() &&
+    // Keep the temporary upload source while the transfer is kept in the cache for resume.
+    const bool keptForResume =
+        reason == TransferFinishReason::TeardownPreserving && transfer->getUniqueId() != 0;
+    if (!keptForResume && transfer->getType() == MegaTransfer::TYPE_UPLOAD &&
+        transfer->isSourceFileTemporary() && transfer->fingerprint_filetype == FILENODE &&
+        transfer->getPath() &&
         (transfer->getState() == MegaTransfer::STATE_COMPLETED ||
          transfer->getState() == MegaTransfer::STATE_CANCELLED ||
          transfer->getState() == MegaTransfer::STATE_FAILED))
@@ -22007,7 +22026,9 @@ void MegaApiImpl::sendPendingRequests()
             ftpServerStop();
             g.lock();
 #endif
-            abortPendingActions();
+            // TYPE_DELETE tears down this MegaApiImpl (and its MegaClient) but keeps the
+            // cache, so unfinished uploads resume next run. Keep their temporary sources.
+            abortPendingActions(API_OK, TransferFinishReason::TeardownPreserving);
             threadExit = 1;
             break;
         }
