@@ -10080,12 +10080,15 @@ bool MegaApiImpl::isScheduleNotifiable(MegaPushNotificationSettingsPrivate* push
         return true;
     }
 
+    // getGlobalScheduleTimezone() returns an owned copy; hold it once so it's freed.
+    std::unique_ptr<const char[]> scheduleTz(pushSettings->getGlobalScheduleTimezone());
+
     // find the configured timezone for notification's schedule and get the corresponding offset based on UTC
     int offsetTz = 0;
     bool tzFound = false;
     for (int i = 0; i < mTimezones->getNumTimeZones(); i++)
     {
-        if (strcmp(pushSettings->getGlobalScheduleTimezone(), mTimezones->getTimeZone(i)) == 0)
+        if (strcmp(scheduleTz.get(), mTimezones->getTimeZone(i)) == 0)
         {
             offsetTz = mTimezones->getTimeOffset(i);
             tzFound = true;
@@ -10095,7 +10098,7 @@ bool MegaApiImpl::isScheduleNotifiable(MegaPushNotificationSettingsPrivate* push
 
     if (!tzFound)
     {
-        LOG_err << "Timezone not found: " << pushSettings->getGlobalScheduleTimezone();
+        LOG_err << "Timezone not found: " << scheduleTz.get();
         assert(false);
         return true;    // better to generate the notification, in this case
     }
