@@ -1,5 +1,5 @@
 find_package(Java REQUIRED)
-find_package(SWIG REQUIRED)
+find_package(SWIG 4.0 REQUIRED) # 4.x to support the -doxygen option
 include(UseSWIG)
 
 # Set the output directory for generated Java files
@@ -28,7 +28,13 @@ if(ENABLE_LOG_PERFORMANCE)
     list(APPEND ADDITIONAL_SDK_SWIG_DEFINES -DENABLE_LOG_PERFORMANCE)
 endif()
 
-set(CMAKE_SWIG_FLAGS -c++ -package "nz.mega.sdk" ${ADDITIONAL_SDK_SWIG_DEFINES} -I${CMAKE_CURRENT_LIST_DIR}/../../include)
+set(CMAKE_SWIG_FLAGS
+    -c++
+    -doxygen
+    -package "nz.mega.sdk"
+    ${ADDITIONAL_SDK_SWIG_DEFINES}
+    -I${CMAKE_CURRENT_LIST_DIR}/../../include
+)
 
 set(SDKLIB_ANDROID_LIBRARY_TYPE USE_BUILD_SHARED_LIBS)
 if(ENABLE_SDKLIB_ANDROID_DYNAMIC_LIBRARY)
