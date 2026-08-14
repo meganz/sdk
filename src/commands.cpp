@@ -13544,7 +13544,8 @@ CommandDiscountCodeGetInfo::CommandDiscountCodeGetInfo(MegaClient* client,
 {
     assert(completion);
     cmd("dci");
-    arg("dc", discountCode.c_str());
+    // caller-supplied text, so escape it to keep it from breaking the batch
+    jsonWriter.arg_stringWithEscapes("dc", discountCode);
     // [TODO]: For now this will be always true, but in case we want to send false, we may need to
     // start parsing some fields that will only be received in case extra is false.
     arg("extra", 1); // request extended info

@@ -853,4 +853,26 @@ TEST(Commands, CommandGetS4TransferUsage_sendsOnlyGivenArguments)
     EXPECT_EQ(std::string::npos, noneJson.find("\"ou\""));
 }
 
+TEST(Commands, CommandDiscountCodeGetInfo_escapesTheCode)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    const auto noop = [](const Error&, DiscountCodeInfoExtended&&) {};
+
+    // An attempt to inject a second command, and characters that break a raw JSON string
+    const std::pair<std::string, std::string> codes[] = {
+        {R"(X"},{"a":"uq","x":")", R"(X\"},{\"a\":\"uq\",\"x\":\")"},
+        {R"(a"b)", R"(a\"b)"},
+        {R"(a\b)", R"(a\\b)"},
+        {"a\nb", R"(a\nb)"},
+        {"a\x01z", R"(a\u0001z)"},
+    };
+    for (const auto& [code, escaped]: codes)
+    {
+        CommandDiscountCodeGetInfo command(client.get(), code, noop);
+        EXPECT_EQ(R"("a":"dci","dc":")" + escaped + R"(","extra":1)",
+                  std::string(command.getJSON(client.get())));
+    }
+}
+
 } // anonymous
