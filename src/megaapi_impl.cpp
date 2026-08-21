@@ -39919,6 +39919,12 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
         }
     }
 
+    // The node name check below is a convenience and consistency check, not a security control.
+    // When restricted mode is not TCP_SERVER_ALLOW_ALL, access is authorised earlier by validating
+    // the per-link token against the requested handle.
+    // The name is used only to return a helpful 404 for mismatches and to locate sibling subtitle
+    // files. The subtitles branch and the root path branch deliberately bypass an exact match, so
+    // no security decision must ever depend on the name matching the served node.
     if (node && httpctx->nodename != node->getName())
     {
         if (parser->method == HTTP_PROPFIND)

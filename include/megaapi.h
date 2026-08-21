@@ -23599,6 +23599,12 @@ class MegaApi
          * specified by the API and may include opaque identifiers required for access control.
          * Use the returned URL as-is. Do not parse it or build local links manually.
          *
+         * The trailing <NodeName> segment is not a security control. When the restricted mode is
+         * not HTTP_SERVER_ALLOW_ALL, access is enforced by the opaque <unique-path> prefix, which
+         * includes the per-link token. The node name is included for player compatibility and
+         * readability. Knowing or guessing a node name grants no access on its own, and a request
+         * is not authorised on the basis of the name matching the served node.
+         *
          * The HTTP proxy server must be running before using this function, otherwise
          * it will return NULL.
          *
@@ -23951,6 +23957,12 @@ class MegaApi
          * configured when the server was started. The <unique-path> prefix is not specified by the
          * API and may include opaque identifiers required for access control. Use the returned URL
          * as-is. Do not parse it or build local links manually.
+         *
+         * The trailing <NodeName> segment is not a security control. When the restricted mode is
+         * not TCP_SERVER_ALLOW_ALL, access is enforced by the opaque <unique-path> prefix, which
+         * includes the per-link token. The node name is included for player compatibility and
+         * readability. Knowing or guessing a node name grants no access on its own, and a request
+         * is not authorised on the basis of the name matching the served node.
          *
          * The FTP server must be running before using this function, otherwise
          * it will return NULL.
