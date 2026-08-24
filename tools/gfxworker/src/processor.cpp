@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iterator>
 #include <numeric>
 
@@ -122,37 +123,49 @@ bool RequestProcessor::process(std::unique_ptr<IEndpoint> endpoint)
     std::shared_ptr<IEndpoint> sharedEndpoint = std::move(endpoint);
 
     mThreadPool.push(
-        [sharedEndpoint, command, this]() {
+        [sharedEndpoint, command, this]()
+        {
             switch (command->type())
             {
-            case CommandType::HELLO:
-            {
-                processHello(sharedEndpoint.get());
-                break;
-            }
-            case CommandType::SHUTDOWN:
-            {
-                processShutDown(sharedEndpoint.get());
-                break;
-            }
-            case CommandType::NEW_GFX:
-            {
-                processGfx(sharedEndpoint.get(), dynamic_cast<CommandNewGfx*>(command.get()));
-                break;
-            }
-            case CommandType::SUPPORT_FORMATS:
-            {
-                processSupportFormats(sharedEndpoint.get());
-                break;
-            }
-            case CommandType::MEDIA_INFO:
-            {
-                processMediaInfo(sharedEndpoint.get(),
-                                 dynamic_cast<CommandMediaInfo*>(command.get()));
-                break;
-            }
-            default:
-                break;
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                case CommandType::ABORT:
+                {
+                    LOG_warn << "Received ABORT command, aborting the process";
+                    // flush() only wakes the writer thread. flushAndClose() waits so this line
+                    // reaches disk before abort().
+                    MegaFileLogger::get().flushAndClose();
+                    std::abort();
+                    break;
+                }
+#endif
+                case CommandType::HELLO:
+                {
+                    processHello(sharedEndpoint.get());
+                    break;
+                }
+                case CommandType::SHUTDOWN:
+                {
+                    processShutDown(sharedEndpoint.get());
+                    break;
+                }
+                case CommandType::NEW_GFX:
+                {
+                    processGfx(sharedEndpoint.get(), dynamic_cast<CommandNewGfx*>(command.get()));
+                    break;
+                }
+                case CommandType::SUPPORT_FORMATS:
+                {
+                    processSupportFormats(sharedEndpoint.get());
+                    break;
+                }
+                case CommandType::MEDIA_INFO:
+                {
+                    processMediaInfo(sharedEndpoint.get(),
+                                     dynamic_cast<CommandMediaInfo*>(command.get()));
+                    break;
+                }
+                default:
+                    break;
             }
         });
 

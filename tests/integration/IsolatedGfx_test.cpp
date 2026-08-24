@@ -1,8 +1,14 @@
 #include "integration/integration_test_utils.h"
+#include "mega/gfx/isolatedprocess.h"
+#include "mega/gfx/worker/client.h"
 #include "sdk_test_utils.h"
 #include "SdkTest_test.h"
 
+#include <chrono>
 #include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace
 {
@@ -366,3 +372,74 @@ TEST_F(SdkTestIsolatedGfx, MetaDataIsRemoved)
 
     LOG_info << "___TEST MetaDataIsRemoved end___";
 }
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+/*
+ * The worker is asked to crash on purpose with a test-only command. A crash used
+ * to be produced only by feeding a malformed image that hit a bug, which is a
+ * fragile approach because fixing the bug removes the crash. The explicit command
+ * is deterministic and does not rely on any bug.
+ *
+ * Genuineness of the test relies on the automatic restart. Without it the second
+ * processing never succeeds because the worker stays dead.
+ */
+TEST(SdkTestIsolatedGfxRestart, WorkerIsRespawnedAfterCrash)
+{
+    using ::mega::GfxDimension;
+    using ::mega::GfxIsolatedProcess;
+    using ::mega::gfx::GfxClient;
+
+#ifdef _WIN32
+    const std::string workerName{"gfxworker.exe"};
+#else
+    const std::string workerName{"gfxworker"};
+#endif
+
+    const std::string endpointName{"gfx_restart_test_" + std::to_string(::mega::getCurrentPid())};
+    const auto executable = (sdk_test::getTestDataDir() / workerName).string();
+    ASSERT_TRUE(fs::exists(executable)) << "gfxworker executable not found: " << executable;
+
+    // A valid image whose successful processing is used as the liveness probe
+    const fs::path image = fs::absolute(fs::path{"gfx_restart_logo.png"});
+    ASSERT_TRUE(getFileFromArtifactory("test-data/logo.png", image));
+
+    const std::vector<GfxDimension> dimensions{
+        {200, 0}, // thumbnail
+        {1000, 1000} // preview
+    };
+
+    // The worker must eventually process the image. It is retried a bounded number of
+    // times to bridge the gap while the worker is starting up or restarting after a crash.
+    // A healthy worker succeeds within the first attempts, a worker that is never restarted
+    // exhausts the attempts and makes the caller fail
+    const auto processesEventually = [&]() -> bool
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            std::vector<std::string> images;
+            if (GfxClient::create(endpointName).runGfxTask(image.string(), dimensions, images) &&
+                images.size() == dimensions.size() && !images[0].empty() && !images[1].empty())
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        }
+        return false;
+    };
+
+    // Starting the isolated process spawns the worker, keeps it alive and restarts it
+    // automatically whenever it exits or crashes
+    GfxIsolatedProcess process{
+        GfxIsolatedProcess::Params{endpointName, executable, std::chrono::seconds{9}}};
+
+    // The worker is up and serving
+    ASSERT_TRUE(processesEventually()) << "worker did not come up";
+
+    // Crash the worker on purpose. runAbort() returns only after the old worker has exited,
+    // so the next probe can't be answered by it while it is still finishing.
+    ASSERT_TRUE(GfxClient::create(endpointName).runAbort()) << "worker did not exit after abort";
+
+    // It must be respawned and serve again
+    ASSERT_TRUE(processesEventually()) << "worker was not respawned after the crash";
+}
+#endif
