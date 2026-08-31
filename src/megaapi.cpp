@@ -4499,6 +4499,79 @@ void MegaApi::clearRecentActionHistory(MegaTimeStamp until, MegaRequestListener*
     pImpl->clearRecentActionHistory(until, listener);
 }
 
+void MegaApi::pinNode(MegaHandle nodeHandle, MegaRequestListener* listener)
+{
+    pImpl->pinNode(nodeHandle, listener);
+}
+
+void MegaApi::unpinNode(MegaHandle nodeHandle, MegaRequestListener* listener)
+{
+    pImpl->unpinNode(nodeHandle, listener);
+}
+
+void MegaApi::resetPinnedItems(const MegaHandleList* orderedHandles, MegaRequestListener* listener)
+{
+    pImpl->resetPinnedItems(orderedHandles, listener);
+}
+
+MegaPinnedItemList* MegaApi::getPinnedItems()
+{
+    return pImpl->getPinnedItems();
+}
+
+int MegaApi::getMaxPinnedItems()
+{
+    return MegaApiImpl::getMaxPinnedItems();
+}
+
+MegaPinnedItem::MegaPinnedItem() {}
+
+MegaPinnedItem::~MegaPinnedItem() {}
+
+MegaPinnedItem* MegaPinnedItem::copy() const
+{
+    return nullptr;
+}
+
+MegaHandle MegaPinnedItem::getNodeHandle() const
+{
+    return INVALID_HANDLE;
+}
+
+int64_t MegaPinnedItem::getTimestamp() const
+{
+    return 0;
+}
+
+int MegaPinnedItem::getPosition() const
+{
+    return 0;
+}
+
+bool MegaPinnedItem::isAccessible() const
+{
+    return false;
+}
+
+MegaPinnedItemList::MegaPinnedItemList() {}
+
+MegaPinnedItemList::~MegaPinnedItemList() {}
+
+const MegaPinnedItem* MegaPinnedItemList::get(unsigned int) const
+{
+    return nullptr;
+}
+
+unsigned int MegaPinnedItemList::size() const
+{
+    return 0;
+}
+
+MegaPinnedItemList* MegaPinnedItemList::copy() const
+{
+    return nullptr;
+}
+
 bool MegaApi::processMegaTree(MegaNode* n, MegaTreeProcessor* processor, bool recursive)
 {
     return pImpl->processMegaTree(n, processor, recursive);

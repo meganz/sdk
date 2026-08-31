@@ -36,6 +36,7 @@
 #include "name_collision.h"
 #include "nodemanager.h"
 #include "pendingcontactrequest.h"
+#include "pinned_items.h"
 #include "pubkeyaction.h"
 #include "pwm_file_parser.h"
 #include "request.h"
@@ -3055,6 +3056,12 @@ public:
     // Pending contact keys during initialization
     std::map<attr_t, set<handle>> mPendingContactKeys;
 
+    // Nodes the user pinned, decoded lazily from the *!pin user attribute. Null while the value is
+    // unavailable -- never fetched, expired by a change elsewhere, or unable to decode. An empty
+    // result is a settled "nothing is pinned", also returned without an own user or on a
+    // non-default client.
+    const PinnedItems* pinnedItems();
+
     // invalidate received keys (when fail to load)
     void clearKeys();
 
@@ -3952,6 +3959,8 @@ public:
 #endif
 
 private:
+    PinnedItems mPinnedItems;
+
 #ifdef ENABLE_SYNC
 
     using GetJSCDataCallback = std::function<void(JSCData, Error)>;

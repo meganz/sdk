@@ -97,6 +97,7 @@ struct MEGA_API User : public Cacheable
         bool lastActionedBanner : 1; // ID of last actioner banner
         bool enableTestSurveys: 1; // list of handles for enabled test surveys
         bool recentClearTimestamp: 1; // timestamp of clearing recent action history
+        bool pinnedItems: 1; // nodes the user pinned, and the order they chose
     } changed;
 
     // user's public key

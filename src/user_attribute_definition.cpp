@@ -127,6 +127,7 @@ const unordered_map<attr_t, const UserAttributeDefinition>&
         {ATTR_DEV_OPT, {"^!devopt", "DEV_OPT"}},
         {ATTR_RECENT_CLEAR_TIMESTAMP, {"*!rcts", "RECENT_CLEAR_TIMESTAMP", DISABLE_VERSIONING}},
         {ATTR_LAST_PURGE_ACKNOWLEDGED, {"^!lpack", "LAST_PURGE_ACKNOWLEDGED", DISABLE_VERSIONING}},
+        {ATTR_PINNED_ITEMS, {"*!pin", "PINNED_ITEMS"}},
     };
 
     return defs;

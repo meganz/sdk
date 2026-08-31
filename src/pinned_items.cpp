@@ -1,0 +1,383 @@
+/**
+ * @file pinned_items.cpp
+ * @brief Ordered in-memory view of the pinned items user attribute (*!pin)
+ *
+ * (c) 2013-2026 by Mega Limited, Auckland, New Zealand
+ *
+ * This file is part of the MEGA SDK - Client Access Engine.
+ *
+ * Applications using the MEGA API must present a valid application key
+ * and comply with the the rules set forth in the Terms of Service.
+ *
+ * The MEGA SDK is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * @copyright Simplified (2-clause) BSD License.
+ *
+ * You should have received a copy of the license along with this
+ * program.
+ */
+
+#include "mega/pinned_items.h"
+
+#include "mega/base64.h"
+#include "mega/logging.h"
+#include "mega/megaclient.h"
+#include "mega/tlv.h"
+#include "mega/utils.h"
+
+#include <algorithm>
+#include <tuple>
+
+namespace mega
+{
+
+// Here rather than in the header, which cannot include megaclient.h: that header includes this
+// one. This is what keeps the literal in PinnedItems::KEY_LENGTH honest.
+static_assert(PinnedItems::KEY_LENGTH == Base64Str<MegaClient::NODEHANDLE>::STRLEN,
+              "Record keys must be Base64-encoded node handles");
+
+namespace
+{
+
+// This attribute is shared between clients running on different platforms, so multi-byte fields
+// are stored little-endian rather than in host order.
+std::string toLittleEndian(uint64_t value, size_t width)
+{
+    std::string out(width, '\0');
+    for (size_t i = 0; i < width; ++i)
+    {
+        out[i] = static_cast<char>((value >> (8 * i)) & 0xFF);
+    }
+    return out;
+}
+
+// Reads a field of exactly `width` bytes. Any other size means the record was not written by a
+// client that agrees with us on the format, so it is rejected rather than guessed.
+bool fromLittleEndian(const string_map& records, const char* tag, size_t width, uint64_t& value)
+{
+    const auto it = records.find(tag);
+    if (it == records.end() || it->second.size() != width)
+    {
+        return false;
+    }
+
+    value = 0;
+    for (size_t i = 0; i < width; ++i)
+    {
+        value |= static_cast<uint64_t>(static_cast<unsigned char>(it->second[i])) << (8 * i);
+    }
+    return true;
+}
+
+} // namespace
+
+std::string PinnedItems::encodeKey(NodeHandle h)
+{
+    return toNodeHandle(h);
+}
+
+bool PinnedItems::decodeKey(const std::string& key, NodeHandle& h)
+{
+    if (key.size() != KEY_LENGTH)
+    {
+        return false;
+    }
+
+    handle raw = 0; // the top 2 bytes are not part of a node handle and must stay clear
+    if (Base64::atob(key.c_str(), reinterpret_cast<byte*>(&raw), MegaClient::NODEHANDLE) !=
+        MegaClient::NODEHANDLE)
+    {
+        return false;
+    }
+
+    NodeHandle decoded;
+    decoded.set6byte(raw);
+
+    // Base64::from64 accepts '+' for '-' and '/' for '_', so more than one key can decode to the
+    // same handle. Insisting on the canonical encoding keeps one node to one record.
+    if (decoded.isUndef() || encodeKey(decoded) != key)
+    {
+        return false;
+    }
+
+    h = decoded;
+    return true;
+}
+
+std::string PinnedItems::encodeValue(const PinnedItem& item)
+{
+    // Start with the complete decoded record, then overwrite the fields managed by this SDK.
+    // This preserves unknown fields when an older SDK rewrites the item.
+    string_map records{item.raw};
+    records[TAG_VERSION] = toLittleEndian(VALUE_VERSION, VERSION_WIDTH);
+    records[TAG_TIMESTAMP] = toLittleEndian(static_cast<uint64_t>(item.ts), TIMESTAMP_WIDTH);
+    records[TAG_POSITION] = toLittleEndian(item.position, POSITION_WIDTH);
+
+    return std::move(*tlv::recordsToContainer(std::move(records)));
+}
+
+bool PinnedItems::decodeValue(const std::string& value, PinnedItem& item)
+{
+    const std::unique_ptr<string_map> records{tlv::containerToRecords(value)};
+    if (!records)
+    {
+        return false;
+    }
+
+    uint64_t version = 0;
+    uint64_t ts = 0;
+    uint64_t position = 0;
+    if (!fromLittleEndian(*records, TAG_VERSION, VERSION_WIDTH, version) ||
+        !fromLittleEndian(*records, TAG_TIMESTAMP, TIMESTAMP_WIDTH, ts) ||
+        !fromLittleEndian(*records, TAG_POSITION, POSITION_WIDTH, position))
+    {
+        return false;
+    }
+
+    if (version > VALUE_VERSION)
+    {
+        // Written by a newer client. Skip it instead of misparsing fields we do not know about.
+        LOG_warn << "Version mismatch: pinned item record is at format version " << version
+                 << ", this build reads up to " << static_cast<unsigned>(VALUE_VERSION);
+        return false;
+    }
+
+    item.ts = static_cast<m_time_t>(ts);
+    item.position = static_cast<uint32_t>(position);
+    item.raw = std::move(*records);
+    return true;
+}
+
+PinnedItems::DecodedRecords PinnedItems::decode(const string_map& records)
+{
+    DecodedRecords decoded;
+
+    for (const auto& record: records)
+    {
+        PinnedItem item;
+        if (!decodeKey(record.first, item.handle) || !decodeValue(record.second, item))
+        {
+            LOG_err << "Pinned items: cannot read record with key " << record.first;
+            decoded.unreadable.emplace(record);
+            continue;
+        }
+
+        decoded.items.push_back(std::move(item));
+    }
+
+    std::sort(decoded.items.begin(),
+              decoded.items.end(),
+              [](const PinnedItem& a, const PinnedItem& b)
+              {
+                  return std::tie(a.position, a.ts, a.handle) <
+                         std::tie(b.position, b.ts, b.handle);
+              });
+
+    // Stored positions only decide the order; what the caller sees is the index.
+    for (size_t i = 0; i < decoded.items.size(); ++i)
+    {
+        decoded.items[i].position = static_cast<uint32_t>(i);
+    }
+
+    return decoded;
+}
+
+bool PinnedItems::decodeFrom(const string_map& records, const std::string& version)
+{
+    // The unreadable records are ignored, which is safe only because this is the read path and it
+    // never rewrites the attribute. The write path keeps them - see applyPinnedItemsOp.
+    DecodedRecords decoded = decode(records);
+    mItems = std::move(decoded.items);
+    mAttributeVersion = version;
+    return decoded.unreadable.empty();
+}
+
+bool PinnedItems::isDecodedFrom(const std::string& version) const
+{
+    return !version.empty() && version == mAttributeVersion;
+}
+
+void PinnedItems::clear()
+{
+    mItems.clear();
+    mAttributeVersion.clear();
+}
+
+void PinnedItems::clearFrom(const std::string& version)
+{
+    mItems.clear();
+    mAttributeVersion = version;
+}
+
+error validatePinnedItemsHandles(const PinnedItemsOp op, const std::vector<NodeHandle>& handles)
+{
+    switch (op)
+    {
+        case PinnedItemsOp::Pin:
+        case PinnedItemsOp::Unpin:
+            return handles.size() == 1 && !handles.front().isUndef() ? API_OK : API_EARGS;
+
+        case PinnedItemsOp::Reset:
+            if (handles.size() > PinnedItems::MAX_PIN_ITEMS)
+            {
+                LOG_err << "Cannot pin more than " << PinnedItems::MAX_PIN_ITEMS << " nodes";
+                return API_ETOOMANY;
+            }
+
+            for (auto it = handles.begin(); it != handles.end(); ++it)
+            {
+                if (it->isUndef() || std::find(handles.begin(), it, *it) != it)
+                {
+                    LOG_err << "Invalid or repeated handle in the pinned items order";
+                    return API_EARGS;
+                }
+            }
+            return API_OK;
+    }
+
+    return API_EARGS;
+}
+
+error applyPinnedItemsOp(string_map& records,
+                         const PinnedItemsOp op,
+                         const std::vector<NodeHandle>& handles,
+                         const std::function<bool(NodeHandle)>& nodeExists,
+                         const m_time_t now)
+{
+    if (const error e = validatePinnedItemsHandles(op, handles); e != API_OK)
+    {
+        return e;
+    }
+
+    PinnedItems::DecodedRecords decoded = PinnedItems::decode(records);
+    std::vector<PinnedItem>& updated = decoded.items;
+    string_map& unreadableRecords = decoded.unreadable;
+    if (!unreadableRecords.empty())
+    {
+        LOG_warn << "Rewriting pinned items while " << unreadableRecords.size()
+                 << " record(s) could not be read; they are kept as they are";
+    }
+
+    const auto findItem = [&updated](NodeHandle h)
+    {
+        return std::find_if(updated.begin(),
+                            updated.end(),
+                            [h](const PinnedItem& item)
+                            {
+                                return item.handle == h;
+                            });
+    };
+
+    // An unreadable record can still name its node, and that node must not end up with a second
+    // record just because this version could not read the first one.
+    const auto findUnreadable = [&unreadableRecords](NodeHandle h)
+    {
+        return std::find_if(unreadableRecords.begin(),
+                            unreadableRecords.end(),
+                            [h](const string_map::value_type& record)
+                            {
+                                NodeHandle recorded;
+                                return PinnedItems::decodeKey(record.first, recorded) &&
+                                       recorded == h;
+                            });
+    };
+
+    switch (op)
+    {
+        case PinnedItemsOp::Pin:
+        {
+            const NodeHandle h = handles.front();
+
+            // Whether it is already pinned comes first, so that a node whose record outlived it
+            // stays pinned instead of being refused -- including a record this version cannot
+            // read, which must not gain a second one for the same node. Reset states the complete
+            // list instead, so it is the operation that drops them.
+            if (findItem(h) != updated.end() || findUnreadable(h) != unreadableRecords.end())
+            {
+                return API_OK; // already pinned: leave the existing record alone
+            }
+
+            if (!nodeExists(h))
+            {
+                return API_ENOENT;
+            }
+
+            if (updated.size() + unreadableRecords.size() >= PinnedItems::MAX_PIN_ITEMS)
+            {
+                LOG_err << "Cannot pin more than " << PinnedItems::MAX_PIN_ITEMS << " nodes";
+                return API_ETOOMANY;
+            }
+
+            PinnedItem item;
+            item.handle = h;
+            item.ts = now;
+            updated.push_back(std::move(item));
+            break;
+        }
+
+        case PinnedItemsOp::Unpin:
+        {
+            const NodeHandle h = handles.front();
+            if (const auto it = findItem(h); it != updated.end())
+            {
+                updated.erase(it);
+                break;
+            }
+
+            if (const auto stale = findUnreadable(h); stale != unreadableRecords.end())
+            {
+                unreadableRecords.erase(stale); // the user asked for it to go, unreadable or not
+                break;
+            }
+
+            return API_OK; // not pinned
+        }
+
+        case PinnedItemsOp::Reset:
+        {
+            std::vector<PinnedItem> replacement;
+            for (const NodeHandle h: handles)
+            {
+                if (const auto it = findItem(h); it != updated.end())
+                {
+                    // Already pinned: keep its original timestamp, and keep it even when its node
+                    // is gone, so that reordering a list does not drop an inaccessible item.
+                    replacement.push_back(*it);
+                }
+                else if (!nodeExists(h))
+                {
+                    LOG_err << "Cannot pin a node that does not exist: " << toNodeHandle(h);
+                    return API_ENOENT;
+                }
+                else
+                {
+                    PinnedItem item;
+                    item.handle = h;
+                    item.ts = now;
+                    replacement.push_back(std::move(item));
+                }
+            }
+
+            // The caller is stating the complete list, and a record this version cannot read
+            // cannot be given a position in it, so this is also how those go.
+            unreadableRecords.clear();
+            updated.swap(replacement);
+            break;
+        }
+    }
+
+    string_map result{std::move(unreadableRecords)};
+    for (uint32_t position = 0; position < updated.size(); ++position)
+    {
+        PinnedItem& item = updated[position];
+        item.position = position;
+        result[PinnedItems::encodeKey(item.handle)] = PinnedItems::encodeValue(item);
+    }
+
+    records.swap(result);
+    return API_OK;
+}
+
+} // namespace mega

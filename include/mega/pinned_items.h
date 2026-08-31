@@ -1,0 +1,195 @@
+/**
+ * @file mega/pinned_items.h
+ * @brief Ordered in-memory view of the pinned items user attribute (*!pin)
+ *
+ * (c) 2013-2026 by Mega Limited, Auckland, New Zealand
+ *
+ * This file is part of the MEGA SDK - Client Access Engine.
+ *
+ * Applications using the MEGA API must present a valid application key
+ * and comply with the the rules set forth in the Terms of Service.
+ *
+ * The MEGA SDK is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * @copyright Simplified (2-clause) BSD License.
+ *
+ * You should have received a copy of the license along with this
+ * program.
+ */
+
+#ifndef MEGA_PINNED_ITEMS_H
+#define MEGA_PINNED_ITEMS_H
+
+#include "mega/types.h"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace mega
+{
+
+// One record of the *!pin user attribute: a node the user pinned, plus the order they chose.
+struct PinnedItem
+{
+    NodeHandle handle;
+    m_time_t ts = 0; // when the node was pinned, seconds since the epoch
+    uint32_t position = 0; // 0-based order chosen by the user
+
+    // Inner TLV as it was decoded, so that fields added by a newer client survive a rewrite
+    // performed by this one.
+    string_map raw;
+};
+
+/**
+ * @brief Ordered in-memory view of the *!pin user attribute
+ *
+ * The attribute is stored as an encrypted TLV container, so decoding it on every access would
+ * mean decrypting on every access. An instance holds one decoded, ordered copy together with the
+ * attribute version it came from, so that a reader can tell whether the cached value it is looking
+ * at has already been decoded. Decoding therefore happens once per version, on first read.
+ *
+ * Instances are only ever mutated from the client thread.
+ */
+class PinnedItems
+{
+public:
+    // How many nodes may be pinned. A product-side default, capped at 256 by the position field.
+    static constexpr size_t MAX_PIN_ITEMS = 10;
+
+    // Version written into the "v" field of every record value. A record carrying a higher
+    // version comes from a newer client and is skipped rather than misparsed.
+    //
+    // A new field independent of "v", "t" and "p" needs no bump: an older build rewrites only those
+    // three and preserves the rest untouched (see encodeValue), so it stays correct. A field that
+    // depends on one of them does not survive that blind preservation -- it goes stale as soon as
+    // an older build reorders. Bump for it, and older builds refuse the whole record, dropping the
+    // item from the list they show; keep the version instead only if the newer build can recompute
+    // the field when it disagrees with the one it derives from.
+    static constexpr uint8_t VALUE_VERSION = 1;
+
+    // Field keys of the inner (per-record) TLV. Accessibility is not a persisted field but computed
+    // when the items are read.
+    static constexpr char TAG_TIMESTAMP[] = "t";
+    static constexpr char TAG_POSITION[] = "p";
+    static constexpr char TAG_VERSION[] = "v";
+
+    // Widths of those fields. Changing them would need a bump of VALUE_VERSION.
+    static constexpr size_t TIMESTAMP_WIDTH = 8;
+    static constexpr size_t POSITION_WIDTH = 1;
+    static constexpr size_t VERSION_WIDTH = 1;
+
+    static_assert(MAX_PIN_ITEMS <= 1ull << (8 * POSITION_WIDTH),
+                  "A position must fit in POSITION_WIDTH bytes");
+
+    // Length of a record key, i.e. of a Base64-encoded node handle. Spelled out rather than
+    // derived from Base64Str<MegaClient::NODEHANDLE>, because megaclient.h includes this header;
+    // pinned_items.cpp asserts the two agree.
+    static constexpr size_t KEY_LENGTH = 8;
+
+    // What an attribute value amounts to: the items this version could read, and the records it
+    // could not (unreadable). A caller about to rewrite the attribute has to put the latter back
+    // untouched; a caller that only reads it can ignore it.
+    struct DecodedRecords
+    {
+        std::vector<PinnedItem> items; // ordered by the position the user chose
+        string_map unreadable; // records this version could not read, verbatim
+    };
+
+    /**
+     * @brief Split the records of an attribute value into items and leftovers
+     *
+     * Records this version cannot read are logged and returned verbatim rather than discarded.
+     *
+     * The position of each item is renumbered to its index, so that a record set written with
+     * gaps, or 1-based, still reads back as 0, 1, 2, ...
+     *
+     * @param records Records of the decrypted attribute value
+     */
+    static DecodedRecords decode(const string_map& records);
+
+    /**
+     * @brief Replace the contents with the records of one version of the attribute value
+     *
+     * Malformed records are logged and skipped, so that one bad record cannot hide the others.
+     *
+     * @param records Records of the decrypted attribute value
+     * @param version Attribute version they came from, remembered for isDecodedFrom(). Leaving it
+     * out stores the records without a version, which isDecodedFrom() never matches.
+     *
+     * @return False if any record was skipped, true if all of them were understood
+     */
+    bool decodeFrom(const string_map& records, const std::string& version = {});
+
+    // Whether the contents were decoded from this version of the attribute value, and so are
+    // still current: the same version always means the same bytes. Never true for an empty
+    // version, so a value the API has not versioned is decoded again on every read.
+    bool isDecodedFrom(const std::string& version) const;
+
+    // Forget the decoded contents, and the version they came from.
+    void clear();
+
+    // Become an empty list decoded from this version, as an attribute with an empty value is.
+    void clearFrom(const std::string& version);
+
+    // Pinned items, ordered by the position the user chose.
+    const std::vector<PinnedItem>& items() const
+    {
+        return mItems;
+    }
+
+    // Record key <-> node handle. TLV keys are stored raw, hence the Base64 encoding here.
+    // Only the canonical encoding of a handle is accepted, so that one node means one record.
+    static std::string encodeKey(NodeHandle h);
+    static bool decodeKey(const std::string& key, NodeHandle& h);
+
+    // Record value <-> item. Encoding starts from item.raw, so unknown fields are preserved.
+    static std::string encodeValue(const PinnedItem& item);
+    static bool decodeValue(const std::string& value, PinnedItem& item);
+
+private:
+    std::vector<PinnedItem> mItems; // ordered by (position, ts, handle)
+    std::string mAttributeVersion; // version of the attribute value mItems was decoded from
+};
+
+// What a request is asking to do to the pinned items.
+enum class PinnedItemsOp : int
+{
+    Pin,
+    Unpin,
+    Reset,
+};
+
+// Validate the handles carried by an operation without consulting the current attribute value.
+error validatePinnedItemsHandles(PinnedItemsOp op, const std::vector<NodeHandle>& handles);
+
+/**
+ * @brief Turn the records of *!pin into what the given operation asks for
+ *
+ * Records this version cannot read, e.g. written by a newer client, are carried over untouched by
+ * Pin and Unpin rather than being silently destroyed, and they still take up room so that the
+ * number of stored records stays within PinnedItems::MAX_PIN_ITEMS. Reset states the complete list,
+ * so it is also what clears them.
+ *
+ * @param records Records of the decrypted attribute value, replaced by the new ones. Left
+ * untouched when the operation asks for something that is already the case.
+ * @param op What to do
+ * @param handles Exactly the one node for Pin and Unpin, the requested order for Reset
+ * @param nodeExists Tells whether a handle names a node that exists
+ * @param now Timestamp to stamp newly pinned items with
+ *
+ * @return API_OK, or API_EARGS / API_ENOENT / API_ETOOMANY as documented for MegaApi::pinNode,
+ * MegaApi::unpinNode and MegaApi::resetPinnedItems
+ */
+error applyPinnedItemsOp(string_map& records,
+                         PinnedItemsOp op,
+                         const std::vector<NodeHandle>& handles,
+                         const std::function<bool(NodeHandle)>& nodeExists,
+                         m_time_t now);
+
+} // namespace mega
+
+#endif // MEGA_PINNED_ITEMS_H

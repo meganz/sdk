@@ -1393,6 +1393,73 @@ private:
     vector<MegaBackupInfoPrivate> mBackups;
 };
 
+class MegaPinnedItemPrivate: public MegaPinnedItem
+{
+public:
+    MegaPinnedItemPrivate(const PinnedItem& item, bool accessible):
+        mHandle(item.handle.as8byte()),
+        mTs(item.ts),
+        mPosition(static_cast<int>(item.position)),
+        mAccessible(accessible)
+    {}
+
+    MegaPinnedItemPrivate* copy() const override
+    {
+        return new MegaPinnedItemPrivate(*this);
+    }
+
+    MegaHandle getNodeHandle() const override
+    {
+        return mHandle;
+    }
+
+    int64_t getTimestamp() const override
+    {
+        return mTs;
+    }
+
+    int getPosition() const override
+    {
+        return mPosition;
+    }
+
+    bool isAccessible() const override
+    {
+        return mAccessible;
+    }
+
+private:
+    MegaHandle mHandle;
+    int64_t mTs;
+    int mPosition;
+    bool mAccessible;
+};
+
+class MegaPinnedItemListPrivate: public MegaPinnedItemList
+{
+public:
+    explicit MegaPinnedItemListPrivate(vector<MegaPinnedItemPrivate> items):
+        mItems(std::move(items))
+    {}
+
+    MegaPinnedItemListPrivate* copy() const override
+    {
+        return new MegaPinnedItemListPrivate(*this);
+    }
+
+    const MegaPinnedItem* get(unsigned i) const override
+    {
+        return i < size() ? &mItems[i] : nullptr;
+    }
+
+    unsigned size() const override
+    {
+        return static_cast<unsigned>(mItems.size());
+    }
+
+private:
+    vector<MegaPinnedItemPrivate> mItems;
+};
 
 class MegaSetPrivate : public MegaSet
 {
@@ -4912,6 +4979,7 @@ class MegaApiImpl : public MegaApp
 
     private:
         bool nodeInRubbishCheck(handle) const;
+
         error checkCreateFolderPrecons(const char* name,
                                        std::shared_ptr<Node> parent,
                                        MegaRequestPrivate* request);
@@ -4920,6 +4988,40 @@ class MegaApiImpl : public MegaApp
                               const char* comment,
                               const bool transferFeedback,
                               const int transferType);
+
+        // Whether a pinned node can still be reached. Assumes sdkMutex is held.
+        bool isPinnedNodeAccessible(NodeHandle h) const;
+
+        // Queue the request behind pinNode/unpinNode/resetPinnedItems.
+        void queuePinnedItemsRequest(PinnedItemsOp op,
+                                     MegaHandle nodeHandle,
+                                     const MegaHandleList* orderedHandles,
+                                     MegaRequestListener* listener);
+
+        // Turn `records`, the current value of *!pin, into the value the request asks for.
+        error applyPinnedItemsChange(MegaRequestPrivate* request, string_map& records) const;
+
+        // Apply the request to `records` and store the result, unless nothing changed.
+        // Fires the request on success; the caller fires it for a returned error.
+        error updatePinnedItemsAttribute(MegaRequestPrivate* request, const string_map& records);
+
+        // Resume the requests that waited for a pinned-items write, so that they read the value
+        // it stored instead of the one it replaced.
+        void resumeWaitingPinnedItemsRequests();
+
+        // The live pinned-items request at this tag, or null once it is gone.
+        MegaRequestPrivate* pinnedItemsRequestByTag(int tag) const;
+
+        // Queue the requests instead of running them together. Each one reads the attribute,
+        // changes it and writes it back, so a later request must start from what the earlier one
+        // stored. abortPendingActions() clears the queue together with requestMap.
+        struct PinnedItemsWriteQueue
+        {
+            int inFlightTag = 0; // the request whose upv is on its way, 0 for none
+            std::deque<int> waitingTags; // requests that arrived while it was in flight
+        };
+
+        PinnedItemsWriteQueue mPinnedItemsWriteQueue;
 
     public:
 #ifdef ENABLE_SYNC
@@ -5138,6 +5240,13 @@ public:
                                  MegaRequestListener* listener = nullptr);
 
         void clearRecentActionHistory(MegaTimeStamp until, MegaRequestListener* listener = nullptr);
+
+        void pinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
+        void unpinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
+        void resetPinnedItems(const MegaHandleList* orderedHandles,
+                              MegaRequestListener* listener = NULL);
+        MegaPinnedItemList* getPinnedItems();
+        static int getMaxPinnedItems();
 
         MegaNodeList* search(const MegaSearchFilter* filter, int order, CancelToken cancelToken, const MegaSearchPage* searchPage);
 

@@ -472,6 +472,7 @@ extern "C" jint JNIEXPORT JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved)
 %ignore mega::SynchronousRequestListener;
 %ignore mega::SynchronousTransferListener;
 %ignore mega::MegaUser::CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP;
+%ignore mega::MegaUser::CHANGE_TYPE_PINNED_ITEMS;
 
 %extend mega::MegaUser {
   %proxycode %{
@@ -479,6 +480,7 @@ extern "C" jint JNIEXPORT JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved)
   * Manually injected constants resolved the uint64_t overflow issue.
   */
   public final static long CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP = 0x100000000L;
+  public final static long CHANGE_TYPE_PINNED_ITEMS = 0x200000000L;
   %}
 }
 
@@ -512,6 +514,9 @@ extern "C" jint JNIEXPORT JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved)
 %newobject mega::MegaDateSection::copy;
 %newobject mega::MegaDateSectionList::copy;
 %newobject mega::MegaFolderChildInfo::copy;
+%newobject mega::MegaPinnedItem::copy;
+%newobject mega::MegaPinnedItemList::copy;
+%newobject mega::MegaApi::getPinnedItems;
 %newobject mega::MegaApi::groupAllNodesByDate;
 %newobject mega::MegaApi::listAllNodesByPage;
 %newobject mega::MegaApi::listAllNodesByPageAtOffset;
