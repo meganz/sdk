@@ -7966,8 +7966,7 @@ void MegaClient::sc_ipc(JSON& json)
                         break;
                     }
 
-                    pcr = new PendingContactRequest(p, m, NULL, ts, uts, msg, false);
-                    mappcr(p, unique_ptr<PendingContactRequest>(pcr));
+                    pcr = addpcr(p, m, NULL, ts, uts, msg, false);
                     pcr->autoaccepted = clv != 0;
                 }
                 notifypcr(pcr);
@@ -8051,8 +8050,7 @@ void MegaClient::sc_opc(JSON& json)
                 }
                 else if (ts == uts) // add PCR
                 {
-                    pcr = new PendingContactRequest(p, e, m, ts, uts, msg, true);
-                    mappcr(p, unique_ptr<PendingContactRequest>(pcr));
+                    pcr = addpcr(p, e, m, ts, uts, msg, true);
                 }
                 else    // remind PCR
                 {
@@ -11639,14 +11637,7 @@ void MegaClient::readipc(JSON *j)
                             break;
                         }
 
-                        if (pcrindex[p] != NULL)
-                        {
-                            pcrindex[p]->update(m, NULL, ts, uts, msg, false);
-                        }
-                        else
-                        {
-                            pcrindex[p].reset(new PendingContactRequest(p, m, NULL, ts, uts, msg, false));
-                        }
+                        addpcr(p, m, NULL, ts, uts, msg, false);
 
                         break;
                     default:
@@ -11723,14 +11714,7 @@ void MegaClient::readopc(JSON *j)
                             break;
                         }
 
-                        if (pcrindex[p] != NULL)
-                        {
-                            pcrindex[p]->update(e, m, ts, uts, msg, true);
-                        }
-                        else
-                        {
-                            pcrindex[p].reset(new PendingContactRequest(p, e, m, ts, uts, msg, true));
-                        }
+                        addpcr(p, e, m, ts, uts, msg, true);
 
                         break;
                     default:
@@ -13157,7 +13141,33 @@ std::optional<PendingContactRequest*> MegaClient::findpcr(const string& email)
 
 void MegaClient::mappcr(handle id, unique_ptr<PendingContactRequest>&& pcr)
 {
+    // pcrnotify holds raw pointers, so replacing a queued request dangles them.
+    [[maybe_unused]] const auto existing = pcrindex.find(id);
+    assert(existing == pcrindex.end() || !existing->second || !existing->second->notified);
+
     pcrindex[id] = std::move(pcr);
+}
+
+// Updates an existing request in place: raw pointers to it are held elsewhere.
+PendingContactRequest* MegaClient::addpcr(handle id,
+                                          const char* oemail,
+                                          const char* temail,
+                                          m_time_t ts,
+                                          m_time_t uts,
+                                          const char* msg,
+                                          bool outgoing)
+{
+    auto& pcr = pcrindex[id];
+    if (pcr)
+    {
+        pcr->update(oemail, temail, ts, uts, msg, outgoing);
+        memset(&pcr->changed, 0, sizeof pcr->changed);
+    }
+    else
+    {
+        pcr.reset(new PendingContactRequest(id, oemail, temail, ts, uts, msg, outgoing));
+    }
+    return pcr.get();
 }
 
 bool MegaClient::discardnotifieduser(User *u)

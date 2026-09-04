@@ -25,6 +25,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 using namespace mega;
 
 namespace
@@ -99,6 +101,86 @@ protected:
         ASSERT_FALSE(scStreamingParser->isFailed());
         ASSERT_FALSE(scStreamingParser->isPaused());
         scStreamingParser->clear();
+    }
+
+    // Feed one "ipc" or "opc" add (ts == uts) through the parser. "opc" also carries the sender
+    // address in "e".
+    void processPcrPacket(const std::string& action,
+                          const char* p,
+                          const char* email,
+                          const char* st,
+                          const char* sn,
+                          const char* ou = nullptr)
+    {
+        const char* e = action == "opc" ? "sender@mega.co.nz" : nullptr;
+        std::string entry = R"({"a":")" + action + R"(","st":")" + st + R"(","p":")" + p + R"(")";
+        if (e)
+            entry += std::string(R"(,"e":")") + e + R"(")";
+        entry += std::string(R"(,"m":")") + email +
+                 R"(","msg":"","ps":0,"ts":1788371347,"uts":1788371347)";
+        if (ou)
+            entry += std::string(R"(,"ou":")") + ou + R"(")";
+        entry += "}";
+
+        const std::string json =
+            R"({"a":[)" + entry + R"(],"w":"https://g.api.mega.co.nz/wsc/x","sn":")" + sn + R"("})";
+        ASSERT_GT(scStreamingParser->process(json.c_str()), 0);
+        ASSERT_TRUE(scStreamingParser->isFinished());
+        ASSERT_FALSE(scStreamingParser->isFailed());
+        scStreamingParser->clear();
+    }
+
+    // Anything left dangling here is what the end-of-batch state-cache write would touch.
+    void expectNotifyQueueFullyOwned()
+    {
+        for (const PendingContactRequest* queued: client->pcrnotify)
+        {
+            bool owned = false;
+            for (const auto& e: client->pcrindex)
+            {
+                if (e.second.get() == queued)
+                {
+                    owned = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(owned) << "pcrnotify holds " << static_cast<const void*>(queued)
+                               << ", which pcrindex no longer owns";
+        }
+    }
+
+    // On a first login the API delivers the same incoming contact request twice in one batch -
+    // once plain, once carrying "ou". Neither has "dts" or "rts", so both take the add branch.
+    // The second used to replace the object the first had queued for notification, leaving a
+    // dangling pointer for the end-of-batch state-cache write. Payload from a CAT macOS run.
+    void expectDuplicateAddKeepsTheQueuedPcr(const std::string& action)
+    {
+        const char* pcrB64 = "eKUEjSUnL6E";
+        const char* email = "cmd-integration+a@mega.co.nz";
+
+        scStreamingParser->init();
+
+        // The first add creates the request and queues it for notification.
+        ASSERT_NO_FATAL_FAILURE(processPcrPacket(action, pcrB64, email, "!Z~{zmT", "Gt-009Sr-XA"));
+
+        handle p = UNDEF;
+        Base64::atob(pcrB64, (byte*)&p, MegaClient::PCRHANDLE);
+        ASSERT_NE(client->pcrindex.find(p), client->pcrindex.end());
+        const PendingContactRequest* firstObject = client->pcrindex[p].get();
+        ASSERT_NE(firstObject, nullptr);
+        ASSERT_NE(std::find(client->pcrnotify.begin(), client->pcrnotify.end(), firstObject),
+                  client->pcrnotify.end())
+            << "the first packet should have queued the request";
+
+        // The second add for the same handle differs only by "ou".
+        ASSERT_NO_FATAL_FAILURE(
+            processPcrPacket(action, pcrB64, email, "!Z~| 5Z", "P-LLOv0J3u0", "-XQvheclFtw"));
+
+        EXPECT_EQ(firstObject, client->pcrindex[p].get())
+            << "the second packet replaced the request instead of updating it in place";
+        EXPECT_EQ(client->pcrnotify.size(), 1u) << "the request should be queued once";
+
+        expectNotifyQueueFullyOwned();
     }
 
     std::shared_ptr<MegaApp> app;
@@ -747,5 +829,15 @@ TEST_F(ScStreamingParserTest, UserAttrEmptyVersionDoesNotHealExpiredAttribute)
     ASSERT_NE(attr, nullptr);
     EXPECT_FALSE(attr->isValid())
         << "an empty version proves nothing and must not clear the expiry";
+}
+
+TEST_F(ScStreamingParserTest, DuplicateIpcKeepsTheQueuedPcrAlive)
+{
+    expectDuplicateAddKeepsTheQueuedPcr("ipc");
+}
+
+TEST_F(ScStreamingParserTest, DuplicateOpcKeepsTheQueuedPcrAlive)
+{
+    expectDuplicateAddKeepsTheQueuedPcr("opc");
 }
 }
