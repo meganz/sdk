@@ -30,6 +30,8 @@
 #import "MEGATransferList+init.h"
 #import "MEGAHandleList+init.h"
 #import "MEGANodeList+init.h"
+#import "MEGAPinnedItemList+init.h"
+#import "MEGAHandleList+init.h"
 #import "MEGADateSection+init.h"
 #import "MEGAUserList+init.h"
 #import "MEGAUserAlertList+init.h"
@@ -3394,6 +3396,52 @@ using namespace mega;
     if (self.megaApi != nil) {
         self.megaApi->clearRecentActionHistory((MegaTimeStamp)until, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
     }
+}
+
+- (void)pinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->pinNode(nodeHandle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)pinNodeWithHandle:(uint64_t)nodeHandle {
+    if (self.megaApi != nil) {
+        self.megaApi->pinNode(nodeHandle);
+    }
+}
+
+- (void)unpinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->unpinNode(nodeHandle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)unpinNodeWithHandle:(uint64_t)nodeHandle {
+    if (self.megaApi != nil) {
+        self.megaApi->unpinNode(nodeHandle);
+    }
+}
+
+- (void)resetPinnedItemsWithOrderedHandles:(nullable MEGAHandleList *)orderedHandles delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->resetPinnedItems(orderedHandles.getCPtr, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)resetPinnedItemsWithOrderedHandles:(nullable MEGAHandleList *)orderedHandles {
+    if (self.megaApi != nil) {
+        self.megaApi->resetPinnedItems(orderedHandles.getCPtr);
+    }
+}
+
+- (MEGAPinnedItemList *)pinnedItems {
+    if (self.megaApi == nil) return nil;
+    MegaPinnedItemList *list = self.megaApi->getPinnedItems();
+    return list ? [[MEGAPinnedItemList alloc] initWithMegaPinnedItemList:list cMemoryOwn:YES] : nil;
+}
+
++ (NSInteger)maxPinnedItems {
+    return MegaApi::getMaxPinnedItems();
 }
 
 - (BOOL)processMEGANodeTree:(MEGANode *)node recursive:(BOOL)recursive delegate:(id<MEGATreeProcessorDelegate>)delegate {

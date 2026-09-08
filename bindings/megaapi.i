@@ -515,6 +515,7 @@ extern "C" jint JNIEXPORT JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved)
 %newobject mega::MegaDateSectionList::copy;
 %newobject mega::MegaFolderChildInfo::copy;
 %newobject mega::MegaPinnedItem::copy;
+%newobject mega::MegaPinnedItem::getMegaNode;
 %newobject mega::MegaPinnedItemList::copy;
 %newobject mega::MegaApi::getPinnedItems;
 %newobject mega::MegaApi::groupAllNodesByDate;

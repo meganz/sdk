@@ -80,7 +80,9 @@ using namespace mega;
 }
 
 - (BOOL)hasChangedType:(MEGAUserChangeType)changeType {
-    return self.megaUser ? self.megaUser->hasChanged((int)changeType) : NO;
+    // uint64_t, not int: the change types above 0x80000000 are truncated to zero by an int cast,
+    // and MegaUser::hasChanged takes a uint64_t.
+    return self.megaUser ? self.megaUser->hasChanged((uint64_t)changeType) : NO;
 }
 
 @end
