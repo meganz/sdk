@@ -39862,10 +39862,10 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
         return 0;
     }
 
-    //if webdav method, check is handle is a valid webdav
-    if ((parser->method != HTTP_GET) && (parser->method != HTTP_POST)
-            && (parser->method != HTTP_PUT) && (parser->method != HTTP_HEAD)
-            && !httpserver->isHandleWebDavAllowed(h))
+    // Only the read methods are served through a plain local link. PUT uploads into the account,
+    // so it needs the WebDAV permission like every other method that writes.
+    if ((parser->method != HTTP_GET) && (parser->method != HTTP_POST) &&
+        (parser->method != HTTP_HEAD) && !httpserver->isHandleWebDavAllowed(h))
     {
         LOG_debug << httpctx->getLogName() << "Forbidden due to not webdav allowed";
         returnHttpCode(httpctx, 405);
@@ -39991,6 +39991,21 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
     MegaNode* baseNode = NULL;
     if (httpctx->subpathrelative.size())
     {
+        // A subpath is only meaningful below a folder. Plain streaming links point at a file and
+        // never need one, so refuse it before resolving anything. This keeps path resolution, and
+        // the traversal surface that comes with it, unreachable from the file links that the
+        // mobile clients stream, and it answers every subpath below a file alike, so the response
+        // cannot be used to probe which paths exist.
+        if (!node->isFolder())
+        {
+            LOG_warn << httpctx->getLogName()
+                     << "Forbidden subpath below a node that is not a folder: "
+                     << httpctx->subpathrelative;
+            returnHttpCode(httpctx, 403);
+            delete node;
+            return 0;
+        }
+
         string subnodepath = httpctx->subpathrelative;
         //remove trailing "/"
         size_t seppos = subnodepath.find_last_of("/");

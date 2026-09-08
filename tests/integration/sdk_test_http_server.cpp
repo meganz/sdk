@@ -1279,9 +1279,7 @@ TEST_F(SdkHttpServerTest, UnsupportedMethods)
     EXPECT_EQ(200, postResponse.statusCode); // BUG: HTTP protocol expects 405 Method Not Allowed
 
     auto putResponse = HttpClient::put(url);
-    // BUG: HTTP protocol expects 405 Method Not Allowed. Due to a race condition (?),
-    // the server may have time to return 500
-    EXPECT_TRUE(putResponse.statusCode == 0 || putResponse.statusCode == 500);
+    EXPECT_EQ(405, putResponse.statusCode);
 
     auto deleteResponse = HttpClient::del(url);
     EXPECT_EQ(405, deleteResponse.statusCode);
@@ -2284,9 +2282,12 @@ TEST_F(SdkHttpServerTest, HttpServerPathTraversalOutsideServedFolderBlocked)
 }
 
 /**
- * Same boundary check as WebDAV, but via a plain streaming link (httpServerGetLocalLink).
+ * Same boundary check as HttpServerPathTraversalOutsideServedFolderBlocked, but through a plain
+ * local link to a folder (httpServerGetLocalLink), which has no WebDAV permission. The traversal
+ * is refused with 403 as it is for a WebDAV link. A plain link to a file refuses every subpath
+ * before this check, see HttpServerSubpathRejectedForFileLink.
  */
-TEST_F(SdkHttpServerTest, HttpServerStreamingLinkPathTraversalOutsideServedFolderBlocked)
+TEST_F(SdkHttpServerTest, HttpServerFolderLinkPathTraversalOutsideServedFolderBlocked)
 {
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
 
@@ -2309,17 +2310,154 @@ TEST_F(SdkHttpServerTest, HttpServerStreamingLinkPathTraversalOutsideServedFolde
     auto server = scopedHttpServer(api);
     ASSERT_TRUE(server);
 
-    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(insideNode.get()));
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(servedFolder.get()));
     ASSERT_NE(link, nullptr);
     const std::string baseLink(link.get());
+    std::unique_ptr<MegaNodeList> webDavNodes(api->httpServerGetWebDavAllowedNodes());
+    ASSERT_NE(webDavNodes, nullptr);
+    ASSERT_EQ(0, webDavNodes->size()) << "The folder must be served without the WebDAV permission";
 
-    auto allowedResponse = HttpClient::get(baseLink);
+    // Positive control: the plain folder link serves its children through a subpath.
+    auto allowedResponse = HttpClient::get(baseLink + "/inside.txt");
     EXPECT_EQ(200, allowedResponse.statusCode);
     EXPECT_EQ(insideContent, allowedResponse.body);
 
     auto absoluteSlashResponse = HttpClient::get(baseLink + "//outside_stream_6224.txt");
     EXPECT_EQ(403, absoluteSlashResponse.statusCode);
     EXPECT_NE(outsideContent, absoluteSlashResponse.body);
+
+    auto encodedSlashResponse = HttpClient::get(baseLink + "/%2Foutside_stream_6224.txt");
+    EXPECT_EQ(403, encodedSlashResponse.statusCode);
+    EXPECT_NE(outsideContent, encodedSlashResponse.body);
+
+    // CURLOPT_PATH_AS_IS keeps the dot segment on the wire, libcurl would normalize it otherwise.
+    auto parentTraversalResponse =
+        HttpClient::get(baseLink + "/../outside_stream_6224.txt", HttpClient::EmptyRange, {}, true);
+    EXPECT_EQ(403, parentTraversalResponse.statusCode);
+    EXPECT_NE(outsideContent, parentTraversalResponse.body);
+
+    // Encoded dots are decoded by the server. libcurl would rewrite them without PATH_AS_IS.
+    auto encodedParentResponse = HttpClient::get(baseLink + "/%2E%2E%2Foutside_stream_6224.txt",
+                                                 HttpClient::EmptyRange,
+                                                 {},
+                                                 true);
+    EXPECT_EQ(403, encodedParentResponse.statusCode);
+    EXPECT_NE(outsideContent, encodedParentResponse.body);
+
+    // POST streams a file through a plain link like GET, so it is held to the same boundary.
+    auto postTraversalResponse =
+        HttpClient::request(baseLink + "/../outside_stream_6224.txt", "POST", {}, "", true);
+    EXPECT_EQ(403, postTraversalResponse.statusCode);
+    EXPECT_NE(outsideContent, postTraversalResponse.body);
+}
+
+/**
+ * A link that serves a file rejects any subpath.
+ *
+ * Plain streaming never needs a subpath, so a file link refuses one before the path is resolved.
+ * That keeps the traversal surface out of reach of the links the mobile clients stream, and makes
+ * every subpath below a file answer alike, so the response cannot tell an existing path from a
+ * missing one. A folder link keeps resolving subpaths, which is what WEBDAV and the folder listing
+ * need.
+ */
+TEST_F(SdkHttpServerTest, HttpServerSubpathRejectedForFileLink)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    api->httpServerEnableFileServer(true);
+    api->httpServerEnableFolderServer(true);
+
+    std::unique_ptr<MegaNode> servedFolder = createFolder(0, "served_subpath_6401");
+    ASSERT_NE(servedFolder, nullptr);
+
+    const std::string fileContent = "subpath rejection test";
+    std::unique_ptr<MegaNode> fileNode =
+        uploadFile(0, "inside.txt", fileContent, servedFolder.get());
+    ASSERT_NE(fileNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> fileLink(api->httpServerGetLocalLink(fileNode.get()));
+    ASSERT_NE(fileLink, nullptr);
+    const std::string fileUrl(fileLink.get());
+
+    // Positive control: the file link itself keeps working.
+    auto fileResponse = HttpClient::get(fileUrl);
+    EXPECT_EQ(200, fileResponse.statusCode);
+    EXPECT_EQ(fileContent, fileResponse.body);
+
+    // "." resolves back to the served file and stays within the served subtree, so without this
+    // check the request would be answered with the file contents. CURLOPT_PATH_AS_IS keeps the dot
+    // segment on the wire, libcurl would normalize it away otherwise.
+    auto selfSubpath = HttpClient::get(fileUrl + "/.", HttpClient::EmptyRange, {}, true);
+    EXPECT_EQ(403, selfSubpath.statusCode);
+    EXPECT_NE(fileContent, selfSubpath.body);
+
+    // A name that does not exist below the file is refused with the same status, so the response
+    // does not reveal whether the path resolves.
+    auto missingSubpath = HttpClient::get(fileUrl + "/whatever.txt");
+    EXPECT_EQ(403, missingSubpath.statusCode);
+
+    // A folder link keeps serving its children through a subpath.
+    std::unique_ptr<char[]> folderLink(api->httpServerGetLocalLink(servedFolder.get()));
+    ASSERT_NE(folderLink, nullptr);
+    auto childResponse = HttpClient::get(std::string(folderLink.get()) + "/inside.txt");
+    EXPECT_EQ(200, childResponse.statusCode);
+    EXPECT_EQ(fileContent, childResponse.body);
+}
+
+/**
+ * PUT writes into the account, so a local link accepts it only once the node has the WebDAV
+ * permission. A plain local link is for reading, even when it serves a folder and the folder
+ * server is enabled.
+ */
+TEST_F(SdkHttpServerTest, HttpServerPutRequiresWebDavPermission)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    api->httpServerEnableFileServer(true);
+    api->httpServerEnableFolderServer(true);
+
+    std::unique_ptr<MegaNode> servedFolder = createFolder(0, "served_put");
+    ASSERT_NE(servedFolder, nullptr);
+
+    const std::string fileContent = "put permission test";
+    std::unique_ptr<MegaNode> fileNode =
+        uploadFile(0, "inside.txt", fileContent, servedFolder.get());
+    ASSERT_NE(fileNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> folderLink(api->httpServerGetLocalLink(servedFolder.get()));
+    ASSERT_NE(folderLink, nullptr);
+    const std::string folderUrl(folderLink.get());
+
+    // Positive control: the plain folder link serves its children for reading.
+    auto childResponse = HttpClient::get(folderUrl + "/inside.txt");
+    EXPECT_EQ(200, childResponse.statusCode);
+    EXPECT_EQ(fileContent, childResponse.body);
+
+    // PUT below the folder is refused. The server answers a PUT only once the upload has finished,
+    // so the new node would already exist here if the PUT had been accepted.
+    const std::string newName = "put_without_webdav.txt";
+    auto putBelowFolder = HttpClient::request(folderUrl + "/" + newName, "PUT", {}, "payload");
+    EXPECT_EQ(405, putBelowFolder.statusCode);
+    std::unique_ptr<MegaNode> notCreated(api->getChildNode(servedFolder.get(), newName.c_str()));
+    EXPECT_EQ(notCreated, nullptr) << "PUT through a plain local link created a node";
+
+    // Once the folder gets the WebDAV permission the same URL accepts the PUT, so the refusals
+    // above come from the missing permission and not from a broken upload.
+    std::unique_ptr<char[]> webDavLink(api->httpServerGetLocalWebDavLink(servedFolder.get()));
+    ASSERT_NE(webDavLink, nullptr);
+    ASSERT_EQ(folderUrl, webDavLink.get());
+    auto putWithWebDav = HttpClient::request(folderUrl + "/" + newName, "PUT", {}, "payload");
+    EXPECT_EQ(201, putWithWebDav.statusCode);
+    std::unique_ptr<MegaNode> created(api->getChildNode(servedFolder.get(), newName.c_str()));
+    EXPECT_NE(created, nullptr) << "PUT with the WebDAV permission did not create the node";
 }
 
 /**
