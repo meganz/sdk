@@ -10471,8 +10471,10 @@ public class MegaApiJava {
      * The default value of this property is MegaApi::HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS
      * <p>
      * The state of this option is preserved even if the HTTP server is restarted, but
-     * the HTTP proxy server only remembers the generated links since the last call to
-     * MegaApi::httpServerStart
+     * the list of authorised local links is cleared on each call to MegaApi::httpServerStart.
+     * While the server keeps running, each local link also expires after four hours without
+     * a request with a valid token. Each request with a valid token refreshes that idle
+     * deadline, so an active streaming session does not expire.
      * <p>
      * When the restricted mode is not HTTP_SERVER_ALLOW_ALL, per-link token validation is also
      * enforced. Setting HTTP_SERVER_ALLOW_ALL is the only way to serve nodes without a token.
@@ -10507,6 +10509,10 @@ public class MegaApiJava {
      * The default value of this property is MegaApi::HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS
      * <p>
      * See MegaApi::httpServerEnableRestrictedMode and MegaApi::httpServerStart
+     * <p>
+     * Authorised local links are cleared on each call to MegaApi::httpServerStart. While the
+     * server keeps running, each link also expires after four hours without a request with a
+     * valid token. Each request with a valid token refreshes that idle deadline.
      * <p>
      * Even if nodes are allowed to be served by this function, restrictions related to
      * other configuration options (MegaApi::httpServerEnableFileServer,
@@ -10625,6 +10631,15 @@ public class MegaApiJava {
      * the per-link token. The node name is included for player compatibility and readability.
      * Knowing or guessing a node name grants no access on its own, and a request is not authorised
      * on the basis of the name matching the served node.
+     * <p>
+     * The returned link expires after four hours without a request with a valid token. Each
+     * request with a valid token refreshes that idle deadline. Calling MegaApi::httpServerStart
+     * clears every authorised link. Call MegaApi::httpServerGetLocalLink again when a link
+     * has expired.
+     * <p>
+     * Calling this function again for a node whose link is still valid returns the same URL
+     * and refreshes its idle deadline too. A new URL is issued only once the previous one has
+     * expired or has been revoked.
      * <p>
      * The HTTP proxy server must be running before using this function, otherwise
      * it will return NULL.

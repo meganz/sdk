@@ -7409,11 +7409,13 @@ void MegaApiImpl::init(MegaApi* publicApi,
     httpServerOfflineAttributeEnabled = false;
     httpServerRestrictedMode = MegaApi::TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS;
     httpServerSubtitlesSupportEnabled = false;
+    httpServerLinkTtl = MegaTCPServer::LOCAL_LINK_DEFAULT_TTL;
 
     ftpServer = NULL;
     ftpServerMaxBufferSize = 0;
     ftpServerMaxOutputSize = 0;
     ftpServerRestrictedMode = MegaApi::TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS;
+    ftpServerLinkTtl = MegaTCPServer::LOCAL_LINK_DEFAULT_TTL;
     const char *uvversion = uv_version_string();
     if (uvversion)
     {
@@ -11875,6 +11877,7 @@ bool MegaApiImpl::httpServerStart(bool localOnly, int port, bool useTLS, const c
     httpServer->enableFolderServer(httpServerEnableFolders);
     httpServer->setRestrictedMode(httpServerRestrictedMode);
     httpServer->enableSubtitlesSupport(httpServerRestrictedMode != 0);
+    httpServer->setAllowedLinkTtl(httpServerLinkTtl);
 
     if (httpServerRestrictedMode == MegaApi::TCP_SERVER_ALLOW_ALL)
     {
@@ -12095,6 +12098,41 @@ unsigned long long MegaApiImpl::httpServerGetThrottleBitrate()
     return httpServerThrottleBitrateBps;
 }
 
+// Turns the seconds a caller of MegaApi::httpServerSetLinkTtl() or MegaApi::ftpServerSetLinkTtl()
+// gave into the lifetime that gets kept. The two values with a meaning of their own are resolved
+// here and nowhere else: LOCAL_LINK_TTL_DEFAULT becomes the lifetime the SDK picks, and every
+// negative value becomes LOCAL_LINK_TTL_NEVER, so the getters report back what they promise.
+static std::chrono::seconds localLinkTtlFromSeconds(int ttlSeconds)
+{
+    if (ttlSeconds == MegaApi::LOCAL_LINK_TTL_DEFAULT)
+    {
+        return MegaTCPServer::LOCAL_LINK_DEFAULT_TTL;
+    }
+
+    if (ttlSeconds < 0)
+    {
+        return std::chrono::seconds{MegaApi::LOCAL_LINK_TTL_NEVER};
+    }
+
+    return std::chrono::seconds{ttlSeconds};
+}
+
+void MegaApiImpl::httpServerSetLinkTtl(int ttlSeconds)
+{
+    SdkMutexGuard g(sdkMutex);
+    httpServerLinkTtl = localLinkTtlFromSeconds(ttlSeconds);
+    if (httpServer)
+    {
+        httpServer->setAllowedLinkTtl(httpServerLinkTtl);
+    }
+}
+
+int MegaApiImpl::httpServerGetLinkTtl()
+{
+    SdkMutexGuard g(sdkMutex);
+    return static_cast<int>(httpServerLinkTtl.count());
+}
+
 void MegaApiImpl::httpServerEnableFileServer(bool enable)
 {
     SdkMutexGuard g(sdkMutex);
@@ -12184,6 +12222,23 @@ bool MegaApiImpl::httpServerIsSubtitlesSupportEnabled()
     return httpServerSubtitlesSupportEnabled;
 }
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+void MegaApiImpl::httpServerSweepExpiredLinksForTesting()
+{
+    SdkMutexGuard g(sdkMutex);
+    if (httpServer)
+    {
+        httpServer->sweepExpiredAllowedLinksForTesting();
+    }
+}
+
+size_t MegaApiImpl::httpServerAllowedHandleCountForTesting()
+{
+    SdkMutexGuard g(sdkMutex);
+    return httpServer ? httpServer->allowedHandleCountForTesting() : 0;
+}
+#endif
+
 bool MegaApiImpl::httpServerIsLocalOnly()
 {
     bool localOnly = true;
@@ -12195,15 +12250,21 @@ bool MegaApiImpl::httpServerIsLocalOnly()
     return localOnly;
 }
 
-bool MegaApiImpl::ftpServerStart(bool localOnly, int port, int dataportBegin, int dataPortEnd, bool useTLS, const char *certificatepath, const char *keypath)
+bool MegaApiImpl::ftpServerStart(bool localOnly,
+                                 int port,
+                                 int dataportBegin,
+                                 int dataPortEnd,
+                                 bool useTLS,
+                                 const char* certificatepath,
+                                 const char* keypath)
 {
-    #ifndef ENABLE_EVT_TLS
+#ifndef ENABLE_EVT_TLS
     if (useTLS)
     {
         LOG_err << "Could not start FTP server: TLS is not supported in current compilation";
         return false;
     }
-    #endif
+#endif
 
     SdkMutexGuard g(sdkMutex);
     if (ftpServer && ftpServer->getPort() == port && ftpServer->isLocalOnly() == localOnly)
@@ -12218,6 +12279,7 @@ bool MegaApiImpl::ftpServerStart(bool localOnly, int port, int dataportBegin, in
     ftpServer->setRestrictedMode(ftpServerRestrictedMode);
     ftpServer->setMaxBufferSize(ftpServerMaxBufferSize);
     ftpServer->setMaxOutputSize(ftpServerMaxOutputSize);
+    ftpServer->setAllowedLinkTtl(ftpServerLinkTtl);
 
     bool result = ftpServer->start(port, localOnly);
     if (!result)
@@ -12382,6 +12444,22 @@ int MegaApiImpl::ftpServerGetMaxOutputSize()
     {
         return StreamingBuffer::MAX_OUTPUT_SIZE;
     }
+}
+
+void MegaApiImpl::ftpServerSetLinkTtl(int ttlSeconds)
+{
+    SdkMutexGuard g(sdkMutex);
+    ftpServerLinkTtl = localLinkTtlFromSeconds(ttlSeconds);
+    if (ftpServer)
+    {
+        ftpServer->setAllowedLinkTtl(ftpServerLinkTtl);
+    }
+}
+
+int MegaApiImpl::ftpServerGetLinkTtl()
+{
+    SdkMutexGuard g(sdkMutex);
+    return static_cast<int>(ftpServerLinkTtl.count());
 }
 
 void MegaApiImpl::ftpServerSetRestrictedMode(int mode)
@@ -37631,6 +37709,14 @@ void MegaTCPServer::run()
 
     LOG_info << "TCP" << (useTLS ? "(tls)" : "") << " server started on port " << port;
     started = true;
+
+    uv_timer_init(&uv_loop, &allowedLinkSweepTimer);
+    allowedLinkSweepTimer.data = this;
+    uv_timer_start(&allowedLinkSweepTimer,
+                   &MegaTCPServer::onAllowedLinkSweepTimer,
+                   LOCAL_LINK_SWEEP_INTERVAL_MS,
+                   LOCAL_LINK_SWEEP_INTERVAL_MS);
+
     uv_sem_post(&semaphoreStartup);
 
     LOG_info << "Starting uv loop ...";
@@ -37731,16 +37817,32 @@ int MegaTCPServer::getRestrictedMode()
 bool MegaTCPServer::isHandleAllowed(handle h)
 {
     const int mode = restrictedMode;
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
     return mode == MegaApi::TCP_SERVER_ALLOW_ALL ||
            (mode == MegaApi::TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS && tokensByHandle.count(h)) ||
            (mode == MegaApi::TCP_SERVER_ALLOW_LAST_LOCAL_LINK && h == lastHandle);
 }
 
-void MegaTCPServer::clearAllowedHandles()
+void MegaTCPServer::clearAllowedHandlesLocked()
 {
     allowedTokens.clear();
     tokensByHandle.clear();
     lastHandle = INVALID_HANDLE;
+}
+
+void MegaTCPServer::removeAllowedHandleLocked(MegaHandle handle)
+{
+    unregisterLocalLinkTokens(handle);
+    if (lastHandle == handle)
+    {
+        lastHandle = INVALID_HANDLE;
+    }
+}
+
+void MegaTCPServer::clearAllowedHandles()
+{
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    clearAllowedHandlesLocked();
 }
 
 char *MegaTCPServer::getLink(MegaNode *node, string protocol)
@@ -37750,9 +37852,23 @@ char *MegaTCPServer::getLink(MegaNode *node, string protocol)
         return NULL;
     }
 
-    lastHandle = node->getHandle();
-    const string token = getOrCreateLocalLinkToken(lastHandle);
+    string token;
+    {
+        std::lock_guard<std::mutex> lock(allowedLinksMutex);
+        token = issueLinkTokenLocked(node->getHandle());
+    }
 
+    return formatLink(node, protocol, token);
+}
+
+std::string MegaTCPServer::issueLinkTokenLocked(handle h)
+{
+    lastHandle = h;
+    return getOrCreateLocalLinkToken(h);
+}
+
+char* MegaTCPServer::formatLink(MegaNode* node, const string& protocol, const string& token)
+{
     string localhostIP = useIPv6 ? "[::1]" : "127.0.0.1";
 
     ostringstream oss;
@@ -37810,18 +37926,24 @@ char *MegaTCPServer::getLink(MegaNode *node, string protocol)
 
 set<handle> MegaTCPServer::getAllowedHandles()
 {
-    // A node is allowed while it holds a token, so the handles with a token are the allowed set.
+    // A node is allowed while it holds a live token. An expired token stays in the maps until the
+    // next sweep, but the node is no longer served, so it is not listed.
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
     set<handle> handles;
     for (const auto& entry: tokensByHandle)
     {
-        handles.insert(entry.first);
+        if (findLiveToken(entry.second))
+        {
+            handles.insert(entry.first);
+        }
     }
     return handles;
 }
 
 void MegaTCPServer::removeAllowedHandle(MegaHandle handle)
 {
-    unregisterLocalLinkTokens(handle);
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    removeAllowedHandleLocked(handle);
 }
 
 bool MegaTCPServer::isLocalLinkTokenRequired() const
@@ -37829,31 +37951,95 @@ bool MegaTCPServer::isLocalLinkTokenRequired() const
     return restrictedMode != MegaApi::TCP_SERVER_ALLOW_ALL;
 }
 
-bool MegaTCPServer::isTokenAllowed(const std::string& token, handle h) const
+bool MegaTCPServer::isAllowedLinkExpiredLocked(
+    std::chrono::steady_clock::time_point lastAccess) const
+{
+    return allowedLinkTtl >= std::chrono::seconds::zero() &&
+           (std::chrono::steady_clock::now() - lastAccess) > allowedLinkTtl;
+}
+
+MegaTCPServer::AllowedLinkToken* MegaTCPServer::findLiveToken(const std::string& token)
 {
     if (token.empty())
     {
-        return false;
+        return nullptr;
     }
 
     auto it = allowedTokens.find(token);
-    return it != allowedTokens.end() && it->second == h;
+    if (it == allowedTokens.end())
+    {
+        return nullptr;
+    }
+
+    if (isAllowedLinkExpiredLocked(it->second.lastAccess))
+    {
+        return nullptr;
+    }
+
+    return &it->second;
 }
 
-bool MegaTCPServer::isTokenKnown(const std::string& token) const
+bool MegaTCPServer::acceptToken(const std::string& token, handle h)
 {
-    if (token.empty())
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    AllowedLinkToken* entry = findLiveToken(token);
+    if (!entry || entry->nodeHandle != h)
     {
         return false;
     }
 
-    return allowedTokens.find(token) != allowedTokens.end();
+    entry->lastAccess = std::chrono::steady_clock::now();
+    return true;
+}
+
+bool MegaTCPServer::checkLinkToken(const std::string& token, handle h)
+{
+    if (isLocalLinkTokenRequired())
+    {
+        return acceptToken(token, h);
+    }
+
+    refreshUsedLink(token, h);
+    return true;
+}
+
+void MegaTCPServer::refreshUsedLink(const std::string& token, handle h)
+{
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (AllowedLinkToken* entry = findLiveToken(token))
+    {
+        entry->lastAccess = now;
+        return;
+    }
+
+    auto range = tokensByHandle.equal_range(h);
+    for (auto it = range.first; it != range.second; it++)
+    {
+        if (AllowedLinkToken* entry = findLiveToken(it->second))
+        {
+            entry->lastAccess = now;
+        }
+    }
+}
+
+bool MegaTCPServer::acceptTokenForAnyNode(const std::string& token)
+{
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    AllowedLinkToken* entry = findLiveToken(token);
+    if (!entry)
+    {
+        return false;
+    }
+
+    entry->lastAccess = std::chrono::steady_clock::now();
+    return true;
 }
 
 std::string MegaTCPServer::generateLocalLinkToken()
 {
     byte tokenBytes[LOCAL_LINK_TOKEN_BYTES];
-    megaApi->getMegaClient()->rng.genblock(tokenBytes, sizeof(tokenBytes));
+    tokenRng.genblock(tokenBytes, sizeof(tokenBytes));
     const string token =
         Base64::btoa(string(reinterpret_cast<const char*>(tokenBytes), sizeof(tokenBytes)));
     assert(token.size() == LOCAL_LINK_TOKEN_B64_LEN);
@@ -37864,22 +38050,38 @@ void MegaTCPServer::registerLocalLinkToken(const std::string& token, handle h)
 {
     assert(token.size() == LOCAL_LINK_TOKEN_B64_LEN);
     assert(allowedTokens.find(token) == allowedTokens.end());
-    allowedTokens[token] = h;
+    allowedTokens[token] = AllowedLinkToken{h, std::chrono::steady_clock::now()};
     tokensByHandle.emplace(h, token);
 }
 
 std::string MegaTCPServer::getOrCreateLocalLinkToken(handle h)
 {
+    std::string bestToken;
+    AllowedLinkToken* bestEntry = nullptr;
+
     auto range = tokensByHandle.equal_range(h);
     for (auto it = range.first; it != range.second; ++it)
     {
-        auto tokIt = allowedTokens.find(it->second);
-        if (tokIt != allowedTokens.end() && tokIt->second == h)
+        AllowedLinkToken* entry = findLiveToken(it->second);
+        if (!entry)
         {
-            return it->second;
+            continue;
+        }
+
+        if (!bestEntry || entry->lastAccess > bestEntry->lastAccess)
+        {
+            bestToken = it->second;
+            bestEntry = entry;
         }
     }
 
+    if (bestEntry)
+    {
+        bestEntry->lastAccess = std::chrono::steady_clock::now();
+        return bestToken;
+    }
+
+    expireIdleHandleLocked(h);
     const string token = generateLocalLinkToken();
     registerLocalLinkToken(token, h);
     return token;
@@ -37893,6 +38095,85 @@ void MegaTCPServer::unregisterLocalLinkTokens(handle h)
         allowedTokens.erase(it->second);
         it = tokensByHandle.erase(it);
     }
+}
+
+bool MegaTCPServer::hasLiveTokenLocked(handle h)
+{
+    auto range = tokensByHandle.equal_range(h);
+    for (auto it = range.first; it != range.second; it++)
+    {
+        if (findLiveToken(it->second))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MegaTCPServer::expireIdleHandleLocked(handle h)
+{
+    if (hasLiveTokenLocked(h))
+    {
+        return;
+    }
+
+    unregisterLocalLinkTokens(h);
+    onAllowedHandleExpired(h);
+}
+
+void MegaTCPServer::sweepExpiredAllowedLinks()
+{
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    for (auto it = allowedTokens.begin(); it != allowedTokens.end();)
+    {
+        if (!isAllowedLinkExpiredLocked(it->second.lastAccess))
+        {
+            it++;
+            continue;
+        }
+
+        const handle h = it->second.nodeHandle;
+        const std::string expiredToken = it->first;
+
+        auto range = tokensByHandle.equal_range(h);
+        for (auto rit = range.first; rit != range.second;)
+        {
+            if (rit->second == expiredToken)
+            {
+                rit = tokensByHandle.erase(rit);
+            }
+            else
+            {
+                rit++;
+            }
+        }
+
+        it = allowedTokens.erase(it);
+
+        if (tokensByHandle.find(h) == tokensByHandle.end())
+        {
+            if (lastHandle == h)
+            {
+                lastHandle = INVALID_HANDLE;
+            }
+            onAllowedHandleExpired(h);
+        }
+    }
+}
+
+void MegaTCPServer::onAllowedHandleExpired(handle /*h*/) {}
+
+void MegaTCPServer::onAllowedLinkSweepTimer(uv_timer_t* handle)
+{
+    MegaTCPServer* server = static_cast<MegaTCPServer*>(handle->data);
+    assert(server != NULL);
+    server->sweepExpiredAllowedLinks();
+}
+
+void MegaTCPServer::setAllowedLinkTtl(std::chrono::seconds ttl)
+{
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    allowedLinkTtl = ttl;
 }
 
 MegaTCPServer::LocalLinkPathPrefix
@@ -38554,15 +38835,22 @@ void MegaTCPServer::onCloseRequested(uv_async_t *handle)
         closeTCPConnection(tcpctx);
     }
 
+    uv_timer_stop(&tcpServer->allowedLinkSweepTimer);
     tcpServer->remainingcloseevents++;
-    LOG_verbose << "At onCloseRequested: closing server port = " << tcpServer->port << " remainingcloseevent = " << tcpServer->remainingcloseevents;
-    uv_close((uv_handle_t *)&tcpServer->server, onExitHandleClose);
+    LOG_verbose << "At onCloseRequested: closing allowedLinkSweepTimer port = " << tcpServer->port
+                << " remainingcloseevent = " << tcpServer->remainingcloseevents;
+    uv_close((uv_handle_t*)&tcpServer->allowedLinkSweepTimer, onExitHandleClose);
     tcpServer->remainingcloseevents++;
-    LOG_verbose << "At onCloseRequested: closing exit_handle port = " << tcpServer->port << " remainingcloseevent = " << tcpServer->remainingcloseevents;
-    uv_close((uv_handle_t *)&tcpServer->exit_handle, onExitHandleClose);
+    LOG_verbose << "At onCloseRequested: closing server port = " << tcpServer->port
+                << " remainingcloseevent = " << tcpServer->remainingcloseevents;
+    uv_close((uv_handle_t*)&tcpServer->server, onExitHandleClose);
+    tcpServer->remainingcloseevents++;
+    LOG_verbose << "At onCloseRequested: closing exit_handle port = " << tcpServer->port
+                << " remainingcloseevent = " << tcpServer->remainingcloseevents;
+    uv_close((uv_handle_t*)&tcpServer->exit_handle, onExitHandleClose);
 }
 
-void MegaTCPServer::closeConnection(MegaTCPContext *tcpctx)
+void MegaTCPServer::closeConnection(MegaTCPContext* tcpctx)
 {
     LOG_verbose << "At closeConnection port = " << tcpctx->server->port;
 #ifdef ENABLE_EVT_TLS
@@ -38928,24 +39216,43 @@ MegaHTTPServer::~MegaHTTPServer()
 
 bool MegaHTTPServer::isHandleWebDavAllowed(handle h)
 {
+    // Callers check the token first, and a new token for a node without a live link always comes
+    // after expireIdleHandleLocked(), so the permission found here was granted with that token.
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
     return allowedWebDavHandles.count(h) > 0;
+}
+
+void MegaHTTPServer::onAllowedHandleExpired(handle h)
+{
+    allowedWebDavHandles.erase(h);
 }
 
 void MegaHTTPServer::clearAllowedHandles()
 {
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
     allowedWebDavHandles.clear();
-    MegaTCPServer::clearAllowedHandles();
+    clearAllowedHandlesLocked();
 }
 
 void MegaHTTPServer::removeAllowedHandle(MegaHandle handle)
 {
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
     allowedWebDavHandles.erase(handle);
-    MegaTCPServer::removeAllowedHandle(handle);
+    removeAllowedHandleLocked(handle);
 }
 
 set<handle> MegaHTTPServer::getAllowedWebDavHandles()
 {
-    return allowedWebDavHandles;
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    set<handle> handles;
+    for (handle h: allowedWebDavHandles)
+    {
+        if (hasLiveTokenLocked(h))
+        {
+            handles.insert(h);
+        }
+    }
+    return handles;
 }
 
 void MegaHTTPServer::enableFileServer(bool enable)
@@ -39006,8 +39313,16 @@ void MegaHTTPServer::clearPublicNodesCache()
 
 char *MegaHTTPServer::getWebDavLink(MegaNode *node)
 {
-    allowedWebDavHandles.insert(node->getHandle());
-    return getLink(node);
+    string token;
+    {
+        // The permission is granted under the same lock that issues the token. A token issued for
+        // a node without a live link drops the permission, see expireIdleHandleLocked(), so the
+        // permission has to come after it.
+        std::lock_guard<std::mutex> lock(allowedLinksMutex);
+        token = issueLinkTokenLocked(node->getHandle());
+        allowedWebDavHandles.insert(node->getHandle());
+    }
+    return formatLink(node, "http", token);
 }
 
 int MegaHTTPServer::onMessageBegin(http_parser *)
@@ -39806,8 +40121,7 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
     }
 
     handle h = MegaApi::base64ToHandle(httpctx->nodehandle.c_str());
-    if (httpctx->server->isLocalLinkTokenRequired() &&
-        !httpctx->server->isTokenAllowed(httpctx->linktoken, h))
+    if (!httpctx->server->checkLinkToken(httpctx->linktoken, h))
     {
         LOG_debug << httpctx->getLogName() << "Forbidden due to invalid or missing link token";
         response << "HTTP/1.1 403 Forbidden\r\n"
@@ -41989,8 +42303,7 @@ MegaNode* MegaFTPServer::getNodeByFtpPath(MegaFTPContext* ftpctx,
             return NULL;
         }
         const string& tokenForAuth = candidateToken.empty() ? ftpctx->linktoken : candidateToken;
-        if (isLocalLinkTokenRequired() &&
-            !isTokenAllowed(tokenForAuth, baseFolderNode->getHandle()))
+        if (!checkLinkToken(tokenForAuth, baseFolderNode->getHandle()))
         {
             delete baseFolderNode;
             return NULL;
@@ -42038,8 +42351,6 @@ bool MegaFTPServer::isFtpSessionAuthorizedForHandle(MegaFTPContext* ftpctx, hand
 
 bool MegaFTPServer::isFtpTokenAuthorizedForHandle(const string& token, handle h)
 {
-    const bool tokenRequired = isLocalLinkTokenRequired();
-
     // Walk the ancestors and accept as soon as one of them is both served and covered by the
     // token. Stopping at the nearest served ancestor would be wrong: nesting two served
     // folders mints a token per folder, so a session holding the outer folder's token would be
@@ -42049,7 +42360,7 @@ bool MegaFTPServer::isFtpTokenAuthorizedForHandle(const string& token, handle h)
     while (n)
     {
         const handle current = n->getHandle();
-        if (isHandleAllowed(current) && (!tokenRequired || isTokenAllowed(token, current)))
+        if (isHandleAllowed(current) && checkLinkToken(token, current))
         {
             return true;
         }
@@ -42282,7 +42593,7 @@ std::string MegaFTPServer::cd(string newpath, MegaFTPContext* ftpctx)
         // mode would instead refuse a link that outlived a server restart, which cleared the
         // tokens, and keeping those working without a valid token is the whole point of
         // TCP_SERVER_ALLOW_ALL. The reply is left as it is for that reason.
-        if (tokenonly && isLocalLinkTokenRequired() && !isTokenKnown(cdtoken))
+        if (tokenonly && isLocalLinkTokenRequired() && !acceptTokenForAnyNode(cdtoken))
         {
             LOG_warn << "Ftp client presented a link token that is not allowed";
             response = "550 CWD not Found.";

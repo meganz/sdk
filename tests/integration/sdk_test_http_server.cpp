@@ -24,7 +24,9 @@
 
 #include "easy_curl.h"
 #include "mega/common/testing/utility.h"
+#include "mega/scoped_helpers.h"
 #include "mega/utils.h"
+#include "megaapi_impl.h"
 #include "sdk_server_test_utils.h"
 #include "sdk_test_utils.h"
 
@@ -439,6 +441,59 @@ TEST_F(SdkHttpServerTest, httpServerEnableSubtitlesSupport)
     megaApi[0]->httpServerEnableSubtitlesSupport(false);
     EXPECT_FALSE(megaApi[0]->httpServerIsSubtitlesSupportEnabled());
     CASE_info << "finished";
+}
+
+/**
+ * Local links may be minted from the API thread while the server loop validates tokens for
+ * in-flight requests. getLink() writes the token maps under allowedLinksMutex,
+ * and request handling reads and refreshes them from the server thread, so concurrent mint and
+ * serve must not race.
+ */
+TEST_F(SdkHttpServerTest, HttpServerConcurrentLocalLinkMint)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::string testFileContent = "HTTP server concurrent local link mint";
+    std::unique_ptr<MegaNode> uploadedNode =
+        uploadFile(0, "test_http_link_concurrent.txt", testFileContent);
+    ASSERT_NE(uploadedNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    MegaNode* node = uploadedNode.get();
+    std::atomic<bool> stopMinting{false};
+    std::thread minter(
+        [api, node, &stopMinting]()
+        {
+            while (!stopMinting)
+            {
+                std::unique_ptr<char[]> freshLink(api->httpServerGetLocalLink(node));
+            }
+        });
+
+    // The minter has to be stopped and joined on every way out of the test, a fatal failure below
+    // included, or the thread outlives its std::thread and the process ends. Declared after the
+    // thread so that it is destroyed first and the join happens while the thread still exists.
+    const auto stopMinter = makeScopedDestructor(
+        [&stopMinting, &minter]()
+        {
+            stopMinting = true;
+            minter.join();
+        });
+
+    for (int i = 0; i < 50; i++)
+    {
+        auto response = HttpClient::get(url);
+        EXPECT_EQ(200, response.statusCode);
+        EXPECT_EQ(testFileContent, response.body);
+    }
 }
 
 TEST_F(SdkHttpServerTest, httpServerSetMaxBufferSize)
@@ -3753,4 +3808,322 @@ TEST_F(SdkHttpServerTest, LocalLinkTokenSubtitlesSupport)
     auto noTokenSubtitleResponse = HttpClient::get(linkWithoutToken(subtitleUrl));
     EXPECT_EQ(403, noTokenSubtitleResponse.statusCode);
 }
+
+/**
+ * A local link expires after a period of inactivity, while active use keeps it alive.
+ *
+ * The link lifetime is shortened through MegaApi::httpServerSetLinkTtl so the idle timeout can be
+ * exercised in seconds instead of the default of four hours.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkExpiresAfterIdleTtl)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::string testFileContent = "token ttl test";
+    std::unique_ptr<MegaNode> uploadedNode = uploadFile(0, "test_http_ttl.txt", testFileContent);
+    ASSERT_NE(uploadedNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    const std::chrono::seconds ttl{5};
+    api->httpServerSetLinkTtl(static_cast<int>(ttl.count()));
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(link, nullptr);
+    std::string url = link.get();
+
+    // Active use keeps the link alive well past the idle timeout, because every request with a
+    // valid token refreshes the deadline. The requests go on for twice the TTL, so the later ones
+    // come after a link that is not refreshed would have expired. A request and the pause after it
+    // take far less than the TTL, which leaves room for a slow machine or a slow request.
+    const auto activeSince = std::chrono::steady_clock::now();
+    int sentAfterTtl = 0;
+    while (std::chrono::steady_clock::now() < activeSince + 2 * ttl)
+    {
+        if (std::chrono::steady_clock::now() > activeSince + ttl)
+        {
+            sentAfterTtl++;
+        }
+        auto activeResponse = HttpClient::get(url);
+        EXPECT_EQ(200, activeResponse.statusCode) << "A link in use expired";
+        EXPECT_EQ(testFileContent, activeResponse.body);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    EXPECT_GT(sentAfterTtl, 0) << "No request was sent later than the TTL, the loop was too slow "
+                                  "to test the refresh";
+
+    // After staying idle longer than the timeout, the link is rejected.
+    std::this_thread::sleep_for(ttl + std::chrono::seconds(3));
+    auto expiredResponse = HttpClient::get(url);
+    EXPECT_EQ(403, expiredResponse.statusCode);
+
+    // A freshly created link works again, so the server itself is still serving.
+    std::unique_ptr<char[]> freshLink(api->httpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(freshLink, nullptr);
+    auto freshResponse = HttpClient::get(freshLink.get());
+    EXPECT_EQ(200, freshResponse.statusCode);
+    EXPECT_EQ(testFileContent, freshResponse.body);
+}
+
+/**
+ * The WEBDAV permission ends with the link it came with.
+ *
+ * An expired link stays in memory until the next sweep, which runs once a minute. Until then the
+ * node must already count as released: it is not listed, and a new plain link of it does not get
+ * the WEBDAV permission of the expired one. The test stays well inside the sweep interval.
+ */
+TEST_F(SdkHttpServerTest, WebDavPermissionDoesNotOutliveItsLink)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    api->httpServerEnableFileServer(true);
+    api->httpServerEnableFolderServer(true);
+
+    std::unique_ptr<MegaNode> folder = createFolder(0, "webdav_expiry_folder");
+    ASSERT_NE(folder, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    const std::chrono::seconds ttl{2};
+    api->httpServerSetLinkTtl(static_cast<int>(ttl.count()));
+
+    std::unique_ptr<char[]> webDavLink(api->httpServerGetLocalWebDavLink(folder.get()));
+    ASSERT_NE(webDavLink, nullptr);
+    ASSERT_TRUE(isServedThroughWebDav(api, folder->getHandle()));
+
+    std::this_thread::sleep_for(ttl + std::chrono::seconds(3));
+
+    EXPECT_FALSE(isServedThroughWebDav(api, folder->getHandle()))
+        << "An expired WEBDAV link was still listed";
+    std::unique_ptr<MegaStringList> webDavLinks(api->httpServerGetWebDavLinks());
+    ASSERT_NE(webDavLinks, nullptr);
+    EXPECT_EQ(0, webDavLinks->size()) << "An expired WEBDAV link was issued again";
+
+    // The server answers a PUT only once the upload has finished, so the node would already exist.
+    std::unique_ptr<char[]> plainLink(api->httpServerGetLocalLink(folder.get()));
+    ASSERT_NE(plainLink, nullptr);
+    EXPECT_NE(std::string(webDavLink.get()), plainLink.get());
+    const std::string refusedName = "put_after_expiry.txt";
+    auto refusedPut =
+        HttpClient::request(std::string(plainLink.get()) + "/" + refusedName, "PUT", {}, "data");
+    EXPECT_EQ(405, refusedPut.statusCode)
+        << "A plain link got the WEBDAV permission of an expired link";
+    std::unique_ptr<MegaNode> refused(api->getChildNode(folder.get(), refusedName.c_str()));
+    EXPECT_EQ(refused, nullptr);
+
+    // Positive control: asking for the WEBDAV link again grants the permission to the live link.
+    std::unique_ptr<char[]> webDavAgain(api->httpServerGetLocalWebDavLink(folder.get()));
+    ASSERT_NE(webDavAgain, nullptr);
+    EXPECT_EQ(std::string(plainLink.get()), webDavAgain.get());
+    const std::string acceptedName = "put_with_webdav.txt";
+    auto acceptedPut =
+        HttpClient::request(std::string(webDavAgain.get()) + "/" + acceptedName, "PUT", {}, "data");
+    EXPECT_EQ(201, acceptedPut.statusCode);
+}
+
+/**
+ * A local link with the lifetime turned off survives an idle period that ends a link with a
+ * lifetime, which is what an application holding a long lived mount needs.
+ *
+ * Both halves of the test stay idle for the same time, so the second one passing says something
+ * about the setting and not about the wait being too short.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkNeverExpiresWhenTtlIsDisabled)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::string testFileContent = "token without ttl test";
+    std::unique_ptr<MegaNode> uploadedNode = uploadFile(0, "test_http_no_ttl.txt", testFileContent);
+    ASSERT_NE(uploadedNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    const std::chrono::seconds shortTtl{3};
+    // Enough over the lifetime that the check does not depend on scheduling jitter, including
+    // under sanitizers.
+    const auto idleGap = shortTtl + std::chrono::seconds(3);
+
+    api->httpServerSetLinkTtl(static_cast<int>(shortTtl.count()));
+    std::unique_ptr<char[]> expiringLink(api->httpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(expiringLink, nullptr);
+    ASSERT_EQ(200, HttpClient::get(expiringLink.get()).statusCode);
+
+    std::this_thread::sleep_for(idleGap);
+    EXPECT_EQ(403, HttpClient::get(expiringLink.get()).statusCode)
+        << "A link with a lifetime of a few seconds was still served after the idle gap";
+
+    // The same wait once the lifetime is turned off.
+    api->httpServerSetLinkTtl(MegaApi::LOCAL_LINK_TTL_NEVER);
+    std::unique_ptr<char[]> permanentLink(api->httpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(permanentLink, nullptr);
+    ASSERT_EQ(200, HttpClient::get(permanentLink.get()).statusCode);
+
+    std::this_thread::sleep_for(idleGap);
+    auto idleResponse = HttpClient::get(permanentLink.get());
+    EXPECT_EQ(200, idleResponse.statusCode) << "A link set never to expire was refused when idle";
+    EXPECT_EQ(testFileContent, idleResponse.body);
+}
+
+/**
+ * The link lifetime is a setting of its own: it answers in seconds, it takes a value before the
+ * server runs, and it keeps it once the server has stopped.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTtlSettingIsReportedInSeconds)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    // The value in force always comes back as a number of seconds, so a caller never has to work
+    // out what LOCAL_LINK_TTL_DEFAULT stands for.
+    const int defaultTtl = api->httpServerGetLinkTtl();
+    EXPECT_GT(defaultTtl, 0);
+
+    api->httpServerSetLinkTtl(120);
+    EXPECT_EQ(120, api->httpServerGetLinkTtl());
+
+    api->httpServerSetLinkTtl(MegaApi::LOCAL_LINK_TTL_NEVER);
+    EXPECT_EQ(MegaApi::LOCAL_LINK_TTL_NEVER, api->httpServerGetLinkTtl());
+
+    // Every negative value means the same thing. A lifetime that has already run out is not
+    // something a caller can ask for.
+    api->httpServerSetLinkTtl(-3600);
+    EXPECT_EQ(MegaApi::LOCAL_LINK_TTL_NEVER, api->httpServerGetLinkTtl());
+
+    api->httpServerSetLinkTtl(MegaApi::LOCAL_LINK_TTL_DEFAULT);
+    EXPECT_EQ(defaultTtl, api->httpServerGetLinkTtl());
+
+    // The setting belongs to the MegaApi object and not to a running server, so starting and
+    // stopping one leaves it alone.
+    api->httpServerSetLinkTtl(MegaApi::LOCAL_LINK_TTL_NEVER);
+    {
+        auto server = scopedHttpServer(api);
+        ASSERT_TRUE(server);
+        EXPECT_EQ(MegaApi::LOCAL_LINK_TTL_NEVER, api->httpServerGetLinkTtl());
+    }
+    EXPECT_EQ(MegaApi::LOCAL_LINK_TTL_NEVER, api->httpServerGetLinkTtl());
+}
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+/**
+ * The background sweep releases expired links: once a link passes the idle timeout, the sweep drops
+ * the authorised handle, its tokens and the WebDAV permission, bounding the memory the server
+ * holds.
+ *
+ * The sweep is invoked synchronously through a testing-only hook so the test does not depend on the
+ * production sweep interval.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkSweepReleasesExpiredHandles)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::string testFileContent = "token sweep test";
+    std::unique_ptr<MegaNode> uploadedNode = uploadFile(0, "test_http_sweep.txt", testFileContent);
+    ASSERT_NE(uploadedNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    const std::chrono::seconds ttl{2};
+    api->httpServerSetLinkTtl(static_cast<int>(ttl.count()));
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalWebDavLink(uploadedNode.get()));
+    ASSERT_NE(link, nullptr);
+    std::string url = link.get();
+
+    auto validResponse = HttpClient::get(url);
+    EXPECT_EQ(200, validResponse.statusCode);
+    EXPECT_TRUE(isServedThroughWebDav(api, uploadedNode->getHandle()));
+
+    // The freshly created link holds exactly one authorised handle. A sweep before the timeout must
+    // not release it.
+    EXPECT_EQ(1u, MegaApiImpl::ImplOf(api)->httpServerAllowedHandleCountForTesting());
+    MegaApiImpl::ImplOf(api)->httpServerSweepExpiredLinksForTesting();
+    EXPECT_EQ(1u, MegaApiImpl::ImplOf(api)->httpServerAllowedHandleCountForTesting());
+    EXPECT_TRUE(isServedThroughWebDav(api, uploadedNode->getHandle()));
+
+    // After the idle timeout the sweep releases the handle together with its tokens and WebDAV
+    // permission.
+    std::this_thread::sleep_for(ttl + std::chrono::seconds(3));
+    MegaApiImpl::ImplOf(api)->httpServerSweepExpiredLinksForTesting();
+    EXPECT_EQ(0u, MegaApiImpl::ImplOf(api)->httpServerAllowedHandleCountForTesting());
+    EXPECT_FALSE(isServedThroughWebDav(api, uploadedNode->getHandle()));
+
+    auto expiredResponse = HttpClient::get(url);
+    EXPECT_EQ(403, expiredResponse.statusCode);
+}
+
+/**
+ * A link in use does not expire in TCP_SERVER_ALLOW_ALL either.
+ *
+ * That mode does not check the token, but its requests still refresh the idle deadline of the link
+ * they use. A WEBDAV link used more often than its lifetime keeps the WEBDAV permission across a
+ * sweep, also when the requests carry no token, while the same link left idle loses it.
+ */
+TEST_F(SdkHttpServerTest, AllowAllLinkInUseKeepsWebDavPermission)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    api->httpServerEnableFileServer(true);
+    api->httpServerEnableFolderServer(true);
+
+    std::unique_ptr<MegaNode> folder = createFolder(0, "allow_all_ttl_folder");
+    ASSERT_NE(folder, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+    api->httpServerSetRestrictedMode(MegaApi::TCP_SERVER_ALLOW_ALL);
+
+    const std::chrono::seconds ttl{3};
+    api->httpServerSetLinkTtl(static_cast<int>(ttl.count()));
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalWebDavLink(folder.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+    const auto propfind = [](const std::string& target)
+    {
+        return HttpClient::request(target, "PROPFIND", {{"Depth", "0"}}).statusCode;
+    };
+
+    // A request every second for twice the lifetime, then a sweep.
+    const auto useFor = [&](const std::string& target)
+    {
+        const auto until = std::chrono::steady_clock::now() + 2 * ttl;
+        while (std::chrono::steady_clock::now() < until)
+        {
+            EXPECT_EQ(207, propfind(target));
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        MegaApiImpl::ImplOf(api)->httpServerSweepExpiredLinksForTesting();
+    };
+
+    useFor(url);
+    EXPECT_TRUE(isServedThroughWebDav(api, folder->getHandle()))
+        << "A link in use lost its WEBDAV permission after its lifetime";
+    EXPECT_EQ(207, propfind(url));
+
+    // The token is optional in this mode, so requests without it keep the link of the node too.
+    useFor(linkWithoutToken(url));
+    EXPECT_TRUE(isServedThroughWebDav(api, folder->getHandle()))
+        << "A link used without its token lost its WEBDAV permission after its lifetime";
+    EXPECT_EQ(207, propfind(url));
+
+    // Positive control: the lifetime is in force in this mode, so the link expires once idle.
+    std::this_thread::sleep_for(ttl + std::chrono::seconds(3));
+    MegaApiImpl::ImplOf(api)->httpServerSweepExpiredLinksForTesting();
+    EXPECT_FALSE(isServedThroughWebDav(api, folder->getHandle()));
+    EXPECT_EQ(405, propfind(url));
+}
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
 }

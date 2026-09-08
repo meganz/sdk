@@ -5329,6 +5329,16 @@ int MegaApi::httpServerGetMaxOutputSize()
     return pImpl->httpServerGetMaxOutputSize();
 }
 
+void MegaApi::httpServerSetLinkTtl(int ttlSeconds)
+{
+    pImpl->httpServerSetLinkTtl(ttlSeconds);
+}
+
+int MegaApi::httpServerGetLinkTtl()
+{
+    return pImpl->httpServerGetLinkTtl();
+}
+
 void MegaApi::httpServerSetThrottleBitrate(unsigned long long bitrateBps)
 {
     pImpl->httpServerSetThrottleBitrate(bitrateBps);
@@ -5423,6 +5433,16 @@ void MegaApi::ftpServerSetMaxOutputSize(int outputSize)
 int MegaApi::ftpServerGetMaxOutputSize()
 {
     return pImpl->ftpServerGetMaxOutputSize();
+}
+
+void MegaApi::ftpServerSetLinkTtl(int ttlSeconds)
+{
+    pImpl->ftpServerSetLinkTtl(ttlSeconds);
+}
+
+int MegaApi::ftpServerGetLinkTtl()
+{
+    return pImpl->ftpServerGetLinkTtl();
 }
 
 #endif

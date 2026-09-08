@@ -8904,8 +8904,10 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * The default value of this property is HTTPServerAllowCreatedLocalLinks
  *
  * The state of this option is preserved even if the HTTP server is restarted, but the
- * the HTTP proxy server only remembers the generated links since the last call to
- * [MEGASdk httpServerStart]
+ * list of authorised local links is cleared on each call to [MEGASdk httpServerStart].
+ * While the server keeps running, each local link also expires after four hours without
+ * a request with a valid token. Each request with a valid token refreshes that idle deadline,
+ * so an active streaming session does not expire.
  *
  * When the restricted mode is not HTTPServerAllowAll, per-link token validation is also enforced.
  * Setting HTTPServerAllowAll is the only way to serve nodes without a token.
@@ -8938,6 +8940,10 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * The default value of this property is HTTPServerAllowCreatedLocalLinks
  *
  * See [MEGASdk httpServerEnableRestrictedMode] and [MEGASdk httpServerStart]
+ *
+ * Authorised local links are cleared on each call to [MEGASdk httpServerStart]. While the server
+ * keeps running, each link also expires after four hours without a request with a valid token.
+ * Each request with a valid token refreshes that idle deadline.
  *
  * Even if nodes are allowed to be served by this function, restrictions related to
  * other configuration options ([MEGASdk httpServerEnableFileServer],
@@ -9030,6 +9036,14 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * per-link token. The node name is included for player compatibility and readability. Knowing or
  * guessing a node name grants no access on its own, and a request is not authorised on the basis
  * of the name matching the served node.
+ *
+ * The returned link expires after four hours without a request with a valid token. Each request
+ * with a valid token refreshes that idle deadline. Calling [MEGASdk httpServerStart] clears every
+ * authorised link. Call [MEGASdk httpServerGetLocalLink] again when a link has expired.
+ *
+ * Calling this function again for a node whose link is still valid returns the same URL and
+ * refreshes its idle deadline too. A new URL is issued only once the previous one has expired or
+ * has been revoked.
  *
  * The HTTP proxy server must be running before using this function, otherwise
  * it will return nil.

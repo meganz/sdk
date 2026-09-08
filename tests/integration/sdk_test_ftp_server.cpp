@@ -9,6 +9,7 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -555,6 +556,56 @@ TEST_F(SdkFtpServerTest, LocalLinkTokenRequired)
         EXPECT_EQ(CURLE_QUOTE_ERROR, refused.curlCode)
             << "Entering the token directory with an unknown token was accepted. Control log:\n"
             << refused.controlLog;
+    }
+}
+
+/**
+ * Local links may be minted from the API thread while the FTP server validates tokens on its loop
+ * thread during client requests. ftpServerGetLocalLink() writes the token maps
+ * under allowedLinksMutex, and request handling reads and refreshes them from the server thread,
+ * so concurrent mint and serve must not race.
+ */
+TEST_F(SdkFtpServerTest, FtpServerConcurrentLocalLinkMint)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string content = "ftp concurrent local link mint";
+    std::unique_ptr<MegaNode> node = uploadFile(0, "test_ftp_link_concurrent.txt", content);
+    ASSERT_NE(node, nullptr);
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(node.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    MegaNode* nodePtr = node.get();
+    std::atomic<bool> stopMinting{false};
+    std::thread minter(
+        [api, nodePtr, &stopMinting]()
+        {
+            while (!stopMinting)
+            {
+                std::unique_ptr<char[]> freshLink(api->ftpServerGetLocalLink(nodePtr));
+            }
+        });
+
+    // The minter has to be stopped and joined on every way out of the test, a fatal failure below
+    // included, or the thread outlives its std::thread and the process ends. Declared after the
+    // thread so that it is destroyed first and the join happens while the thread still exists.
+    const auto stopMinter = makeScopedDestructor(
+        [&stopMinting, &minter]()
+        {
+            stopMinting = true;
+            minter.join();
+        });
+
+    for (int i = 0; i < 50; i++)
+    {
+        EXPECT_EQ(CURLE_OK, ftpAccess(url, CURLFTPMETHOD_NOCWD));
     }
 }
 
@@ -3161,4 +3212,204 @@ TEST_F(SdkFtpServerTest, SecondLinkOnOneConnectionKeepsTheWorkingLink)
     std::unique_ptr<MegaNode> newFolder{
         api->getChildNode(workingFolder.get(), newFolderName.c_str())};
     EXPECT_NE(newFolder, nullptr) << "MKD did not create the folder in the working directory";
+}
+
+/**
+ * A local link with the lifetime turned off survives an idle period that ends a link with a
+ * lifetime. This is what an application holding a long lived FTP mount needs.
+ *
+ * The lifetime is set before the server starts, which is also how such an application does it, so
+ * the test covers the setting reaching a server that did not exist when it was made.
+ */
+TEST_F(SdkFtpServerTest, LocalLinkNeverExpiresWhenTtlIsDisabled)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> uploadedNode = uploadFile(0, "test_ftp_no_ttl.txt", "no ttl content");
+    ASSERT_NE(uploadedNode, nullptr);
+
+    const std::chrono::seconds shortTtl{3};
+    // Enough over the lifetime that the check does not depend on scheduling jitter, including
+    // under sanitizers.
+    const auto idleGap = shortTtl + std::chrono::seconds(3);
+
+    api->ftpServerSetLinkTtl(static_cast<int>(shortTtl.count()));
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> expiringLink(api->ftpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(expiringLink, nullptr);
+    const std::string expiringUrl = expiringLink.get();
+    ASSERT_EQ(CURLE_OK, ftpAccess(expiringUrl, CURLFTPMETHOD_NOCWD));
+
+    std::this_thread::sleep_for(idleGap);
+    EXPECT_NE(CURLE_OK, ftpAccess(expiringUrl, CURLFTPMETHOD_NOCWD))
+        << "A link with a lifetime of a few seconds was still served after the idle gap";
+
+    // The same wait once the lifetime is turned off.
+    api->ftpServerSetLinkTtl(MegaApi::LOCAL_LINK_TTL_NEVER);
+    std::unique_ptr<char[]> permanentLink(api->ftpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(permanentLink, nullptr);
+    const std::string permanentUrl = permanentLink.get();
+    ASSERT_EQ(CURLE_OK, ftpAccess(permanentUrl, CURLFTPMETHOD_NOCWD));
+
+    std::this_thread::sleep_for(idleGap);
+    EXPECT_EQ(CURLE_OK, ftpAccess(permanentUrl, CURLFTPMETHOD_NOCWD))
+        << "A link set never to expire was refused when idle";
+}
+
+/**
+ * A local link expires after a period of inactivity, while active use keeps it alive.
+ *
+ * The FTP counterpart of the HTTP test of the same name, in the mode that requires the token. A
+ * path that carries the token and changing into the token directory refresh the link in different
+ * places, so each of them keeps the link alive on its own for twice the TTL.
+ */
+TEST_F(SdkFtpServerTest, LocalLinkExpiresAfterIdleTtl)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> node = uploadFile(0, "test_ftp_ttl.txt", "ftp ttl content");
+    ASSERT_NE(node, nullptr);
+
+    const std::chrono::seconds ttl{5};
+    api->ftpServerSetLinkTtl(static_cast<int>(ttl.count()));
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(node.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    const auto throughPath = [&url]()
+    {
+        return ftpAccess(url, CURLFTPMETHOD_NOCWD) == CURLE_OK;
+    };
+    const auto intoTokenDirectory = [&url]()
+    {
+        return FtpTestClient::runControlCommands(ftpBaseUrl(url), {enterTokenCommand(url)})
+                   .curlCode == CURLE_OK;
+    };
+
+    // Uses the link every second for twice the TTL, so the later uses come after a link that is
+    // not refreshed would have expired.
+    const auto useFor = [ttl](const std::string& how, const std::function<bool()>& use)
+    {
+        SCOPED_TRACE(how);
+        const auto activeSince = std::chrono::steady_clock::now();
+        int sentAfterTtl = 0;
+        while (std::chrono::steady_clock::now() < activeSince + 2 * ttl)
+        {
+            if (std::chrono::steady_clock::now() > activeSince + ttl)
+            {
+                sentAfterTtl++;
+            }
+            EXPECT_TRUE(use()) << "A link in use expired";
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        EXPECT_GT(sentAfterTtl, 0) << "No request was sent later than the TTL, the loop was too "
+                                      "slow to test the refresh";
+    };
+    useFor("path with the token", throughPath);
+    useFor("CWD into the token directory", intoTokenDirectory);
+
+    // After staying idle longer than the timeout, the link is rejected both ways.
+    std::this_thread::sleep_for(ttl + std::chrono::seconds(3));
+    EXPECT_FALSE(throughPath());
+    EXPECT_FALSE(intoTokenDirectory());
+
+    // A freshly created link works again, so the server itself is still serving.
+    std::unique_ptr<char[]> freshLink(api->ftpServerGetLocalLink(node.get()));
+    ASSERT_NE(freshLink, nullptr);
+    EXPECT_EQ(CURLE_OK, ftpAccess(freshLink.get(), CURLFTPMETHOD_NOCWD));
+}
+
+/**
+ * A link in use does not expire in TCP_SERVER_ALLOW_ALL either.
+ *
+ * That mode does not check the token, but its requests still refresh the idle deadline of the link
+ * they use. Two ways of using the link are covered: a path that carries the token, and changing
+ * into the link first, so later commands use the token of the session.
+ */
+TEST_F(SdkFtpServerTest, AllowAllLinkInUseDoesNotExpire)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> node = uploadFile(0, "test_ftp_allow_all_ttl.txt", "allow all ttl");
+    ASSERT_NE(node, nullptr);
+
+    const std::chrono::seconds ttl{3};
+    api->ftpServerSetLinkTtl(static_cast<int>(ttl.count()));
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+    api->ftpServerSetRestrictedMode(MegaApi::TCP_SERVER_ALLOW_ALL);
+
+    std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(node.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    // Uses the link every second for twice the lifetime.
+    const auto useFor = [&url, ttl](const long fileMethod)
+    {
+        const auto until = std::chrono::steady_clock::now() + 2 * ttl;
+        while (std::chrono::steady_clock::now() < until)
+        {
+            EXPECT_EQ(CURLE_OK, ftpAccess(url, fileMethod));
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    };
+
+    useFor(CURLFTPMETHOD_NOCWD);
+    EXPECT_TRUE(isFtpAllowedNode(api, node->getHandle()))
+        << "A link used through paths with its token expired";
+
+    useFor(CURLFTPMETHOD_MULTICWD);
+    EXPECT_TRUE(isFtpAllowedNode(api, node->getHandle()))
+        << "A link used through the working directory expired";
+
+    // Positive control: the lifetime is in force in this mode, so the link expires once idle.
+    std::this_thread::sleep_for(ttl + std::chrono::seconds(3));
+    EXPECT_FALSE(isFtpAllowedNode(api, node->getHandle()));
+}
+
+/**
+ * The FTP link lifetime is a setting of its own: it answers in seconds, it takes a value before the
+ * server runs, it keeps it once the server has stopped, and it is separate from the one of the HTTP
+ * server.
+ */
+TEST_F(SdkFtpServerTest, LocalLinkTtlSettingIsReportedInSeconds)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const int defaultTtl = api->ftpServerGetLinkTtl();
+    EXPECT_GT(defaultTtl, 0);
+
+    api->ftpServerSetLinkTtl(120);
+    EXPECT_EQ(120, api->ftpServerGetLinkTtl());
+    EXPECT_EQ(defaultTtl, api->httpServerGetLinkTtl()) << "The FTP setting changed the HTTP one";
+
+    api->ftpServerSetLinkTtl(MegaApi::LOCAL_LINK_TTL_NEVER);
+    EXPECT_EQ(MegaApi::LOCAL_LINK_TTL_NEVER, api->ftpServerGetLinkTtl());
+
+    api->ftpServerSetLinkTtl(-3600);
+    EXPECT_EQ(MegaApi::LOCAL_LINK_TTL_NEVER, api->ftpServerGetLinkTtl());
+
+    api->ftpServerSetLinkTtl(MegaApi::LOCAL_LINK_TTL_DEFAULT);
+    EXPECT_EQ(defaultTtl, api->ftpServerGetLinkTtl());
+
+    api->ftpServerSetLinkTtl(MegaApi::LOCAL_LINK_TTL_NEVER);
+    {
+        auto server = scopedFtpServer(api);
+        ASSERT_TRUE(server);
+        EXPECT_EQ(MegaApi::LOCAL_LINK_TTL_NEVER, api->ftpServerGetLinkTtl());
+    }
+    EXPECT_EQ(MegaApi::LOCAL_LINK_TTL_NEVER, api->ftpServerGetLinkTtl());
 }
