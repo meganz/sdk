@@ -40023,10 +40023,7 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
 
     if (parser->method == HTTP_PROPFIND)
     {
-        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://" +
-                         httpctx->host + "/" +
-                         (httpctx->linktoken.empty() ? "" : httpctx->linktoken + "/") +
-                         httpctx->nodehandle + "/" + httpctx->nodename + "/";
+        const string baseURL = httpctx->webDavBaseUrl();
         string resstr =
             getWebDavPropFindResponseForNode(baseURL, httpctx->subpathrelative, node, httpctx);
         sendHeaders(httpctx, &resstr);
@@ -40232,10 +40229,7 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
 
         MegaNode* newParentNode = NULL;
         string newname;
-        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://" +
-                         httpctx->host + "/" +
-                         (httpctx->linktoken.empty() ? "" : httpctx->linktoken + "/") +
-                         httpctx->nodehandle + "/" + httpctx->nodename + "/";
+        const string baseURL = httpctx->webDavBaseUrl();
 
         string dest;
         URLCodec::unescape(&httpctx->destination, &dest);
@@ -40463,10 +40457,7 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
             return 0;
         }
 
-        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://" +
-                         httpctx->host + "/" +
-                         (httpctx->linktoken.empty() ? "" : httpctx->linktoken + "/") +
-                         httpctx->nodehandle + "/" + httpctx->nodename + "/";
+        const string baseURL = httpctx->webDavBaseUrl();
 
         string dest;
         URLCodec::unescape(&httpctx->destination, &dest);
@@ -41359,6 +41350,17 @@ MegaHTTPContext::~MegaHTTPContext()
     }
     delete [] messageBody;
     uv_mutex_destroy(&mutex_responses);
+}
+
+std::string MegaHTTPContext::webDavBaseUrl() const
+{
+    std::string url = std::string("http") + (server->useTLS ? "s" : "") + "://" + host + "/";
+    if (!linktoken.empty())
+    {
+        url += linktoken + "/";
+    }
+    url += nodehandle + "/" + nodename + "/";
+    return url;
 }
 
 void MegaHTTPContext::onTransferStart(MegaApi*, [[maybe_unused]] MegaTransfer* transfer)

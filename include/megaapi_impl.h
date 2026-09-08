@@ -7055,6 +7055,9 @@ public:
     {
         return logname;
     }
+
+    // WebDAV root URL for this request: scheme, Host, optional token, handle, name, trailing '/'.
+    std::string webDavBaseUrl() const;
 };
 
 class MegaHTTPServer: public MegaTCPServer
