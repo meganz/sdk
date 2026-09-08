@@ -943,6 +943,33 @@ const MegaPinnedItem* findPinnedItem(const MegaPinnedItemList& items, MegaHandle
     return nullptr;
 }
 
+// Counts the times the pinned items are reported as changed. The SDK stores the handle an
+// overwritten file has now by itself, and it does that without a request the app can see, so this
+// is what tells the test that the write happened -- and how many times, which is what the version
+// and the resolved nodes it remembers are there to keep down to one.
+class PinnedItemsUpdateCounter: public MegaGlobalListener
+{
+public:
+    void onUsersUpdate(MegaApi*, MegaUserList* users) override
+    {
+        for (int i = 0; users && i < users->size(); ++i)
+        {
+            if (users->get(i)->hasChanged(MegaUser::CHANGE_TYPE_PINNED_ITEMS))
+            {
+                ++mUpdates;
+            }
+        }
+    }
+
+    int updates() const
+    {
+        return mUpdates.load();
+    }
+
+private:
+    std::atomic<int> mUpdates{0};
+};
+
 } // namespace
 
 /**
@@ -1012,6 +1039,14 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
         EXPECT_EQ(items->get(1)->getNodeHandle(), second);
         EXPECT_EQ(items->get(1)->getPosition(), 1);
         EXPECT_TRUE(items->get(1)->isAccessible());
+
+        // the node is handed over with the item, so that the app does not have to look it up
+        const std::unique_ptr<MegaNode> firstNode{items->get(0)->getMegaNode()};
+        ASSERT_THAT(firstNode, testing::NotNull());
+        EXPECT_EQ(firstNode->getHandle(), first);
+        const std::unique_ptr<MegaNode> secondNode{items->get(1)->getMegaNode()};
+        ASSERT_THAT(secondNode, testing::NotNull());
+        EXPECT_EQ(secondNode->getHandle(), second);
         firstTs = items->get(0)->getTimestamp();
         secondTs = items->get(1)->getTimestamp();
     }
@@ -1063,6 +1098,10 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
         const MegaPinnedItem* item = findPinnedItem(*items, first);
         ASSERT_THAT(item, testing::NotNull());
         EXPECT_FALSE(item->isAccessible()) << "a node in the rubbish bin is not accessible";
+        const std::unique_ptr<MegaNode> node{item->getMegaNode()};
+        ASSERT_THAT(node, testing::NotNull())
+            << "the node is still in the account, so it is still reported for the app to label";
+        EXPECT_EQ(node->getHandle(), first);
         const MegaPinnedItem* untouched = findPinnedItem(*items, second);
         ASSERT_THAT(untouched, testing::NotNull());
         EXPECT_TRUE(untouched->isAccessible());
@@ -1093,6 +1132,8 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
         const MegaPinnedItem* item = findPinnedItem(*items, first);
         ASSERT_THAT(item, testing::NotNull());
         EXPECT_FALSE(item->isAccessible());
+        EXPECT_EQ(item->getMegaNode(), nullptr)
+            << "nothing is left of the node, so there is nothing to report";
     }
 
     // an inaccessible item can still be reordered, so that the user does not lose it just by
@@ -1123,6 +1164,275 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
     // unpinning something that is not pinned changes nothing
     EXPECT_EQ(unpinNode(api, first), API_OK);
     EXPECT_THAT(pinnedItemHandles(api), testing::ElementsAre(second));
+
+    // --- a pinned file that is overwritten
+    {
+        // Overwriting a file makes a new node and keeps the old one as a version of it, so the
+        // record ends up naming a version rather than the file. The item must still stand for the
+        // file the user pinned.
+        RequestTracker versioning{api};
+        api->getFileVersionsOption(&versioning);
+        const int read = versioning.waitForResult();
+        ASSERT_TRUE(read == API_OK || read == API_ENOENT) << "cannot read the versioning option";
+        const bool versionsWereDisabled = read == API_OK && versioning.request->getFlag();
+        ASSERT_EQ(doSetFileVersionsOption(0, false), API_OK) << "false = versioning not disabled";
+        const auto restoreVersioning = makeScopedDestructor(
+            [this, versionsWereDisabled]()
+            {
+                doSetFileVersionsOption(0, versionsWereDisabled);
+            });
+
+        const std::string filename = "pinned_versioned.txt";
+        ASSERT_TRUE(createFile(filename, false)) << "Cannot create " << filename;
+        const auto removeLocalFile = makeScopedDestructor(
+            [this, &filename]()
+            {
+                deleteFile(filename);
+            });
+
+        MegaHandle original = UNDEF;
+        ASSERT_EQ(doStartUpload(0,
+                                &original,
+                                filename.c_str(),
+                                root.get(),
+                                nullptr,
+                                MegaApi::INVALID_CUSTOM_MOD_TIME,
+                                nullptr,
+                                false,
+                                false,
+                                nullptr),
+                  API_OK);
+        ASSERT_NE(original, UNDEF);
+        ASSERT_EQ(pinNode(api, original), API_OK);
+
+        int64_t firstVersionTs = 0;
+        {
+            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            ASSERT_THAT(items, testing::NotNull());
+            const MegaPinnedItem* item = findPinnedItem(*items, original);
+            ASSERT_THAT(item, testing::NotNull());
+            firstVersionTs = item->getTimestamp();
+        }
+
+        {
+            std::ofstream f(filename);
+            f << "overwritten";
+        }
+        MegaHandle latest = UNDEF;
+        ASSERT_EQ(doStartUpload(0,
+                                &latest,
+                                filename.c_str(),
+                                root.get(),
+                                nullptr,
+                                MegaApi::INVALID_CUSTOM_MOD_TIME,
+                                nullptr,
+                                false,
+                                false,
+                                nullptr),
+                  API_OK);
+        ASSERT_NE(latest, UNDEF);
+        ASSERT_NE(latest, original) << "an overwrite must produce a new node";
+
+        // From here to the count below, every write to the attribute is one the SDK decided to
+        // make: the test only reads.
+        PinnedItemsUpdateCounter counter;
+        api->addGlobalListener(&counter);
+        const auto stopCounting = makeScopedDestructor(
+            [api, &counter]()
+            {
+                api->removeGlobalListener(&counter);
+            });
+
+        {
+            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            ASSERT_THAT(items, testing::NotNull());
+            const MegaPinnedItem* item = findPinnedItem(*items, latest);
+            ASSERT_THAT(item, testing::NotNull())
+                << "the item must be reported under the handle the file has now";
+            EXPECT_TRUE(item->isAccessible());
+            const std::unique_ptr<MegaNode> node{item->getMegaNode()};
+            ASSERT_THAT(node, testing::NotNull());
+            EXPECT_EQ(node->getHandle(), latest)
+                << "the item must follow the version chain to the current file";
+            EXPECT_EQ(item->getNodeHandle(), node->getHandle())
+                << "both accessors must name the same node";
+            EXPECT_EQ(item->getTimestamp(), firstVersionTs)
+                << "following the version chain must not re-stamp the item";
+        }
+
+        // Reading the list also noticed that the record still holds the handle of a past version,
+        // and queued one write of its own to store the current one. The record is not readable
+        // from here, so what that write is for is asserted further down instead, by removing the
+        // version the record was made with.
+        //
+        // Reading again while that write is on its way is what has to stay free: every one of
+        // these reads finds the same drift in the same unchanged value, so the poll below is also
+        // the case the count further down is about.
+        ASSERT_TRUE(WaitFor(
+            [api, &counter]()
+            {
+                const std::unique_ptr<MegaPinnedItemList> polled{api->getPinnedItems()};
+                return polled != nullptr && counter.updates() >= 1;
+            },
+            60 * 1000))
+            << "the SDK did not store the handle the file has now";
+
+        for (int i = 0; i < 5; ++i)
+        {
+            const std::unique_ptr<MegaPinnedItemList> settled{api->getPinnedItems()};
+            ASSERT_THAT(settled, testing::NotNull());
+        }
+
+        // Operations are keyed by the file, not by the handle stored in the record. An app that
+        // comes from a file browser rather than from the pinned list holds `latest`, and this
+        // would go wrong if the record were matched by handle alone.
+        //
+        // It also gives the count below a sync point it can trust: pinned-items requests are
+        // dispatched in order, so anything the reads above had queued has finished by the time
+        // this one has. Counting straight after the reads could not tell one write from one write
+        // plus another still on its way.
+        ASSERT_EQ(pinNode(api, latest), API_OK);
+        EXPECT_THAT(pinnedItemHandles(api), testing::ElementsAre(second, latest))
+            << "pinning the file again must not store a second record for it";
+        EXPECT_EQ(counter.updates(), 1)
+            << "the current handle must be stored once, not once per read";
+
+        // What the write was for: the record no longer depends on the node it was pinned with.
+        // Without it the record would still name `original`, and removing that version would
+        // leave the item with no file at all.
+        {
+            const std::unique_ptr<MegaNode> pinnedVersion{api->getNodeByHandle(original)};
+            ASSERT_THAT(pinnedVersion, testing::NotNull())
+                << "the overwrite should have kept the pinned node as a version of the file";
+            RequestTracker removing{api};
+            api->removeVersion(pinnedVersion.get(), &removing);
+            ASSERT_EQ(removing.waitForResult(), API_OK);
+        }
+        ASSERT_TRUE(WaitFor(
+            [api, original]()
+            {
+                return std::unique_ptr<MegaNode>{api->getNodeByHandle(original)} == nullptr;
+            },
+            60 * 1000))
+            << "the version the item was pinned with was not removed";
+        {
+            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            ASSERT_THAT(items, testing::NotNull());
+            const MegaPinnedItem* item = findPinnedItem(*items, latest);
+            ASSERT_THAT(item, testing::NotNull())
+                << "the pin must outlive the version it was made with";
+            EXPECT_TRUE(item->isAccessible());
+            EXPECT_EQ(item->getTimestamp(), firstVersionTs);
+        }
+
+        // Known limitation. With versioning off, replacing the current node deletes the handle just
+        // stored. Only the client performing the overwrite sees that relation, and it does not yet
+        // update the attribute, so the record becomes unresolved. Once it does, expect
+        // `replacement` below instead.
+        ASSERT_EQ(doSetFileVersionsOption(0, true), API_OK) << "true = versioning disabled";
+        {
+            std::ofstream f(filename);
+            f << "overwritten with no version kept";
+        }
+        MegaHandle replacement = UNDEF;
+        ASSERT_EQ(doStartUpload(0,
+                                &replacement,
+                                filename.c_str(),
+                                root.get(),
+                                nullptr,
+                                MegaApi::INVALID_CUSTOM_MOD_TIME,
+                                nullptr,
+                                false,
+                                false,
+                                nullptr),
+                  API_OK);
+        ASSERT_NE(replacement, UNDEF);
+
+        // A node goes away with the action packet that reports the replacement, not with the
+        // upload, so wait for it rather than assuming it has already arrived.
+        ASSERT_TRUE(WaitFor(
+            [api, latest]()
+            {
+                return std::unique_ptr<MegaNode>{api->getNodeByHandle(latest)} == nullptr;
+            },
+            60 * 1000))
+            << "the node that was overwritten was not replaced";
+
+        {
+            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            ASSERT_THAT(items, testing::NotNull());
+            const MegaPinnedItem* item = findPinnedItem(*items, latest);
+            ASSERT_THAT(item, testing::NotNull()) << "the record itself must outlive its node";
+            EXPECT_FALSE(item->isAccessible()) << "see the known limitation above";
+            EXPECT_EQ(item->getMegaNode(), nullptr);
+        }
+
+        // The record is still there and still the user's to remove, whichever handle it holds.
+        ASSERT_EQ(unpinNode(api, latest), API_OK);
+        EXPECT_THAT(pinnedItemHandles(api), testing::ElementsAre(second))
+            << "unpinning with the handle the file has now must remove the record";
+
+        // Now the case where there is no chain to keep: the pinned node is the one being
+        // replaced, so it is deleted and the item has nothing left to stand for.
+        const std::string plain = "pinned_replaced.txt";
+        ASSERT_TRUE(createFile(plain, false, "the first content")) << "Cannot create " << plain;
+        const auto removePlainFile = makeScopedDestructor(
+            [this, &plain]()
+            {
+                deleteFile(plain);
+            });
+
+        MegaHandle pinned = UNDEF;
+        ASSERT_EQ(doStartUpload(0,
+                                &pinned,
+                                plain.c_str(),
+                                root.get(),
+                                nullptr,
+                                MegaApi::INVALID_CUSTOM_MOD_TIME,
+                                nullptr,
+                                false,
+                                false,
+                                nullptr),
+                  API_OK);
+        ASSERT_NE(pinned, UNDEF);
+        ASSERT_EQ(pinNode(api, pinned), API_OK);
+
+        {
+            std::ofstream f(plain);
+            f << "content that replaces the first";
+        }
+        MegaHandle replaced = UNDEF;
+        ASSERT_EQ(doStartUpload(0,
+                                &replaced,
+                                plain.c_str(),
+                                root.get(),
+                                nullptr,
+                                MegaApi::INVALID_CUSTOM_MOD_TIME,
+                                nullptr,
+                                false,
+                                false,
+                                nullptr),
+                  API_OK);
+        ASSERT_NE(replaced, UNDEF);
+        ASSERT_TRUE(WaitFor(
+            [api, pinned]()
+            {
+                return std::unique_ptr<MegaNode>{api->getNodeByHandle(pinned)} == nullptr;
+            },
+            60 * 1000))
+            << "the node that was pinned was not replaced";
+
+        {
+            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            ASSERT_THAT(items, testing::NotNull());
+            const MegaPinnedItem* item = findPinnedItem(*items, pinned);
+            ASSERT_THAT(item, testing::NotNull()) << "the record must outlive the node";
+            EXPECT_FALSE(item->isAccessible());
+            EXPECT_EQ(item->getMegaNode(), nullptr);
+        }
+
+        ASSERT_EQ(unpinNode(api, pinned), API_OK);
+    }
 
     // --- the limit
     std::vector<MegaHandle> everything{second};

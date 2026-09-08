@@ -63,12 +63,13 @@ public:
     // Version written into the "v" field of every record value. A record carrying a higher
     // version comes from a newer client and is skipped rather than misparsed.
     //
-    // A new field independent of "v", "t" and "p" needs no bump: an older build rewrites only those
-    // three and preserves the rest untouched (see encodeValue), so it stays correct. A field that
-    // depends on one of them does not survive that blind preservation -- it goes stale as soon as
-    // an older build reorders. Bump for it, and older builds refuse the whole record, dropping the
-    // item from the list they show; keep the version instead only if the newer build can recompute
-    // the field when it disagrees with the one it derives from.
+    // A new field independent of the existing ones the current SDK writes needs no version
+    // bump: a build that predates the field rewrites only those and preserves the rest untouched
+    // (see encodeValue), so it stays correct. A field that depends on one of them does not survive
+    // that blind preservation -- it goes stale as soon as such a build reorders the items. Bump
+    // for it, and older builds refuse the whole record, dropping the item from the list they show;
+    // keep the version instead only if the newer build can recompute the field when it disagrees
+    // with the one it derives from.
     static constexpr uint8_t VALUE_VERSION = 1;
 
     // Field keys of the inner (per-record) TLV. Accessibility is not a persisted field but computed
@@ -129,6 +130,12 @@ public:
     // version, so a value the API has not versioned is decoded again on every read.
     bool isDecodedFrom(const std::string& version) const;
 
+    // Version of the attribute value the contents were decoded from, empty when there is none.
+    const std::string& attributeVersion() const
+    {
+        return mAttributeVersion;
+    }
+
     // Forget the decoded contents, and the version they came from.
     void clear();
 
@@ -161,6 +168,7 @@ enum class PinnedItemsOp : int
     Pin,
     Unpin,
     Reset,
+    UpdateHandles, // Update each pin record with the handle of its file's latest version.
 };
 
 // Validate the handles carried by an operation without consulting the current attribute value.
@@ -170,15 +178,22 @@ error validatePinnedItemsHandles(PinnedItemsOp op, const std::vector<NodeHandle>
  * @brief Turn the records of *!pin into what the given operation asks for
  *
  * Records this version cannot read, e.g. written by a newer client, are carried over untouched by
- * Pin and Unpin rather than being silently destroyed, and they still take up room so that the
- * number of stored records stays within PinnedItems::MAX_PIN_ITEMS. Reset states the complete list,
- * so it is also what clears them.
+ * Pin, Unpin and UpdateHandles rather than being silently destroyed, and they still take up room so
+ * that the number of stored records stays within PinnedItems::MAX_PIN_ITEMS. Reset states the
+ * complete list, so it is also what clears them.
+ *
+ * Records are matched by the current file handle they resolve to, or by the stored handle itself
+ * when it resolves to nothing. An old and a current version are therefore interchangeable while
+ * their version chain remains in the node tree, and a record whose node is gone is still reached
+ * by the handle it holds.
  *
  * @param records Records of the decrypted attribute value, replaced by the new ones. Left
  * untouched when the operation asks for something that is already the case.
  * @param op What to do
- * @param handles Exactly the one node for Pin and Unpin, the requested order for Reset
- * @param nodeExists Tells whether a handle names a node that exists
+ * @param handles Exactly the one node for Pin and Unpin, the requested order for Reset, none for
+ * UpdateHandles
+ * @param resolveHandle Returns the current version of the file a handle names, or undef when the
+ * node is absent. Current versions and nodes without versions resolve to themselves.
  * @param now Timestamp to stamp newly pinned items with
  *
  * @return API_OK, or API_EARGS / API_ENOENT / API_ETOOMANY as documented for MegaApi::pinNode,
@@ -187,7 +202,7 @@ error validatePinnedItemsHandles(PinnedItemsOp op, const std::vector<NodeHandle>
 error applyPinnedItemsOp(string_map& records,
                          PinnedItemsOp op,
                          const std::vector<NodeHandle>& handles,
-                         const std::function<bool(NodeHandle)>& nodeExists,
+                         const std::function<NodeHandle(NodeHandle)>& resolveHandle,
                          m_time_t now);
 
 } // namespace mega

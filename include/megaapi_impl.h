@@ -1396,12 +1396,45 @@ private:
 class MegaPinnedItemPrivate: public MegaPinnedItem
 {
 public:
-    MegaPinnedItemPrivate(const PinnedItem& item, bool accessible):
-        mHandle(item.handle.as8byte()),
+    // `node` is the node the item stands for, owned from here on, and null only when there is no
+    // such node in the tree at all. The handle is taken from it, so that getNodeHandle() and
+    // getMegaNode() always name the same node; with no node there is nothing to take it from, so
+    // the handle the record holds is reported instead, and that is what removes the record.
+    // `accessible` is whether the user can still reach it, which is a separate question: a node
+    // in the rubbish bin is reported but is not accessible.
+    MegaPinnedItemPrivate(const PinnedItem& item, std::unique_ptr<MegaNode> node, bool accessible):
+        mHandle(node ? node->getHandle() : item.handle.as8byte()),
         mTs(item.ts),
         mPosition(static_cast<int>(item.position)),
-        mAccessible(accessible)
+        mAccessible(accessible),
+        mNode(std::move(node))
     {}
+
+    // Deep copies the node, so that a copy outlives the item it was taken from, as documented.
+    MegaPinnedItemPrivate(const MegaPinnedItemPrivate& other):
+        MegaPinnedItem(other),
+        mHandle(other.mHandle),
+        mTs(other.mTs),
+        mPosition(other.mPosition),
+        mAccessible(other.mAccessible),
+        mNode(other.mNode ? other.mNode->copy() : nullptr)
+    {}
+
+    MegaPinnedItemPrivate& operator=(const MegaPinnedItemPrivate& other)
+    {
+        if (this != &other)
+        {
+            mHandle = other.mHandle;
+            mTs = other.mTs;
+            mPosition = other.mPosition;
+            mAccessible = other.mAccessible;
+            mNode.reset(other.mNode ? other.mNode->copy() : nullptr);
+        }
+        return *this;
+    }
+
+    MegaPinnedItemPrivate(MegaPinnedItemPrivate&&) noexcept = default;
+    MegaPinnedItemPrivate& operator=(MegaPinnedItemPrivate&&) noexcept = default;
 
     MegaPinnedItemPrivate* copy() const override
     {
@@ -1428,11 +1461,19 @@ public:
         return mAccessible;
     }
 
+    // A copy, so that the caller owns it: the bindings hand this node to code that outlives the
+    // item it came from, and a borrowed pointer would dangle there.
+    MegaNode* getMegaNode() const override
+    {
+        return mNode ? mNode->copy() : nullptr;
+    }
+
 private:
     MegaHandle mHandle;
     int64_t mTs;
     int mPosition;
     bool mAccessible;
+    std::unique_ptr<MegaNode> mNode;
 };
 
 class MegaPinnedItemListPrivate: public MegaPinnedItemList
@@ -4989,10 +5030,18 @@ class MegaApiImpl : public MegaApp
                               const bool transferFeedback,
                               const int transferType);
 
-        // Whether a pinned node can still be reached. Assumes sdkMutex is held.
-        bool isPinnedNodeAccessible(NodeHandle h) const;
+        // What a pinned handle amounts to right now. `node` is null only when the node is gone
+        // from the tree; `accessible` is false when it is there but out of the user's reach.
+        struct ResolvedPinnedNode
+        {
+            std::shared_ptr<Node> node;
+            bool accessible = false;
+        };
 
-        // Queue the request behind pinNode/unpinNode/resetPinnedItems.
+        // Resolve a pinned handle against the node tree. Assumes sdkMutex is held.
+        ResolvedPinnedNode resolvePinnedNode(NodeHandle h) const;
+
+        // Queue an operation.
         void queuePinnedItemsRequest(PinnedItemsOp op,
                                      MegaHandle nodeHandle,
                                      const MegaHandleList* orderedHandles,
@@ -5020,8 +5069,10 @@ class MegaApiImpl : public MegaApp
             int inFlightTag = 0; // the request whose upv is on its way, 0 for none
             std::deque<int> waitingTags; // requests that arrived while it was in flight
         };
-
         PinnedItemsWriteQueue mPinnedItemsWriteQueue;
+
+        // Attribute version for which a handle update was last queued.
+        std::string mPinnedItemsHandleUpdateVersion;
 
     public:
 #ifdef ENABLE_SYNC

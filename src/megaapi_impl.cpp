@@ -10062,6 +10062,7 @@ void MegaApiImpl::abortPendingActions(error preverror)
     }
     requestMap.clear();
     mPinnedItemsWriteQueue = {};
+    mPinnedItemsHandleUpdateVersion.clear();
 
     abortScRequests(preverror);
 
@@ -18606,10 +18607,33 @@ bool MegaApiImpl::removeGlobalListener(MegaGlobalListener* listener)
     return globalListeners.erase(listener) > 0;
 }
 
+namespace
+{
+
+// The SDK issues this one itself, from MegaApiImpl::getPinnedItems, to store the handle a pinned
+// file has now. The app asked for nothing, so it hears nothing: a listener counting requests, or
+// reporting the error of any that fails, would otherwise speak for an operation the user never
+// performed. Identified by what the request already carries, so that MegaRequestPrivate does not
+// have to grow a field for it.
+bool isInternalPinnedItemsRequest(const MegaRequestPrivate& request)
+{
+    return request.getType() == MegaRequest::TYPE_SET_ATTR_USER &&
+           request.getParamType() == MegaApi::USER_ATTR_PINNED_ITEMS &&
+           request.getNumDetails() == static_cast<int>(PinnedItemsOp::UpdateHandles);
+}
+
+} // namespace
+
 void MegaApiImpl::fireOnRequestStart(MegaRequestPrivate *request)
 {
     assert(threadId == std::this_thread::get_id());
     LOG_info << client->clientname << "Request (" << request->getRequestString() << ") starting";
+
+    if (isInternalPinnedItemsRequest(*request))
+    {
+        return;
+    }
+
     for(set<MegaRequestListener *>::iterator it = requestListeners.begin(); it != requestListeners.end() ;)
     {
         (*it++)->onRequestStart(api, request);
@@ -18663,6 +18687,13 @@ void MegaApiImpl::fireOnRequestFinish(MegaRequestPrivate* request,
         LOG_info << (client ? client->clientname : "") << "Request (" << request->getRequestString() << ") finished";
     }
 
+    if (isInternalPinnedItemsRequest(*request))
+    {
+        requestMap.erase(request->getTag());
+        delete request;
+        return;
+    }
+
     for(set<MegaRequestListener *>::iterator it = requestListeners.begin(); it != requestListeners.end() ;)
     {
         (*it++)->onRequestFinish(api, request, e.get());
@@ -18711,6 +18742,11 @@ void MegaApiImpl::fireOnRequestUpdate(MegaRequestPrivate *request)
 {
     assert(threadId == std::this_thread::get_id());
 
+    if (isInternalPinnedItemsRequest(*request))
+    {
+        return;
+    }
+
     for(set<MegaRequestListener *>::iterator it = requestListeners.begin(); it != requestListeners.end() ;)
     {
         (*it++)->onRequestUpdate(api, request);
@@ -18733,6 +18769,11 @@ void MegaApiImpl::fireOnRequestTemporaryError(MegaRequestPrivate *request, uniqu
     assert(threadId == std::this_thread::get_id());
 
     request->setNumRetry(request->getNumRetry() + 1);
+
+    if (isInternalPinnedItemsRequest(*request))
+    {
+        return;
+    }
 
     for(set<MegaRequestListener *>::iterator it = requestListeners.begin(); it != requestListeners.end() ;)
     {
@@ -28498,6 +28539,9 @@ error parsePinnedItemsRequest(const MegaRequestPrivate& request, std::vector<Nod
             break;
         }
 
+        case PinnedItemsOp::UpdateHandles:
+            break; // carries no handles of its own
+
         case PinnedItemsOp::Reset:
         {
             const MegaHandleList* requested = request.getMegaHandleList();
@@ -28588,7 +28632,7 @@ void MegaApiImpl::resetPinnedItems(const MegaHandleList* orderedHandles,
     queuePinnedItemsRequest(PinnedItemsOp::Reset, INVALID_HANDLE, orderedHandles, listener);
 }
 
-bool MegaApiImpl::isPinnedNodeAccessible(NodeHandle h) const
+MegaApiImpl::ResolvedPinnedNode MegaApiImpl::resolvePinnedNode(NodeHandle h) const
 {
     std::shared_ptr<Node> n = client->nodeByHandle(h);
     if (!n || n->changed.removed)
@@ -28597,23 +28641,36 @@ bool MegaApiImpl::isPinnedNodeAccessible(NodeHandle h) const
         // node tree, so the two look the same here. A node already marked as removed is still in
         // the tree until notifyPurge() has finished reporting it, and an app reading from inside
         // onNodesUpdate reads it in exactly that window.
-        return false;
+        return {nullptr, false};
     }
 
+    // Overwriting a file makes a new node, so the record now names a node that is a version of it.
+    // Follow the chain, so that the item stands for the file the user pinned rather than for one
+    // of its past contents. This is not only the file versioning case: replacing a file with
+    // versioning off deletes the node it replaces but moves the versions already under it to the
+    // new node, so a record naming one of those still resolves. What versioning off does end is a
+    // record naming the node being replaced, and the lookup above has already failed for it.
+    n = n->latestFileVersion();
+    if (!n || n->changed.removed)
+    {
+        return {nullptr, false};
+    }
+
+    // Presence and accessibility are separate: return a node in the rubbish bin or a share that
+    // no longer grants read access so the app can still label the unavailable item.
     const std::shared_ptr<Node> root = client->getrootnode(n);
     if (root->type == RUBBISHNODE)
     {
-        return false;
+        return {n, false};
     }
 
     if (!client->mNodeManager.isRootNode(root->nodeHandle()))
     {
-        // An incoming share or a folder link: access may have been downgraded with the node
-        // still in place.
-        return client->checkaccess(n.get(), RDONLY);
+        // An incoming share or folder link may still exist without granting read access.
+        return {n, client->checkaccess(n.get(), RDONLY) != 0}; // checkaccess answers an int
     }
 
-    return true; // in our own Cloud drive or Vault
+    return {n, true}; // in our own Cloud drive or Vault
 }
 
 int MegaApiImpl::getMaxPinnedItems()
@@ -28623,19 +28680,43 @@ int MegaApiImpl::getMaxPinnedItems()
 
 MegaPinnedItemList* MegaApiImpl::getPinnedItems()
 {
-    SdkMutexGuard lock(sdkMutex);
+    std::vector<MegaPinnedItemPrivate> items;
+    bool updateHandles = false;
 
-    const PinnedItems* const pinnedItems = client->pinnedItems();
-    if (!pinnedItems)
     {
-        return nullptr; // not known right now, which is not the same as nothing being pinned
+        SdkMutexGuard lock(sdkMutex);
+
+        const PinnedItems* const pinnedItems = client->pinnedItems();
+        if (!pinnedItems)
+        {
+            return nullptr; // not known right now, which is not the same as nothing being pinned
+        }
+
+        bool drifted = false;
+        items.reserve(pinnedItems->items().size());
+        for (const PinnedItem& item: pinnedItems->items())
+        {
+            const ResolvedPinnedNode resolved = resolvePinnedNode(item.handle);
+            drifted = drifted || (resolved.node && resolved.node->nodeHandle() != item.handle);
+            items.emplace_back(
+                item,
+                std::unique_ptr<MegaNode>{MegaNodePrivate::fromNode(resolved.node.get())},
+                resolved.accessible);
+        }
+
+        // When a pinned node is not the file's latest version, store the latest one's handle in
+        // the *!pin user attribute, so the pinned item always links to the latest version.
+        if (drifted && !pinnedItems->isDecodedFrom(mPinnedItemsHandleUpdateVersion))
+        {
+            mPinnedItemsHandleUpdateVersion = pinnedItems->attributeVersion();
+            updateHandles = true;
+            LOG_debug << "Pinned items: a pinned file was overwritten, updating stored handles";
+        }
     }
 
-    std::vector<MegaPinnedItemPrivate> items;
-    items.reserve(pinnedItems->items().size());
-    for (const PinnedItem& item: pinnedItems->items())
+    if (updateHandles)
     {
-        items.emplace_back(item, isPinnedNodeAccessible(item.handle));
+        queuePinnedItemsRequest(PinnedItemsOp::UpdateHandles, INVALID_HANDLE, nullptr, nullptr);
     }
 
     return new MegaPinnedItemListPrivate(std::move(items));
@@ -28655,10 +28736,19 @@ error MegaApiImpl::applyPinnedItemsChange(MegaRequestPrivate* request, string_ma
         records,
         op,
         handles,
-        [this](NodeHandle h)
+        [this](NodeHandle h) -> NodeHandle
         {
             const std::shared_ptr<Node> n = client->nodeByHandle(h);
-            return n && !n->changed.removed; // being removed counts as gone, see above
+            if (!n || n->changed.removed) // being removed counts as gone, see above
+            {
+                return NodeHandle{};
+            }
+
+            // Identity only, so this deliberately does not ask whether the node can be reached:
+            // resolvePinnedNode does that for the read path, but a node in the rubbish bin still
+            // names a file and it is not this operation's place to refuse to pin or unpin it.
+            const std::shared_ptr<Node> latest = n->latestFileVersion();
+            return latest ? latest->nodeHandle() : n->nodeHandle();
         },
         m_time());
 }

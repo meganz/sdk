@@ -4553,6 +4553,11 @@ bool MegaPinnedItem::isAccessible() const
     return false;
 }
 
+MegaNode* MegaPinnedItem::getMegaNode() const
+{
+    return nullptr;
+}
+
 MegaPinnedItemList::MegaPinnedItemList() {}
 
 MegaPinnedItemList::~MegaPinnedItemList() {}

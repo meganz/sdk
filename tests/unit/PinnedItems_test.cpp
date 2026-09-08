@@ -22,10 +22,13 @@
 #include "mega/tlv.h"
 #include "mega/user.h"
 #include "mega/user_attribute.h"
+#include "megaapi_impl.h"
 #include "utils.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+
+#include <map>
 
 using namespace mega;
 
@@ -65,6 +68,16 @@ std::string leBytes(uint64_t value, size_t width)
         out[i] = static_cast<char>((value >> (8 * i)) & 0xFF);
     }
     return out;
+}
+
+std::string newerValue(m_time_t ts, uint32_t position)
+{
+    return buildValue({
+        {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION + 1))},
+        {PinnedItems::TAG_TIMESTAMP,
+         leBytes(static_cast<uint64_t>(ts), PinnedItems::TIMESTAMP_WIDTH)},
+        {PinnedItems::TAG_POSITION, leBytes(position, PinnedItems::POSITION_WIDTH)},
+    });
 }
 
 std::string encryptPinnedItems(MegaClient& client, const PinnedItem& item)
@@ -312,13 +325,7 @@ TEST(PinnedItems, ValueRejectsMalformed)
 TEST(PinnedItems, ValueRejectsNewerVersion)
 {
     PinnedItem item;
-    EXPECT_FALSE(PinnedItems::decodeValue(
-        buildValue({
-            {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION + 1))},
-            {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
-            {PinnedItems::TAG_POSITION, leBytes(0, PinnedItems::POSITION_WIDTH)},
-        }),
-        item))
+    EXPECT_FALSE(PinnedItems::decodeValue(newerValue(1, 0), item))
         << "a record written by a newer client must be skipped, not misparsed";
 }
 
@@ -380,11 +387,7 @@ TEST(PinnedItems, DecodeKeepsUnreadableRecordsVerbatim)
     records[PinnedItems::encodeKey(makeHandle(0xAAull))] =
         PinnedItems::encodeValue(makeItem(0xAAull, 100, 0));
     records["not-a-handle"] = "whatever";
-    records[PinnedItems::encodeKey(makeHandle(0xCCull))] = buildValue({
-        {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION + 1))},
-        {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
-        {PinnedItems::TAG_POSITION, leBytes(0, PinnedItems::POSITION_WIDTH)},
-    });
+    records[PinnedItems::encodeKey(makeHandle(0xCCull))] = newerValue(1, 0);
 
     const auto [items, unreadable] = PinnedItems::decode(records);
 
@@ -474,11 +477,31 @@ TEST(PinnedItems, ValidateResetHandles)
 namespace
 {
 
-// Every handle exists unless the test says otherwise.
-const auto everythingExists = [](NodeHandle)
+// Which node a handle amounts to now, undef when there is no such node.
+using NodeLookup = std::function<NodeHandle(NodeHandle)>;
+
+// Every handle names a node, and none of them was ever overwritten, so each resolves to itself.
+const NodeLookup everythingExists = [](NodeHandle h)
 {
-    return true;
+    return h;
 };
+
+// No handle names anything.
+const NodeLookup nothingExists = [](NodeHandle)
+{
+    return NodeHandle{};
+};
+
+// Models overwritten files: the given handles resolve to another node, the way a stored handle
+// naming an old version resolves to the current file. Every other handle resolves to itself.
+NodeLookup overwrittenAs(std::map<uint64_t, uint64_t> chain)
+{
+    return [chain = std::move(chain)](NodeHandle h)
+    {
+        const auto it = chain.find(h.as8byte());
+        return it != chain.end() ? makeHandle(it->second) : h;
+    };
+}
 
 constexpr m_time_t NOW = 1771200000;
 
@@ -507,7 +530,7 @@ std::vector<uint64_t> orderOf(const string_map& records)
     return handles;
 }
 
-error pin(string_map& records, uint64_t h, const std::function<bool(NodeHandle)>& exists)
+error pin(string_map& records, uint64_t h, const NodeLookup& exists = everythingExists)
 {
     return applyPinnedItemsOp(records, PinnedItemsOp::Pin, {makeHandle(h)}, exists, NOW);
 }
@@ -523,7 +546,7 @@ error unpin(string_map& records, uint64_t h)
 
 error reset(string_map& records,
             const std::vector<uint64_t>& order,
-            const std::function<bool(NodeHandle)>& exists = everythingExists)
+            const NodeLookup& exists = everythingExists)
 {
     std::vector<NodeHandle> handles;
     for (const uint64_t h: order)
@@ -574,10 +597,6 @@ TEST(PinnedItems, PinOfAnAlreadyPinnedItemIsIdempotentEvenIfItsNodeIsGone)
 {
     string_map records = recordsOf({{0xAAull, 100}});
     const string_map before = records;
-    const auto nothingExists = [](NodeHandle)
-    {
-        return false;
-    };
 
     // Its node was removed, or its share revoked, but the item is still pinned, so pinning it
     // again is the no-op the public interface promises rather than API_ENOENT.
@@ -588,13 +607,7 @@ TEST(PinnedItems, PinOfAnAlreadyPinnedItemIsIdempotentEvenIfItsNodeIsGone)
 TEST(PinnedItems, PinRejectsUnknownAndUndefHandles)
 {
     string_map records;
-    EXPECT_EQ(pin(records,
-                  0xAAull,
-                  [](NodeHandle)
-                  {
-                      return false;
-                  }),
-              API_ENOENT);
+    EXPECT_EQ(pin(records, 0xAAull, nothingExists), API_ENOENT);
     EXPECT_TRUE(records.empty());
 
     EXPECT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::Pin, {}, everythingExists, NOW), API_EARGS)
@@ -658,10 +671,6 @@ TEST(PinnedItems, ResetKeepsTimestampsAndAppliesTheGivenOrder)
 TEST(PinnedItems, ResetKeepsAnItemWhoseNodeIsGone)
 {
     string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
-    const auto nothingExists = [](NodeHandle)
-    {
-        return false;
-    };
 
     // Reordering must not cost the user an item just because its node became unreachable.
     ASSERT_EQ(reset(records, {0xBBull, 0xAAull}, nothingExists), API_OK);
@@ -700,15 +709,198 @@ TEST(PinnedItems, ResetWithNoHandlesClearsEverything)
     EXPECT_TRUE(records.empty());
 }
 
-TEST(PinnedItems, PinAndUnpinKeepRecordsTheyCannotRead)
+TEST(PinnedItems, UnpinAcceptsTheHandleTheFileHasNow)
+{
+    // The record names the node that was pinned; after an overwrite the rest of the SDK reports
+    // the new one for that file. Unpinning with it has to remove the record, not silently do
+    // nothing, because an app holding the node is the natural place for unpin to be called from.
+    string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    ASSERT_EQ(
+        applyPinnedItemsOp(records, PinnedItemsOp::Unpin, {makeHandle(0xCCull)}, overwritten, NOW),
+        API_OK);
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xBBull))
+        << "the record for the overwritten file must be gone";
+}
+
+TEST(PinnedItems, UnpinRemovesEveryRecordNamingTheFile)
+{
+    // This version never stores two records for one file, but a client that keys them by handle
+    // alone can: pinning an overwritten file under its new handle while the old one is still
+    // stored. Removing only the first match would answer API_OK with the file still pinned.
+    string_map records = recordsOf({{0xAAull, 100}, {0xCCull, 150}, {0xBBull, 200}});
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    ASSERT_EQ(
+        applyPinnedItemsOp(records, PinnedItemsOp::Unpin, {makeHandle(0xCCull)}, overwritten, NOW),
+        API_OK);
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xBBull))
+        << "both handles naming the file must go, and nothing else";
+}
+
+TEST(PinnedItems, UnpinCurrentHandleRemovesUnreadableOldHandleRecord)
+{
+    const std::string oldHandleKey = PinnedItems::encodeKey(makeHandle(0xAAull));
+    const std::string futureValue = newerValue(100, 0);
+    string_map records = recordsOf({{0xBBull, 200}});
+    records[oldHandleKey] = futureValue;
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    ASSERT_EQ(
+        applyPinnedItemsOp(records, PinnedItemsOp::Unpin, {makeHandle(0xCCull)}, overwritten, NOW),
+        API_OK);
+    EXPECT_EQ(records.count(oldHandleKey), 0u);
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xBBull));
+}
+
+TEST(PinnedItems, PinWithTheHandleTheFileHasNowIsIdempotent)
+{
+    // Pinning from a file browser passes the current handle. That file is already pinned under an
+    // older one, so this must be the no-op the public interface promises rather than a second
+    // record for the same file.
+    string_map records = recordsOf({{0xAAull, 100}});
+    const string_map before = records;
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    ASSERT_EQ(pin(records, 0xCCull, overwritten), API_OK);
+    EXPECT_EQ(records, before) << "already pinned, whichever handle names it";
+}
+
+TEST(PinnedItems, ItemsWhoseNodesAreAllGoneDoNotMatchEachOther)
+{
+    // Every gone handle resolves to undef, so matching on the resolved value alone would make any
+    // two of them the same file. Unpinning one would then take an unrelated item with it.
+    string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
+
+    ASSERT_EQ(applyPinnedItemsOp(records,
+                                 PinnedItemsOp::Unpin,
+                                 {makeHandle(0xAAull)},
+                                 nothingExists,
+                                 NOW),
+              API_OK);
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xBBull))
+        << "only the handle that was asked for may go";
+}
+
+TEST(PinnedItems, ResetRejectsTwoHandlesNamingTheSameFile)
+{
+    // Not a literal repeat, so validatePinnedItemsHandles lets it through, but the file would take
+    // two positions in the order and one of them would be lost when the records are keyed.
+    string_map records = recordsOf({{0xAAull, 100}});
+    const string_map before = records;
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    EXPECT_EQ(reset(records, {0xAAull, 0xCCull}, overwritten), API_EARGS);
+    EXPECT_EQ(records, before) << "a rejected order must not disturb the stored records";
+}
+
+TEST(PinnedItems, ResetKeepsTheTimestampWhenGivenTheHandleTheFileHasNow)
+{
+    string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    // Reordering with the handle the SDK now reports must find the existing record, so the moment
+    // the file was pinned survives instead of being reset to now.
+    ASSERT_EQ(reset(records, {0xBBull, 0xCCull}, overwritten), API_OK);
+    const PinnedItems::DecodedRecords decoded = PinnedItems::decode(records);
+    ASSERT_EQ(decoded.items.size(), 2u);
+    EXPECT_EQ(decoded.items[0].handle, makeHandle(0xBBull));
+    EXPECT_EQ(decoded.items[1].handle, makeHandle(0xCCull))
+        << "a write stores the handle the file has now, not the one the record was made with";
+    EXPECT_EQ(decoded.items[1].ts, 100) << "an existing item must not be re-stamped";
+}
+
+TEST(PinnedItems, UpdateHandlesReplacesOnlyTheDriftedHandle)
+{
+    // A record naming a past version is one removed version away from naming nothing, so a write
+    // that changes nothing else still has a reason to store the current handle.
+    const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
+    string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
+    records[futureKey] = newerValue(500, 0);
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, overwritten, NOW),
+              API_OK);
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xCCull, 0xBBull))
+        << "the drifted handle is replaced, the order is untouched";
+    EXPECT_EQ(records.count(futureKey), 1u) << "records this version cannot read must survive";
+
+    const PinnedItems::DecodedRecords decoded = PinnedItems::decode(records);
+    ASSERT_EQ(decoded.items.size(), 2u);
+    EXPECT_EQ(decoded.items[0].ts, 100) << "the moment it was pinned must survive";
+    EXPECT_EQ(decoded.items[1].ts, 200);
+}
+
+TEST(PinnedItems, UpdateHandlesDoesNotOverwriteAnUnreadableRecordAtTheCurrentHandle)
+{
+    const std::string currentKey = PinnedItems::encodeKey(makeHandle(0xCCull));
+    string_map records = recordsOf({{0xAAull, 100}});
+    records[currentKey] = newerValue(200, 1);
+    const string_map before = records;
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, overwritten, NOW),
+              API_OK);
+    EXPECT_EQ(records, before)
+        << "a current handle owned by a record this SDK cannot read must not be replaced";
+}
+
+TEST(PinnedItems, UpdateHandlesDoesNotMergeRecordsAtTheCurrentHandle)
+{
+    string_map records = recordsOf({{0xAAull, 100}, {0xCCull, 200}});
+    const string_map before = records;
+    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
+
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, overwritten, NOW),
+              API_OK);
+    EXPECT_EQ(records, before) << "storing a current handle must not discard another stored record";
+}
+
+TEST(PinnedItems, UpdateHandlesChangesNothingWhenNoHandleDrifted)
+{
+    // The caller queues it on suspicion, so it has to be free when there is nothing to do:
+    // an unchanged record set is what stops the write further up.
+    string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
+    const string_map before = records;
+
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, everythingExists, NOW),
+              API_OK);
+    EXPECT_EQ(records, before);
+}
+
+TEST(PinnedItems, UpdateHandlesRejectsHandleArguments)
+{
+    string_map records = recordsOf({{0xAAull, 100}});
+    const string_map before = records;
+
+    EXPECT_EQ(applyPinnedItemsOp(records,
+                                 PinnedItemsOp::UpdateHandles,
+                                 {makeHandle(0xAAull)},
+                                 everythingExists,
+                                 NOW),
+              API_EARGS);
+    EXPECT_EQ(records, before);
+    EXPECT_EQ(validatePinnedItemsHandles(PinnedItemsOp::UpdateHandles, {}), API_OK);
+}
+
+TEST(PinnedItems, UpdateHandlesLeavesAHandleThatResolvesToNothing)
+{
+    // Its node is gone, so there is no current handle to store. Overwriting the record with an
+    // undef handle would cost the user the item outright.
+    string_map records = recordsOf({{0xAAull, 100}});
+    const string_map before = records;
+
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, nothingExists, NOW),
+              API_OK);
+    EXPECT_EQ(records, before);
+}
+
+TEST(PinnedItems, PinAndUnpinOtherItemsKeepUnreadableRecords)
 {
     // A record written by a newer client. Its key is readable, its value is not.
     const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
-    const std::string futureValue = buildValue({
-        {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION + 1))},
-        {PinnedItems::TAG_TIMESTAMP, leBytes(500, 8)},
-        {PinnedItems::TAG_POSITION, leBytes(0, PinnedItems::POSITION_WIDTH)},
-    });
+    const std::string futureValue = newerValue(500, 0);
 
     string_map records = recordsOf({{0xAAull, 100}});
     records[futureKey] = futureValue;
@@ -802,4 +994,83 @@ TEST(PinnedItems, KeyRejectsNonCanonicalEncoding)
     const auto [items, unreadable] = PinnedItems::decode(records);
     ASSERT_EQ(items.size(), 1u) << "one node, one item";
     EXPECT_EQ(unreadable.size(), 1u) << "the non-canonical record is kept, not acted on";
+}
+
+// --- MegaPinnedItem
+
+namespace
+{
+
+// A node with just enough in it to be told apart from another one. The key and the file
+// attributes are read through the pointer, so they cannot be left out.
+std::unique_ptr<MegaNode> makeNode(uint64_t handle, const char* name)
+{
+    static const std::string empty;
+    return std::make_unique<MegaNodePrivate>(name,
+                                             MegaNode::TYPE_FILE,
+                                             /* size */ 1,
+                                             /* ctime */ 0,
+                                             /* mtime */ 0,
+                                             makeHandle(handle).as8byte(),
+                                             /* nodekey */ &empty,
+                                             /* fileattrstring */ &empty,
+                                             /* fingerprint */ nullptr,
+                                             /* originalFingerprint */ nullptr,
+                                             /* owner */ INVALID_HANDLE);
+}
+
+} // namespace
+
+TEST(PinnedItems, MegaPinnedItemNodeIsOwnedByTheCaller)
+{
+    // The node has to survive the item it came from: the bindings hand it to code that outlives
+    // the list, and a borrowed pointer would dangle there.
+    auto item = std::make_unique<MegaPinnedItemPrivate>(makeItem(0xAAull, 100, 0),
+                                                        makeNode(0xBBull, "picture.jpg"),
+                                                        true);
+    const std::unique_ptr<MegaNode> first{item->getMegaNode()};
+    const std::unique_ptr<MegaNode> second{item->getMegaNode()};
+    ASSERT_THAT(first, testing::NotNull());
+    ASSERT_THAT(second, testing::NotNull());
+    EXPECT_NE(first.get(), second.get()) << "each call must hand over its own node";
+
+    item.reset();
+    EXPECT_EQ(first->getHandle(), makeHandle(0xBBull).as8byte());
+    EXPECT_STREQ(first->getName(), "picture.jpg");
+}
+
+TEST(PinnedItems, MegaPinnedItemCopyOutlivesTheOriginal)
+{
+    // The list hands out pointers into the items it owns, and both the Java and the iOS binding
+    // copy an item to keep it past the list. The node snapshot has to be copied with it.
+    auto original = std::make_unique<MegaPinnedItemPrivate>(makeItem(0xAAull, 100, 0),
+                                                            makeNode(0xBBull, "picture.jpg"),
+                                                            true);
+    const std::unique_ptr<MegaPinnedItem> copied{original->copy()};
+    original.reset();
+
+    const std::unique_ptr<MegaNode> node{copied->getMegaNode()};
+    ASSERT_THAT(node, testing::NotNull());
+    EXPECT_EQ(node->getHandle(), makeHandle(0xBBull).as8byte());
+    EXPECT_STREQ(node->getName(), "picture.jpg");
+    EXPECT_TRUE(copied->isAccessible());
+}
+
+TEST(PinnedItems, MegaPinnedItemReportsANodeItCannotReach)
+{
+    // A node in the rubbish bin, or in a share that was downgraded, is still worth handing over:
+    // it is what the app labels an unavailable item with. Only a node that is gone gives null.
+    const MegaPinnedItemPrivate unreachable{makeItem(0xAAull, 100, 3),
+                                            makeNode(0xBBull, "picture.jpg"),
+                                            false};
+    EXPECT_FALSE(unreachable.isAccessible());
+    const std::unique_ptr<MegaNode> node{unreachable.getMegaNode()};
+    ASSERT_THAT(node, testing::NotNull()) << "not reachable is not the same as not there";
+    EXPECT_EQ(node->getHandle(), makeHandle(0xBBull).as8byte());
+    EXPECT_EQ(unreachable.getNodeHandle(), makeHandle(0xBBull).as8byte())
+        << "the handle is the one of the node the item stands for, not the one stored for it";
+
+    const MegaPinnedItemPrivate gone{makeItem(0xAAull, 100, 0), nullptr, false};
+    EXPECT_FALSE(gone.isAccessible());
+    EXPECT_EQ(gone.getMegaNode(), nullptr);
 }

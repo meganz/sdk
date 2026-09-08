@@ -28,6 +28,8 @@
 #include "mega/utils.h"
 
 #include <algorithm>
+#include <cassert>
+#include <set>
 #include <tuple>
 
 namespace mega
@@ -219,6 +221,10 @@ error validatePinnedItemsHandles(const PinnedItemsOp op, const std::vector<NodeH
         case PinnedItemsOp::Unpin:
             return handles.size() == 1 && !handles.front().isUndef() ? API_OK : API_EARGS;
 
+        case PinnedItemsOp::UpdateHandles:
+            // It states no nodes of its own, it only restates the ones already stored.
+            return handles.empty() ? API_OK : API_EARGS;
+
         case PinnedItemsOp::Reset:
             if (handles.size() > PinnedItems::MAX_PIN_ITEMS)
             {
@@ -243,7 +249,7 @@ error validatePinnedItemsHandles(const PinnedItemsOp op, const std::vector<NodeH
 error applyPinnedItemsOp(string_map& records,
                          const PinnedItemsOp op,
                          const std::vector<NodeHandle>& handles,
-                         const std::function<bool(NodeHandle)>& nodeExists,
+                         const std::function<NodeHandle(NodeHandle)>& resolveHandle,
                          const m_time_t now)
 {
     if (const error e = validatePinnedItemsHandles(op, handles); e != API_OK)
@@ -256,31 +262,41 @@ error applyPinnedItemsOp(string_map& records,
     string_map& unreadableRecords = decoded.unreadable;
     if (!unreadableRecords.empty())
     {
-        LOG_warn << "Rewriting pinned items while " << unreadableRecords.size()
-                 << " record(s) could not be read; they are kept as they are";
+        LOG_warn << "Rewriting pinned items with " << unreadableRecords.size()
+                 << " unreadable record(s)";
     }
 
-    const auto findItem = [&updated](NodeHandle h)
+    // An old and a current version name the same file while the version chain remains in the tree.
+    // Undef resolutions match only by literal handle, or every removed node would match.
+    const auto sameFile = [&resolveHandle](NodeHandle a, NodeHandle b)
+    {
+        if (a == b)
+            return true;
+        const NodeHandle resolved = resolveHandle(a);
+        return !resolved.isUndef() && resolved == resolveHandle(b);
+    };
+
+    const auto findItem = [&updated, &sameFile](NodeHandle h)
     {
         return std::find_if(updated.begin(),
                             updated.end(),
-                            [h](const PinnedItem& item)
+                            [h, &sameFile](const PinnedItem& item)
                             {
-                                return item.handle == h;
+                                return sameFile(item.handle, h);
                             });
     };
 
     // An unreadable record can still name its node, and that node must not end up with a second
     // record just because this version could not read the first one.
-    const auto findUnreadable = [&unreadableRecords](NodeHandle h)
+    const auto findUnreadable = [&unreadableRecords, &sameFile](NodeHandle h)
     {
         return std::find_if(unreadableRecords.begin(),
                             unreadableRecords.end(),
-                            [h](const string_map::value_type& record)
+                            [h, &sameFile](const string_map::value_type& record)
                             {
                                 NodeHandle recorded;
                                 return PinnedItems::decodeKey(record.first, recorded) &&
-                                       recorded == h;
+                                       sameFile(recorded, h);
                             });
     };
 
@@ -299,7 +315,7 @@ error applyPinnedItemsOp(string_map& records,
                 return API_OK; // already pinned: leave the existing record alone
             }
 
-            if (!nodeExists(h))
+            if (resolveHandle(h).isUndef())
             {
                 return API_ENOENT;
             }
@@ -320,19 +336,35 @@ error applyPinnedItemsOp(string_map& records,
         case PinnedItemsOp::Unpin:
         {
             const NodeHandle h = handles.front();
-            if (const auto it = findItem(h); it != updated.end())
+            const size_t recordsBefore = updated.size() + unreadableRecords.size();
+
+            // Other clients may have stored both an old and a current handle for the same file.
+            const auto stillPinned = std::remove_if(updated.begin(),
+                                                    updated.end(),
+                                                    [h, &sameFile](const PinnedItem& item)
+                                                    {
+                                                        return sameFile(item.handle, h);
+                                                    });
+            updated.erase(stillPinned, updated.end());
+
+            for (auto it = unreadableRecords.begin(); it != unreadableRecords.end();)
             {
-                updated.erase(it);
-                break;
+                NodeHandle recorded;
+                if (PinnedItems::decodeKey(it->first, recorded) && sameFile(recorded, h))
+                {
+                    it = unreadableRecords.erase(it); // asked for it to go, unreadable or not
+                }
+                else
+                {
+                    ++it;
+                }
             }
 
-            if (const auto stale = findUnreadable(h); stale != unreadableRecords.end())
+            if (updated.size() + unreadableRecords.size() == recordsBefore)
             {
-                unreadableRecords.erase(stale); // the user asked for it to go, unreadable or not
-                break;
+                return API_OK; // not pinned
             }
-
-            return API_OK; // not pinned
+            break;
         }
 
         case PinnedItemsOp::Reset:
@@ -340,13 +372,28 @@ error applyPinnedItemsOp(string_map& records,
             std::vector<PinnedItem> replacement;
             for (const NodeHandle h: handles)
             {
+                // validatePinnedItemsHandles has rejected literally repeated handles already, but
+                // two different handles can name the same file, and that is just as much a repeat.
+                // Left unchecked the file would take two positions in the order and one of them
+                // would be dropped when the records are keyed.
+                if (std::find_if(replacement.begin(),
+                                 replacement.end(),
+                                 [h, &sameFile](const PinnedItem& placed)
+                                 {
+                                     return sameFile(placed.handle, h);
+                                 }) != replacement.end())
+                {
+                    LOG_err << "Repeated file in the pinned items order: " << toNodeHandle(h);
+                    return API_EARGS;
+                }
+
                 if (const auto it = findItem(h); it != updated.end())
                 {
                     // Already pinned: keep its original timestamp, and keep it even when its node
                     // is gone, so that reordering a list does not drop an inaccessible item.
                     replacement.push_back(*it);
                 }
-                else if (!nodeExists(h))
+                else if (resolveHandle(h).isUndef())
                 {
                     LOG_err << "Cannot pin a node that does not exist: " << toNodeHandle(h);
                     return API_ENOENT;
@@ -366,14 +413,54 @@ error applyPinnedItemsOp(string_map& records,
             updated.swap(replacement);
             break;
         }
+
+        case PinnedItemsOp::UpdateHandles:
+            // Nothing to decide: the rewrite below stores the current handle of every item, which
+            // is the whole of this operation.
+            break;
     }
 
     string_map result{std::move(unreadableRecords)};
+    std::set<std::string> occupiedKeys;
+    for (const auto& record: result)
+    {
+        occupiedKeys.insert(record.first);
+    }
+    for (const PinnedItem& item: updated)
+    {
+        occupiedKeys.insert(PinnedItems::encodeKey(item.handle));
+    }
+
     for (uint32_t position = 0; position < updated.size(); ++position)
     {
         PinnedItem& item = updated[position];
         item.position = position;
-        result[PinnedItems::encodeKey(item.handle)] = PinnedItems::encodeValue(item);
+
+        // Store the handle the file has now. Keep the old one if it no longer resolves or another
+        // record already owns the current key; neither case can be rewritten without losing data.
+        const std::string storedKey = PinnedItems::encodeKey(item.handle);
+        occupiedKeys.erase(storedKey);
+        if (const NodeHandle current = resolveHandle(item.handle); !current.isUndef())
+        {
+            const std::string currentKey = PinnedItems::encodeKey(current);
+            if (occupiedKeys.insert(currentKey).second)
+            {
+                item.handle = current;
+            }
+            else
+            {
+                occupiedKeys.insert(storedKey);
+            }
+        }
+        else
+        {
+            occupiedKeys.insert(storedKey);
+        }
+
+        [[maybe_unused]] const bool inserted =
+            result.emplace(PinnedItems::encodeKey(item.handle), PinnedItems::encodeValue(item))
+                .second;
+        assert(inserted);
     }
 
     records.swap(result);
