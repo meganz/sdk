@@ -5030,17 +5030,6 @@ class MegaApiImpl : public MegaApp
                               const bool transferFeedback,
                               const int transferType);
 
-        // What a pinned handle amounts to right now. `node` is null only when the node is gone
-        // from the tree; `accessible` is false when it is there but out of the user's reach.
-        struct ResolvedPinnedNode
-        {
-            std::shared_ptr<Node> node;
-            bool accessible = false;
-        };
-
-        // Resolve a pinned handle against the node tree. Assumes sdkMutex is held.
-        ResolvedPinnedNode resolvePinnedNode(NodeHandle h) const;
-
         // Queue an operation.
         void queuePinnedItemsRequest(PinnedItemsOp op,
                                      MegaHandle nodeHandle,
@@ -5061,6 +5050,27 @@ class MegaApiImpl : public MegaApp
         // The live pinned-items request at this tag, or null once it is gone.
         MegaRequestPrivate* pinnedItemsRequestByTag(int tag) const;
 
+        // What a pinned handle amounts to right now. `node` is null only when the node is gone
+        // from the tree; `accessible` is false when it is there but out of the user's reach.
+        struct ResolvedPinnedNode
+        {
+            std::shared_ptr<Node> node;
+            bool accessible = false;
+        };
+
+        // Resolve a pinned handle against the node tree. Assumes sdkMutex is held.
+        ResolvedPinnedNode resolvePinnedNode(NodeHandle h) const;
+
+        // Whether a pin record names this node, as far as this client knows.
+        bool isPinnedHandle(NodeHandle h) const;
+
+        // Ask for the record naming `gone` to name `took` instead.
+        void queuePinnedItemsReplaceHandle(NodeHandle gone, NodeHandle took);
+
+        // Move a pin record over to the node that replaced the one it named, for an overwrite
+        // this client performed.
+        void updatePinnedItemsForReplacedNodes(const vector<NewNode>& nn);
+
         // Queue the requests instead of running them together. Each one reads the attribute,
         // changes it and writes it back, so a later request must start from what the earlier one
         // stored. abortPendingActions() clears the queue together with requestMap.
@@ -5071,8 +5081,8 @@ class MegaApiImpl : public MegaApp
         };
         PinnedItemsWriteQueue mPinnedItemsWriteQueue;
 
-        // Attribute version for which a handle update was last queued.
-        std::string mPinnedItemsHandleUpdateVersion;
+        // Attribute version for which a handle resolution was last queued.
+        std::string mPinnedItemsResolveVersion;
 
     public:
 #ifdef ENABLE_SYNC

@@ -811,7 +811,7 @@ TEST(PinnedItems, ResetKeepsTheTimestampWhenGivenTheHandleTheFileHasNow)
     EXPECT_EQ(decoded.items[1].ts, 100) << "an existing item must not be re-stamped";
 }
 
-TEST(PinnedItems, UpdateHandlesReplacesOnlyTheDriftedHandle)
+TEST(PinnedItems, ResolveHandlesReplacesOnlyTheDriftedHandle)
 {
     // A record naming a past version is one removed version away from naming nothing, so a write
     // that changes nothing else still has a reason to store the current handle.
@@ -820,7 +820,7 @@ TEST(PinnedItems, UpdateHandlesReplacesOnlyTheDriftedHandle)
     records[futureKey] = newerValue(500, 0);
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
-    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, overwritten, NOW),
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, overwritten, NOW),
               API_OK);
     EXPECT_THAT(orderOf(records), testing::ElementsAre(0xCCull, 0xBBull))
         << "the drifted handle is replaced, the order is untouched";
@@ -832,7 +832,7 @@ TEST(PinnedItems, UpdateHandlesReplacesOnlyTheDriftedHandle)
     EXPECT_EQ(decoded.items[1].ts, 200);
 }
 
-TEST(PinnedItems, UpdateHandlesDoesNotOverwriteAnUnreadableRecordAtTheCurrentHandle)
+TEST(PinnedItems, ResolveHandlesDoesNotOverwriteAnUnreadableRecordAtTheCurrentHandle)
 {
     const std::string currentKey = PinnedItems::encodeKey(makeHandle(0xCCull));
     string_map records = recordsOf({{0xAAull, 100}});
@@ -840,60 +840,176 @@ TEST(PinnedItems, UpdateHandlesDoesNotOverwriteAnUnreadableRecordAtTheCurrentHan
     const string_map before = records;
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
-    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, overwritten, NOW),
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, overwritten, NOW),
               API_OK);
     EXPECT_EQ(records, before)
         << "a current handle owned by a record this SDK cannot read must not be replaced";
 }
 
-TEST(PinnedItems, UpdateHandlesDoesNotMergeRecordsAtTheCurrentHandle)
+TEST(PinnedItems, ResolveHandlesDoesNotMergeRecordsAtTheCurrentHandle)
 {
     string_map records = recordsOf({{0xAAull, 100}, {0xCCull, 200}});
     const string_map before = records;
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
-    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, overwritten, NOW),
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, overwritten, NOW),
               API_OK);
     EXPECT_EQ(records, before) << "storing a current handle must not discard another stored record";
 }
 
-TEST(PinnedItems, UpdateHandlesChangesNothingWhenNoHandleDrifted)
+TEST(PinnedItems, ResolveHandlesChangesNothingWhenNoHandleDrifted)
 {
     // The caller queues it on suspicion, so it has to be free when there is nothing to do:
     // an unchanged record set is what stops the write further up.
     string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
     const string_map before = records;
 
-    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, everythingExists, NOW),
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, everythingExists, NOW),
               API_OK);
     EXPECT_EQ(records, before);
 }
 
-TEST(PinnedItems, UpdateHandlesRejectsHandleArguments)
+TEST(PinnedItems, ResolveHandlesRejectsHandleArguments)
 {
     string_map records = recordsOf({{0xAAull, 100}});
     const string_map before = records;
 
     EXPECT_EQ(applyPinnedItemsOp(records,
-                                 PinnedItemsOp::UpdateHandles,
+                                 PinnedItemsOp::ResolveHandles,
                                  {makeHandle(0xAAull)},
                                  everythingExists,
                                  NOW),
               API_EARGS);
     EXPECT_EQ(records, before);
-    EXPECT_EQ(validatePinnedItemsHandles(PinnedItemsOp::UpdateHandles, {}), API_OK);
+    EXPECT_EQ(validatePinnedItemsHandles(PinnedItemsOp::ResolveHandles, {}), API_OK);
 }
 
-TEST(PinnedItems, UpdateHandlesLeavesAHandleThatResolvesToNothing)
+TEST(PinnedItems, ResolveHandlesLeavesAHandleThatResolvesToNothing)
 {
     // Its node is gone, so there is no current handle to store. Overwriting the record with an
     // undef handle would cost the user the item outright.
     string_map records = recordsOf({{0xAAull, 100}});
     const string_map before = records;
 
-    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::UpdateHandles, {}, nothingExists, NOW),
+    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, nothingExists, NOW),
               API_OK);
     EXPECT_EQ(records, before);
+}
+
+// A replaced node leaves nothing in the tree that leads to the node that took its place, so these
+// cases state both handles. The lookup has the deleted node resolving to nothing, as it does once
+// the removal has been reported.
+NodeLookup replacedBy(uint64_t gone)
+{
+    return [gone](NodeHandle h)
+    {
+        return h.as8byte() == gone ? NodeHandle{} : h;
+    };
+}
+
+int replaceHandle(string_map& records, uint64_t gone, uint64_t took, const NodeLookup& lookup)
+{
+    return applyPinnedItemsOp(records,
+                              PinnedItemsOp::ReplaceHandle,
+                              {makeHandle(gone), makeHandle(took)},
+                              lookup,
+                              NOW);
+}
+
+TEST(PinnedItems, ReplaceHandleMovesTheRecordToTheNodeThatTookItsPlace)
+{
+    string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
+
+    ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, replacedBy(0xAAull)), API_OK);
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xCCull, 0xBBull))
+        << "only the replaced handle changes, and the order does not";
+
+    const PinnedItems::DecodedRecords decoded = PinnedItems::decode(records);
+    ASSERT_EQ(decoded.items.size(), 2u);
+    EXPECT_EQ(decoded.items[0].ts, 100) << "the moment the file was pinned must survive";
+    EXPECT_EQ(decoded.items[1].ts, 200);
+}
+
+TEST(PinnedItems, ReplaceHandleKeepsUnreadableRecords)
+{
+    const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
+    string_map records = recordsOf({{0xAAull, 100}});
+    records[futureKey] = newerValue(500, 0);
+
+    ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, replacedBy(0xAAull)), API_OK);
+    EXPECT_EQ(records.count(futureKey), 1u) << "records this version cannot read must survive";
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xCCull));
+}
+
+TEST(PinnedItems, ReplaceHandleChangesNothingWhenTheDeletedNodeWasNotPinned)
+{
+    string_map records = recordsOf({{0xAAull, 100}});
+    const string_map before = records;
+
+    ASSERT_EQ(replaceHandle(records, 0xBBull, 0xCCull, replacedBy(0xBBull)), API_OK);
+    EXPECT_EQ(records, before) << "an overwrite of a file that is not pinned must not write";
+}
+
+// A file whose version chain is still in the tree: the older handle resolves to the current one.
+NodeLookup versionsOf(uint64_t older, uint64_t current)
+{
+    return [older, current](NodeHandle h)
+    {
+        return h.as8byte() == older ? makeHandle(current) : h;
+    };
+}
+
+TEST(PinnedItems, ReplaceHandleMovesWithinAnIntactVersionChain)
+{
+    // An overwrite with versioning on leaves the replaced node in the tree, so the record and the
+    // node that took its place still name the same file and the record would match itself.
+    string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
+
+    ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, versionsOf(0xAAull, 0xCCull)), API_OK);
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xCCull, 0xBBull))
+        << "the record must move to the node that took its place";
+}
+
+TEST(PinnedItems, ReplaceHandleDoesNotMergeWithAnExistingRecord)
+{
+    string_map records = recordsOf({{0xAAull, 100}, {0xCCull, 200}});
+    const string_map before = records;
+
+    ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, replacedBy(0xAAull)), API_OK);
+    EXPECT_EQ(records, before) << "the node that took its place is already pinned in its own right";
+}
+
+TEST(PinnedItems, ReplaceHandleDoesNotOverwriteAnUnreadableRecordAtTheNewHandle)
+{
+    const std::string newKey = PinnedItems::encodeKey(makeHandle(0xCCull));
+    string_map records = recordsOf({{0xAAull, 100}});
+    records[newKey] = newerValue(200, 1);
+    const string_map before = records;
+
+    ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, replacedBy(0xAAull)), API_OK);
+    EXPECT_EQ(records, before)
+        << "a new handle owned by a record this SDK cannot read must not be replaced";
+}
+
+TEST(PinnedItems, ReplaceHandleRejectsAnythingButTwoDistinctHandles)
+{
+    string_map records = recordsOf({{0xAAull, 100}});
+    const string_map before = records;
+    const NodeLookup lookup = replacedBy(0xAAull);
+
+    for (const std::vector<NodeHandle>& bad: {
+             std::vector<NodeHandle>{},
+             std::vector<NodeHandle>{makeHandle(0xAAull)},
+             std::vector<NodeHandle>{makeHandle(0xAAull), makeHandle(0xCCull), makeHandle(0xDDull)},
+             std::vector<NodeHandle>{makeHandle(0xAAull), NodeHandle{}},
+             std::vector<NodeHandle>{NodeHandle{}, makeHandle(0xCCull)},
+             std::vector<NodeHandle>{makeHandle(0xAAull), makeHandle(0xAAull)},
+         })
+    {
+        EXPECT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ReplaceHandle, bad, lookup, NOW),
+                  API_EARGS);
+        EXPECT_EQ(records, before);
+    }
 }
 
 TEST(PinnedItems, PinAndUnpinOtherItemsKeepUnreadableRecords)

@@ -221,9 +221,16 @@ error validatePinnedItemsHandles(const PinnedItemsOp op, const std::vector<NodeH
         case PinnedItemsOp::Unpin:
             return handles.size() == 1 && !handles.front().isUndef() ? API_OK : API_EARGS;
 
-        case PinnedItemsOp::UpdateHandles:
+        case PinnedItemsOp::ResolveHandles:
             // It states no nodes of its own, it only restates the ones already stored.
             return handles.empty() ? API_OK : API_EARGS;
+
+        case PinnedItemsOp::ReplaceHandle:
+            // It uses the new handle to replace the old one so there must be two handles.
+            return handles.size() == 2 && !handles[0].isUndef() && !handles[1].isUndef() &&
+                           handles[0] != handles[1] ?
+                       API_OK :
+                       API_EARGS;
 
         case PinnedItemsOp::Reset:
             if (handles.size() > PinnedItems::MAX_PIN_ITEMS)
@@ -414,10 +421,48 @@ error applyPinnedItemsOp(string_map& records,
             break;
         }
 
-        case PinnedItemsOp::UpdateHandles:
+        case PinnedItemsOp::ResolveHandles:
             // Nothing to decide: the rewrite below stores the current handle of every item, which
             // is the whole of this operation.
             break;
+
+        case PinnedItemsOp::ReplaceHandle:
+        {
+            const NodeHandle gone = handles[0];
+            const NodeHandle took = handles[1];
+
+            // Matched literally: the deleted node resolves to nothing, so sameFile would match
+            // every record whose node is also gone.
+            const auto replaced = std::find_if(updated.begin(),
+                                               updated.end(),
+                                               [gone](const PinnedItem& item)
+                                               {
+                                                   return item.handle == gone;
+                                               });
+            if (replaced == updated.end())
+            {
+                return API_OK; // the file that was overwritten was not pinned
+            }
+
+            // The node that took its place can be pinned in its own right, or be named by a
+            // record this version cannot read. Either way that record is the one that stands.
+            // The record being moved is not one of those: while the version chain is still in
+            // the tree both handles name the same file, so it would match itself.
+            const auto other =
+                std::find_if(updated.begin(),
+                             updated.end(),
+                             [&sameFile, &replaced, took](const PinnedItem& item)
+                             {
+                                 return &item != &*replaced && sameFile(item.handle, took);
+                             });
+            if (other != updated.end() || findUnreadable(took) != unreadableRecords.end())
+            {
+                return API_OK;
+            }
+
+            replaced->handle = took;
+            break;
+        }
     }
 
     string_map result{std::move(unreadableRecords)};

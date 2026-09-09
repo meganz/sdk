@@ -168,7 +168,9 @@ enum class PinnedItemsOp : int
     Pin,
     Unpin,
     Reset,
-    UpdateHandles, // Update each pin record with the handle of its file's latest version.
+    ResolveHandles, // Walk each node's version chain and update its pinned handle to the latest.
+    ReplaceHandle, // When an overwrite replaced a pinned node (e.g. putnodes with versioning off),
+                   // replace its pinned handle with the new one.
 };
 
 // Validate the handles carried by an operation without consulting the current attribute value.
@@ -178,8 +180,8 @@ error validatePinnedItemsHandles(PinnedItemsOp op, const std::vector<NodeHandle>
  * @brief Turn the records of *!pin into what the given operation asks for
  *
  * Records this version cannot read, e.g. written by a newer client, are carried over untouched by
- * Pin, Unpin and UpdateHandles rather than being silently destroyed, and they still take up room so
- * that the number of stored records stays within PinnedItems::MAX_PIN_ITEMS. Reset states the
+ * Pin, Unpin and ResolveHandles rather than being silently destroyed, and they still take up room
+ * so that the number of stored records stays within PinnedItems::MAX_PIN_ITEMS. Reset states the
  * complete list, so it is also what clears them.
  *
  * Records are matched by the current file handle they resolve to, or by the stored handle itself
@@ -190,8 +192,8 @@ error validatePinnedItemsHandles(PinnedItemsOp op, const std::vector<NodeHandle>
  * @param records Records of the decrypted attribute value, replaced by the new ones. Left
  * untouched when the operation asks for something that is already the case.
  * @param op What to do
- * @param handles Exactly the one node for Pin and Unpin, the requested order for Reset, none for
- * UpdateHandles
+ * @param handles Exactly the one node for Pin and Unpin, the requested order for Reset, the
+ * replaced node then the new one for ReplaceHandle, none for ResolveHandles
  * @param resolveHandle Returns the current version of the file a handle names, or undef when the
  * node is absent. Current versions and nodes without versions resolve to themselves.
  * @param now Timestamp to stamp newly pinned items with

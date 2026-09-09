@@ -1325,10 +1325,9 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
             EXPECT_EQ(item->getTimestamp(), firstVersionTs);
         }
 
-        // Known limitation. With versioning off, replacing the current node deletes the handle just
-        // stored. Only the client performing the overwrite sees that relation, and it does not yet
-        // update the attribute, so the record becomes unresolved. Once it does, expect
-        // `replacement` below instead.
+        // With versioning off the replaced node is deleted outright, so nothing in the node tree
+        // leads from the record to the node that took its place. The client that overwrote the
+        // file holds both handles, and moves the record over from there.
         ASSERT_EQ(doSetFileVersionsOption(0, true), API_OK) << "true = versioning disabled";
         {
             std::ofstream f(filename);
@@ -1358,22 +1357,35 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
             60 * 1000))
             << "the node that was overwritten was not replaced";
 
+        ASSERT_TRUE(WaitFor(
+            [api, replacement]()
+            {
+                const std::unique_ptr<MegaPinnedItemList> moved{api->getPinnedItems()};
+                return moved && findPinnedItem(*moved, replacement) != nullptr;
+            },
+            60 * 1000))
+            << "the record was not moved to the node that replaced the pinned one";
         {
             const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
             ASSERT_THAT(items, testing::NotNull());
-            const MegaPinnedItem* item = findPinnedItem(*items, latest);
-            ASSERT_THAT(item, testing::NotNull()) << "the record itself must outlive its node";
-            EXPECT_FALSE(item->isAccessible()) << "see the known limitation above";
-            EXPECT_EQ(item->getMegaNode(), nullptr);
+            const MegaPinnedItem* item = findPinnedItem(*items, replacement);
+            ASSERT_THAT(item, testing::NotNull());
+            EXPECT_TRUE(item->isAccessible())
+                << "the pin must survive an overwrite that keeps no version";
+            const std::unique_ptr<MegaNode> node{item->getMegaNode()};
+            ASSERT_THAT(node, testing::NotNull());
+            EXPECT_EQ(node->getHandle(), replacement);
+            EXPECT_EQ(item->getTimestamp(), firstVersionTs)
+                << "moving the record must not re-stamp it";
         }
 
-        // The record is still there and still the user's to remove, whichever handle it holds.
-        ASSERT_EQ(unpinNode(api, latest), API_OK);
+        // The record is still the user's to remove, under whichever handle the file now has.
+        ASSERT_EQ(unpinNode(api, replacement), API_OK);
         EXPECT_THAT(pinnedItemHandles(api), testing::ElementsAre(second))
             << "unpinning with the handle the file has now must remove the record";
 
-        // Now the case where there is no chain to keep: the pinned node is the one being
-        // replaced, so it is deleted and the item has nothing left to stand for.
+        // The same with no chain to keep: the pinned node is the one being replaced and has no
+        // versions of its own, which is the state every freshly pinned item is in.
         const std::string plain = "pinned_replaced.txt";
         ASSERT_TRUE(createFile(plain, false, "the first content")) << "Cannot create " << plain;
         const auto removePlainFile = makeScopedDestructor(
@@ -1422,16 +1434,26 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
             60 * 1000))
             << "the node that was pinned was not replaced";
 
+        ASSERT_TRUE(WaitFor(
+            [api, replaced]()
+            {
+                const std::unique_ptr<MegaPinnedItemList> moved{api->getPinnedItems()};
+                return moved && findPinnedItem(*moved, replaced) != nullptr;
+            },
+            60 * 1000))
+            << "the record was not moved to the node that replaced the pinned one";
         {
             const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
             ASSERT_THAT(items, testing::NotNull());
-            const MegaPinnedItem* item = findPinnedItem(*items, pinned);
-            ASSERT_THAT(item, testing::NotNull()) << "the record must outlive the node";
-            EXPECT_FALSE(item->isAccessible());
-            EXPECT_EQ(item->getMegaNode(), nullptr);
+            const MegaPinnedItem* item = findPinnedItem(*items, replaced);
+            ASSERT_THAT(item, testing::NotNull());
+            EXPECT_TRUE(item->isAccessible());
+            const std::unique_ptr<MegaNode> node{item->getMegaNode()};
+            ASSERT_THAT(node, testing::NotNull());
+            EXPECT_EQ(node->getHandle(), replaced);
         }
 
-        ASSERT_EQ(unpinNode(api, pinned), API_OK);
+        ASSERT_EQ(unpinNode(api, replaced), API_OK);
     }
 
     // --- the limit

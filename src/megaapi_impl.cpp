@@ -10062,7 +10062,7 @@ void MegaApiImpl::abortPendingActions(error preverror)
     }
     requestMap.clear();
     mPinnedItemsWriteQueue = {};
-    mPinnedItemsHandleUpdateVersion.clear();
+    mPinnedItemsResolveVersion.clear();
 
     abortScRequests(preverror);
 
@@ -16064,6 +16064,8 @@ void MegaApiImpl::putnodes_result(const Error& inputErr,
             n->setattr();
             h = n->nodehandle;
         }
+
+        updatePinnedItemsForReplacedNodes(nn);
     }
 
     MegaTransferPrivate* transfer = getMegaTransferPrivate(tag);
@@ -18610,16 +18612,14 @@ bool MegaApiImpl::removeGlobalListener(MegaGlobalListener* listener)
 namespace
 {
 
-// The SDK issues this one itself, from MegaApiImpl::getPinnedItems, to store the handle a pinned
-// file has now. The app asked for nothing, so it hears nothing: a listener counting requests, or
-// reporting the error of any that fails, would otherwise speak for an operation the user never
-// performed. Identified by what the request already carries, so that MegaRequestPrivate does not
-// have to grow a field for it.
-bool isInternalPinnedItemsRequest(const MegaRequestPrivate& request)
+// A request the SDK issued for itself, not one the app asked for. The app should hear nothing
+// about these, otherwise it may show unexpected notifications in the UI.
+bool isInternalRequest(const MegaRequestPrivate& request)
 {
+    const auto op = static_cast<PinnedItemsOp>(request.getNumDetails());
     return request.getType() == MegaRequest::TYPE_SET_ATTR_USER &&
            request.getParamType() == MegaApi::USER_ATTR_PINNED_ITEMS &&
-           request.getNumDetails() == static_cast<int>(PinnedItemsOp::UpdateHandles);
+           (op == PinnedItemsOp::ResolveHandles || op == PinnedItemsOp::ReplaceHandle);
 }
 
 } // namespace
@@ -18629,7 +18629,7 @@ void MegaApiImpl::fireOnRequestStart(MegaRequestPrivate *request)
     assert(threadId == std::this_thread::get_id());
     LOG_info << client->clientname << "Request (" << request->getRequestString() << ") starting";
 
-    if (isInternalPinnedItemsRequest(*request))
+    if (isInternalRequest(*request))
     {
         return;
     }
@@ -18687,7 +18687,7 @@ void MegaApiImpl::fireOnRequestFinish(MegaRequestPrivate* request,
         LOG_info << (client ? client->clientname : "") << "Request (" << request->getRequestString() << ") finished";
     }
 
-    if (isInternalPinnedItemsRequest(*request))
+    if (isInternalRequest(*request))
     {
         requestMap.erase(request->getTag());
         delete request;
@@ -18742,7 +18742,7 @@ void MegaApiImpl::fireOnRequestUpdate(MegaRequestPrivate *request)
 {
     assert(threadId == std::this_thread::get_id());
 
-    if (isInternalPinnedItemsRequest(*request))
+    if (isInternalRequest(*request))
     {
         return;
     }
@@ -18770,7 +18770,7 @@ void MegaApiImpl::fireOnRequestTemporaryError(MegaRequestPrivate *request, uniqu
 
     request->setNumRetry(request->getNumRetry() + 1);
 
-    if (isInternalPinnedItemsRequest(*request))
+    if (isInternalRequest(*request))
     {
         return;
     }
@@ -28539,22 +28539,23 @@ error parsePinnedItemsRequest(const MegaRequestPrivate& request, std::vector<Nod
             break;
         }
 
-        case PinnedItemsOp::UpdateHandles:
+        case PinnedItemsOp::ResolveHandles:
             break; // carries no handles of its own
 
+        case PinnedItemsOp::ReplaceHandle:
         case PinnedItemsOp::Reset:
         {
             const MegaHandleList* requested = request.getMegaHandleList();
             if (!requested)
             {
-                LOG_err << "No order given for a pinned items reset";
+                LOG_err << "No handles given for a pinned items request";
                 return API_EARGS;
             }
 
             // Refuse an oversized order for its size, before converting handles the request
             // cannot use anyway. validatePinnedItemsHandles checks it again for the callers that
             // arrive with the handles already parsed.
-            if (requested->size() > PinnedItems::MAX_PIN_ITEMS)
+            if (op == PinnedItemsOp::Reset && requested->size() > PinnedItems::MAX_PIN_ITEMS)
             {
                 LOG_err << "Too many handles for a pinned items reset: " << requested->size();
                 return API_ETOOMANY;
@@ -28566,7 +28567,7 @@ error parsePinnedItemsRequest(const MegaRequestPrivate& request, std::vector<Nod
                 NodeHandle h;
                 if (!toCheckedNodeHandle(requested->get(i), h))
                 {
-                    LOG_err << "Invalid handle in the pinned items order";
+                    LOG_err << "Invalid handle in a pinned items request";
                     return API_EARGS;
                 }
                 handles.push_back(h);
@@ -28681,7 +28682,7 @@ int MegaApiImpl::getMaxPinnedItems()
 MegaPinnedItemList* MegaApiImpl::getPinnedItems()
 {
     std::vector<MegaPinnedItemPrivate> items;
-    bool updateHandles = false;
+    bool resolveHandles = false;
 
     {
         SdkMutexGuard lock(sdkMutex);
@@ -28706,20 +28707,66 @@ MegaPinnedItemList* MegaApiImpl::getPinnedItems()
 
         // When a pinned node is not the file's latest version, store the latest one's handle in
         // the *!pin user attribute, so the pinned item always links to the latest version.
-        if (drifted && !pinnedItems->isDecodedFrom(mPinnedItemsHandleUpdateVersion))
+        if (drifted && !pinnedItems->isDecodedFrom(mPinnedItemsResolveVersion))
         {
-            mPinnedItemsHandleUpdateVersion = pinnedItems->attributeVersion();
-            updateHandles = true;
+            mPinnedItemsResolveVersion = pinnedItems->attributeVersion();
+            resolveHandles = true;
             LOG_debug << "Pinned items: a pinned file was overwritten, updating stored handles";
         }
     }
 
-    if (updateHandles)
+    if (resolveHandles)
     {
-        queuePinnedItemsRequest(PinnedItemsOp::UpdateHandles, INVALID_HANDLE, nullptr, nullptr);
+        queuePinnedItemsRequest(PinnedItemsOp::ResolveHandles, INVALID_HANDLE, nullptr, nullptr);
     }
 
     return new MegaPinnedItemListPrivate(std::move(items));
+}
+
+bool MegaApiImpl::isPinnedHandle(NodeHandle h) const
+{
+    const PinnedItems* const pinnedItems = client->pinnedItems();
+    if (!pinnedItems)
+    {
+        // Not known here. Reading the attribute would take a request of its own, and neither an
+        // upload nor a removal is reason to spend one.
+        return false;
+    }
+
+    const std::vector<PinnedItem>& items = pinnedItems->items();
+    return std::any_of(items.begin(),
+                       items.end(),
+                       [h](const PinnedItem& item)
+                       {
+                           return item.handle == h;
+                       });
+}
+
+void MegaApiImpl::queuePinnedItemsReplaceHandle(NodeHandle gone, NodeHandle took)
+{
+    const std::unique_ptr<MegaHandleList> handles{MegaHandleList::createInstance()};
+    handles->addMegaHandle(gone.as8byte());
+    handles->addMegaHandle(took.as8byte());
+    queuePinnedItemsRequest(PinnedItemsOp::ReplaceHandle, INVALID_HANDLE, handles.get(), nullptr);
+}
+
+void MegaApiImpl::updatePinnedItemsForReplacedNodes(const vector<NewNode>& nn)
+{
+    for (const NewNode& newNode: nn)
+    {
+        // With versioning off nothing in the node tree leads from the replaced node to the one
+        // that took its place, and with versioning on this gets there before the next read does.
+        if (newNode.ovhandle.isUndef() || newNode.mAddedHandle == UNDEF ||
+            !isPinnedHandle(newNode.ovhandle))
+        {
+            continue;
+        }
+
+        LOG_debug << "Pinned items: a pinned file was replaced, moving its record to "
+                  << toHandle(newNode.mAddedHandle);
+        queuePinnedItemsReplaceHandle(newNode.ovhandle,
+                                      NodeHandle().set6byte(newNode.mAddedHandle));
+    }
 }
 
 error MegaApiImpl::applyPinnedItemsChange(MegaRequestPrivate* request, string_map& records) const
