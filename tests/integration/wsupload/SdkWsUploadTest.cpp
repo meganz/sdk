@@ -4313,6 +4313,156 @@ TEST_F(SdkWsUploadTest, RepeatedPauseResumeMixedPoolsStress)
 }
 
 /**
+ * @brief SDK-6515: a WS upload engine leaked at locallogout (a worker parked in a blocking file
+ * read) still owns a live libcurl easy handle. Destroying the last MegaApi — and with it the
+ * process's last CurlHttpIO — must therefore NOT run curl_global_cleanup(): the orphan's later
+ * ~WsConn -> curl_easy_cleanup() would run against a torn-down TLS backend, and on Windows
+ * curl_global_cleanup() also WSACleanup()s under any socket call the orphan is parked in (it
+ * frees secur32 and NULLs Curl_pSecFn, which Schannel then dereferences unguarded: a
+ * deterministic access violation). Nothing is freed observably on Linux/OpenSSL, so the oracle
+ * is the ordering seam in ~CurlHttpIO, not a crash.
+ *
+ * Both premises are checked (non-fatally, so the account reclaim below always runs) BEFORE the
+ * oracle, because a vacuous run would otherwise fail AFTER the fix and blame
+ * curl_global_cleanup() while the product is correct:
+ *  - remainingInstances == 0 proves this really was the process's last CurlHttpIO;
+ *  - the stuck read has NOT returned, which proves the intentional-leak branch ran: the parked
+ *    worker is still counted in mLiveWorkerThreads for the whole 3 s quiesce window
+ *    (WsPool::poolWorkerThread), so UploadEngine::workersQuiesced() cannot have been true.
+ *
+ * Unparking the reader afterwards is safe: readData re-checks mEngineStopping — a pointer into
+ * the leaked-ALIVE engine — immediately after the seam and bails as an interrupted read without
+ * ever touching the destroyed MegaClient (S12 Cluster-E, ws_upload_file.cpp).
+ */
+TEST_F(SdkWsUploadTest, LeakedEngineOutlivesCurlGlobalCleanup)
+{
+    LOG_info << "___TEST SdkWsUploadLeakedEngineOutlivesCurlGlobalCleanup___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    const std::string fileName =
+        "ws_leakedengine_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin";
+    ASSERT_TRUE(createFileWithSize(fileName, kWsUploadDefaultFileSize, "F"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+
+    // State the parked worker touches must outlive this body, so it is shared-owned. A copied
+    // shared_future owns its own state and ~promise abandons that state, so the single
+    // set_value() below doubles as an early-ASSERT-return release and can never be armed twice.
+    std::promise<void> releaseReader;
+    const std::shared_future<void> released = releaseReader.get_future().share();
+    const auto blockedReads = std::make_shared<std::atomic<int>>(0);
+    const auto readReturned = std::make_shared<std::atomic<bool>>(false);
+    // The ~CurlHttpIO seam fires on THIS thread, inside releaseMegaApi(0) below.
+    std::atomic<int> seamEvents{0};
+    std::atomic<int> remainingInstances{-1};
+    std::atomic<bool> cleanupPerformed{false};
+    // Declared after everything the hooks reference, so it destructs before them: the hooks are
+    // cleared while their captures are still alive.
+    auto clearWsHooks = makeScopedDestructor(
+        []()
+        {
+            std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+            globalMegaTestHooks.onWsUploadBlockingReadForTesting = {};
+            globalMegaTestHooks.onCurlGlobalCleanup = {};
+        });
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsUploadBlockingReadForTesting =
+            [blockedReads, readReturned, released](std::uint32_t)
+        {
+            // Only the FIRST read parks (simulated stuck syscall).
+            if (blockedReads->fetch_add(1) == 0)
+            {
+                (void)released.wait_for(std::chrono::seconds(120)); // bound = wedge guard only
+                readReturned->store(true);
+            }
+        };
+        globalMegaTestHooks.onCurlGlobalCleanup =
+            [&seamEvents, &remainingInstances, &cleanupPerformed](int remaining, bool performed)
+        {
+            if (seamEvents.fetch_add(1) == 0) // latch the FIRST event
+            {
+                remainingInstances.store(remaining);
+                cleanupPerformed.store(performed);
+            }
+        };
+    }
+
+    std::unique_ptr<char[]> session;
+    {
+        std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        session.reset(dumpSession());
+        ASSERT_TRUE(session);
+        TransferTracker upload(megaApi[0].get()); // ~TransferTracker needs a live megaApi[0]
+        auto uploadOptions = makeDefaultUploadOptions();
+        megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, &upload);
+        ASSERT_TRUE(WaitFor(
+            [blockedReads]()
+            {
+                return blockedReads->load() >= 1;
+            },
+            30000))
+            << "The blocking-read seam never fired (no WS read attempt)";
+        // The worker is parked holding a live easy handle, so the 3 s quiesce fails and
+        // wsLocallogoutCleanup takes the intentional-leak branch.
+        ASSERT_NO_FATAL_FAILURE(locallogout());
+    }
+    // ~MegaApiImpl -> delete httpio -> ~CurlHttpIO while the orphan is still parked.
+    ASSERT_NO_FATAL_FAILURE(releaseMegaApi(0));
+
+    EXPECT_EQ(seamEvents.load(), 1)
+        << "the ~CurlHttpIO ordering seam fired " << seamEvents.load()
+        << " times; exactly 1 expected — this cell must own the only MegaApi (hence the only "
+           "CurlHttpIO) in the process, and the build must not define DONT_RELEASE_HTTPIO "
+           "(megaapi_impl.cpp), which skips `delete httpio` entirely";
+    EXPECT_EQ(remainingInstances.load(), 0)
+        << "PREMISE BROKEN: " << remainingInstances.load()
+        << " CurlHttpIO instances were still live, so this was not the process's last one and "
+           "the oracle below would be vacuous";
+    EXPECT_FALSE(readReturned->load())
+        << "PREMISE BROKEN: the stuck read returned before the last ~CurlHttpIO, so the engine "
+           "may have quiesced and the intentional-leak branch may never have run — SDK-6515";
+    EXPECT_FALSE(cleanupPerformed.load())
+        << "curl_global_cleanup() ran while a WS upload engine leaked at locallogout still owns "
+           "a live libcurl easy handle: the orphan's deferred curl_easy_cleanup() now runs "
+           "against a torn-down TLS backend (deterministic access violation on Schannel) — "
+           "SDK-6515";
+    LOG_info << "[LeakedEngineOutlivesCurlGlobalCleanup] blockedReads=" << blockedReads->load()
+             << " remainingInstances=" << remainingInstances.load()
+             << " cleanupPerformed=" << cleanupPerformed.load();
+
+    // Unpark the orphan and give it a bounded moment to reach ~WsConn BEFORE the reclaim below
+    // re-initialises libcurl: on develop/Windows its curl_easy_cleanup() against the torn-down
+    // TLS backend is the access violation this cell exists to provoke, and a new CurlHttpIO
+    // would repopulate Curl_pSecFn first. Best-effort only (a leaked engine's threads are
+    // unjoinable), so the seam assertions above are the verdict on every platform.
+    releaseReader.set_value();
+    (void)WaitFor(
+        [readReturned]()
+        {
+            return readReturned->load();
+        },
+        5000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    // Reclaim the account: releaseMegaApi(0) skipped its logout branch (already locally logged
+    // out), and SdkTest::TearDown clears mAccountsRestorer BEFORE Cleanup() — that restorer
+    // dereferences *megaApi[0]. Leaving index 0 released would both leak a server session on
+    // the shared test account and null-deref teardown on any account that was not free already.
+    ASSERT_NO_FATAL_FAILURE(configureTestInstance(0, {}, {}, /*checkCredentials*/ false));
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get()));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+    (void)synchronousCancelTransfers(0, MegaTransfer::TYPE_UPLOAD);
+}
+
+/**
  * @brief Cluster-E guard (SDK-5360 fu8 S12): locallogout stays BOUNDED when a WS upload's
  * source read is stuck in a filesystem syscall.
  *

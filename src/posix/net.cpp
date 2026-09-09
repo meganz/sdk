@@ -599,11 +599,13 @@ CurlHttpIO::~CurlHttpIO()
 #endif
 
     curlMutex.lock();
-    if (--instanceCount == 0)
+    const int remainingInstances = --instanceCount;
+    if (remainingInstances == 0)
     {
         curl_global_cleanup();
     }
     curlMutex.unlock();
+    DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(remainingInstances, remainingInstances == 0);
 
     curl_slist_free_all(contenttypejson);
     curl_slist_free_all(contenttypebinary);

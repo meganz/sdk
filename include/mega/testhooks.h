@@ -718,6 +718,12 @@ namespace mega {
         std::function<
             void(const int /*httpStatus*/, const unsigned /*curlCode*/, const bool /*failed*/)>
             onHttpReqFinish;
+        // SDK-6515 ordering seam: fired from ~CurlHttpIO right after the curl_global_cleanup()
+        // decision and OUTSIDE curlMutex. remainingInstances is the post-decrement count of live
+        // CurlHttpIO objects; performed says whether curl_global_cleanup() actually ran — false
+        // when it was skipped because a WS upload engine had been leaked at locallogout (see
+        // CurlHttpIO::keepGlobalStateAlive). Observation only.
+        std::function<void(int /*remainingInstances*/, bool /*performed*/)> onCurlGlobalCleanup;
         std::function<bool(const std::string&, long, std::string&)> onWsHandshake;
         std::function<void(dstime&)> onWsUploadSustainedHandshakeFailureWindowDs;
         // C-7 (SDK-5360 fu8 S12): consulted at the sustained-handshake-failure escalation
@@ -963,6 +969,7 @@ namespace mega {
             onHookResetTransferLastAccessTime = std::move(other.onHookResetTransferLastAccessTime);
             interceptLocklessCSRequest = std::move(other.interceptLocklessCSRequest);
             onHttpReqFinish = std::move(other.onHttpReqFinish);
+            onCurlGlobalCleanup = std::move(other.onCurlGlobalCleanup);
             onWsHandshake = std::move(other.onWsHandshake);
             onWsUploadSustainedHandshakeFailureWindowDs =
                 std::move(other.onWsUploadSustainedHandshakeFailureWindowDs);
@@ -1190,6 +1197,19 @@ namespace mega {
         } \
         if (_fn) _fn((HTTPSTATUS), (CURLCODE), (FAILED)); \
     } while (0)
+
+#define DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(REMAININGINSTANCES, PERFORMED) \
+        do \
+        { \
+            std::function<void(int, bool)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onCurlGlobalCleanup; \
+            } \
+            if (_fn) \
+                _fn((REMAININGINSTANCES), (PERFORMED)); \
+        } \
+        while (0)
 
 #define DEBUG_TEST_HOOK_HEARTBEAT_RECEIVED(STATUSCODE, REQID) \
         { \
@@ -1797,6 +1817,7 @@ namespace mega {
 #define DEBUG_TEST_HOOK_INTERCEPT_LOCKLESS_CS_REQUEST(pendingLocklessCS)
 #define DEBUG_TEST_HOOK_INTERCEPT_CS_REQUEST(pendingCS)
 #define DEBUG_TEST_HOOK_HTTPREQ_FINISH(HTTPSTATUS, CURLCODE, FAILED)
+#define DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(REMAININGINSTANCES, PERFORMED)
 #define DEBUG_TEST_HOOK_HEARTBEAT_RECEIVED(STATUSCODE, REQID)
 #define DEBUG_TEST_HOOK_WS_HANDSHAKE(URL, TIMEOUTMS, ERRSTRING, SHOULDFAIL)
 #define DEBUG_TEST_HOOK_WSUPLOAD_SUSTAINED_HANDSHAKE_FAILURE_WINDOW_DS(WINDOWDS)
