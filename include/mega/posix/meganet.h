@@ -273,6 +273,20 @@ public:
     CurlHttpIO();
     ~CurlHttpIO();
 
+    // SDK-6515: pin libcurl's process-global state so no ~CurlHttpIO ever calls
+    // curl_global_cleanup() again. Call it before abandoning anything that still owns a live
+    // CURL* handle: the WS upload engine leaked at locallogout keeps an orphaned worker that
+    // runs curl_easy_cleanup() when it unblocks (and may be parked inside curl_ws_send/recv or
+    // the handshake's curl_easy_perform meanwhile), while curl_global_cleanup() tears the TLS
+    // backend down under it - on Schannel it frees secur32 and NULLs Curl_pSecFn, and on
+    // Windows it also calls WSACleanup(). Sticky and idempotent; acquires curlMutex, which a
+    // concurrent CurlHttpIO ctor holds across curl_global_init(). It pins process-global state
+    // only: curlsh is still freed by ~CurlHttpIO, which is safe because wsHandshake() detaches
+    // CURLOPT_SHARE from every handle it hands to a worker, and a worker still inside the
+    // handshake's curl_easy_perform keeps the share busy (curl_share_cleanup then returns
+    // CURLSHE_IN_USE and leaks it instead of freeing it).
+    static void keepGlobalStateAlive();
+
 #ifdef WIN32
     HANDLE mSocketsWaitEvent;
     bool mSocketsWaitEvent_curl_call_needed = false;

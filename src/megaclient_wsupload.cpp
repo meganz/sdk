@@ -1700,6 +1700,11 @@ void MegaClient::wsLocallogoutCleanup()
                     << " [liveWorkers=" << m_wsEngine->liveWorkerCount()
                     << " managerLive=" << m_wsEngine->managerThreadLive()
                     << " elapsedMs=" << phaseMs() << "]";
+            // SDK-6515: the orphaned worker still owns a live libcurl easy handle and runs
+            // curl_easy_cleanup() when it unblocks, so libcurl's global state must now outlive
+            // every CurlHttpIO — curl_global_cleanup() would tear the TLS backend down under
+            // that handle (deterministic access violation on Schannel).
+            CurlHttpIO::keepGlobalStateAlive();
             MEGA_WS_LSAN_IGNORE(m_wsEngine.release());
         }
         else

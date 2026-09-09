@@ -175,6 +175,18 @@ SockInfo::~SockInfo()
 
 std::mutex CurlHttpIO::curlMutex;
 
+// SDK-6515: guarded by CurlHttpIO::curlMutex, exactly like instanceCount. Set once and never
+// cleared - see CurlHttpIO::keepGlobalStateAlive(). A file-static is safe because exactly one
+// TU compiles this file per platform (UNIX: src/posix/net.cpp; WIN32: src/win32/net.cpp, which
+// only #includes it).
+static bool sKeepCurlGlobalState = false;
+
+void CurlHttpIO::keepGlobalStateAlive()
+{
+    std::lock_guard<std::mutex> g(curlMutex);
+    sKeepCurlGlobalState = true;
+}
+
 // SDK-5360 (Design A): lock callbacks for the process-wide `curlsh` share handle. One mutex
 // per curl_lock_data slot; libcurl passes the slot index, which we bound-check against
 // CURL_LOCK_DATA_LAST before indexing. Held only for the microsecond cache touch, never across
@@ -600,12 +612,20 @@ CurlHttpIO::~CurlHttpIO()
 
     curlMutex.lock();
     const int remainingInstances = --instanceCount;
-    if (remainingInstances == 0)
+    const bool globalCleanupPerformed = (remainingInstances == 0) && !sKeepCurlGlobalState;
+    if (globalCleanupPerformed)
     {
         curl_global_cleanup();
     }
     curlMutex.unlock();
-    DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(remainingInstances, remainingInstances == 0);
+
+    if (remainingInstances == 0 && !globalCleanupPerformed)
+    {
+        LOG_warn << "CurlHttpIO: last instance destroyed but curl_global_cleanup() skipped: a "
+                    "WS upload engine was leaked at locallogout and its orphaned worker may "
+                    "still call into libcurl (SDK-6515)";
+    }
+    DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(remainingInstances, globalCleanupPerformed);
 
     curl_slist_free_all(contenttypejson);
     curl_slist_free_all(contenttypebinary);
