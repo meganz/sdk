@@ -10,6 +10,7 @@
 #include "mega/scoped_helpers.h"
 #include "megaapi_impl.h"
 #include "SdkTest_test.h"
+#include "SdkTestSyncNodesOperations.h"
 
 #include <gmock/gmock.h>
 
@@ -2090,4 +2091,130 @@ TEST_F(SdkTestUserAttribute, PinnedItemsCrossSession)
             << "the other session was never told, or a read on being told still saw the item";
     }
 }
+
+#ifdef ENABLE_SYNC
+
+/**
+ * @class SdkTestSyncPinnedItems
+ * @brief Sets up a synced folder holding one file, which the test body then pins and overwrites.
+ *
+ * The initial cloud tree created by getElements() is:
+ *   dir1/
+ *     pinned.txt
+ */
+class SdkTestSyncPinnedItems: public sdk_test::SdkTestSyncNodesOperations
+{
+public:
+    const std::vector<sdk_test::NodeInfo>& getElements() const override
+    {
+        static const std::vector<sdk_test::NodeInfo> ELEMENTS{
+            sdk_test::DirNodeInfo(DEFAULT_SYNC_REMOTE_PATH)
+                .addChild(sdk_test::FileNodeInfo("pinned.txt").setSize(16))};
+        return ELEMENTS;
+    }
+
+    const std::string& getRootTestDir() const override
+    {
+        static const std::string dirName{"SDK_TEST_SYNC_PINNED_ITEMS_AUX_DIR"};
+        return dirName;
+    }
+};
+
+/**
+ * @brief SdkTestSyncPinnedItems.PinFollowsAnOverwriteWithVersioningOff
+ *
+ * With versions off the sync engine moves the node it displaces to the sync debris and sends no
+ * ov, so nothing in the node tree leads from the pinned node to the one that took its place. The
+ * pin must still open the file the user pinned.
+ */
+TEST_F(SdkTestSyncPinnedItems, PinFollowsAnOverwriteWithVersioningOff)
+{
+    static const auto logPre = getLogPrefix();
+    MegaApi* const api = megaApi[0].get();
+
+    LOG_verbose << logPre << "Waiting for the sync to settle";
+    ASSERT_NO_FATAL_FAILURE(ensureSyncNodeIsRunning(DEFAULT_SYNC_REMOTE_PATH));
+    ASSERT_NO_FATAL_FAILURE(waitForSyncToMatchCloudAndLocal());
+
+    RequestTracker versioning{api};
+    api->getFileVersionsOption(&versioning);
+    const int read = versioning.waitForResult();
+    ASSERT_TRUE(read == API_OK || read == API_ENOENT) << "cannot read the versioning option";
+    const bool versionsWereDisabled = read == API_OK && versioning.request->getFlag();
+    ASSERT_EQ(doSetFileVersionsOption(0, true), API_OK) << "true = versioning disabled";
+    const auto restoreVersioning = makeScopedDestructor(
+        [this, versionsWereDisabled]()
+        {
+            doSetFileVersionsOption(0, versionsWereDisabled);
+        });
+
+    // The attribute belongs to the account, so leave it empty however this test ends.
+    ASSERT_EQ(clearPinnedItems(api), API_OK) << "Failed to clear the pinned items to begin with";
+    const auto clearPins = makeScopedDestructor(
+        [api]()
+        {
+            clearPinnedItems(api);
+        });
+
+    const std::string remotePath = DEFAULT_SYNC_REMOTE_PATH + "/pinned.txt";
+    const std::unique_ptr<MegaNode> before{getNodeByPath(remotePath)};
+    ASSERT_THAT(before, testing::NotNull());
+    const MegaHandle original = before->getHandle();
+
+    LOG_verbose << logPre << "Pinning " << remotePath;
+    ASSERT_EQ(pinNode(api, original), API_OK);
+
+    int64_t pinnedAt = 0;
+    {
+        const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+        ASSERT_THAT(items, testing::NotNull());
+        ASSERT_EQ(items->size(), 1u);
+        ASSERT_EQ(items->get(0)->getNodeHandle(), original);
+        pinnedAt = items->get(0)->getTimestamp();
+    }
+
+    LOG_verbose << logPre << "Overwriting the pinned file locally";
+    sdk_test::appendToFile(getLocalTmpDir() / "pinned.txt", 32);
+
+    MegaHandle replacement = UNDEF;
+    ASSERT_TRUE(sdk_test::waitFor(
+        [this, &remotePath, original, &replacement]()
+        {
+            const std::unique_ptr<MegaNode> now{getNodeByPath(remotePath)};
+            replacement = now ? now->getHandle() : UNDEF;
+            return replacement != UNDEF && replacement != original;
+        },
+        COMMON_TIMEOUT,
+        std::chrono::seconds(1)))
+        << "the sync did not upload a new node for the overwritten file";
+
+    // What makes this the case under test: the engine moved the displaced node aside itself, so
+    // the API never saw an ov and left no version chain to follow.
+    const std::unique_ptr<MegaNode> displaced{api->getNodeByHandle(original)};
+    ASSERT_THAT(displaced, testing::NotNull()) << "the pinned node was deleted, so an ov was sent";
+    ASSERT_TRUE(api->isInRubbish(displaced.get())) << "the pinned node is not in the sync debris";
+
+    LOG_verbose << logPre << "Waiting for the pin to follow the file";
+    ASSERT_TRUE(sdk_test::waitFor(
+        [api, replacement]()
+        {
+            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            return items && items->size() == 1 && items->get(0)->getNodeHandle() == replacement;
+        },
+        COMMON_TIMEOUT,
+        std::chrono::seconds(1)))
+        << "the pin still names the node the sync moved to the debris";
+
+    const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+    ASSERT_THAT(items, testing::NotNull());
+    ASSERT_EQ(items->size(), 1u);
+    const MegaPinnedItem* const item = items->get(0);
+    EXPECT_TRUE(item->isAccessible());
+    EXPECT_EQ(item->getTimestamp(), pinnedAt) << "the pin timestamp must survive the overwrite";
+    const std::unique_ptr<MegaNode> node{item->getMegaNode()};
+    ASSERT_THAT(node, testing::NotNull());
+    EXPECT_EQ(node->getHandle(), replacement);
+}
+
+#endif // ENABLE_SYNC
 }
