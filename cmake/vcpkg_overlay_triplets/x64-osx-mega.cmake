@@ -4,6 +4,10 @@ set(VCPKG_CRT_LINKAGE dynamic)
 set(VCPKG_CMAKE_SYSTEM_NAME Darwin)
 set(VCPKG_OSX_ARCHITECTURES x86_64)
 set(VCPKG_OSX_DEPLOYMENT_TARGET 10.15)
+# Build every port against the macOS SDK (-isysroot). Without it Apple clang searches
+# /usr/local/include before the -isystem directories of vcpkg_installed, so any stray
+# library in /usr/local (e.g. an old OpenSSL) silently shadows the vcpkg one.
+set(VCPKG_OSX_SYSROOT macosx)
 
 if(PORT MATCHES "ffmpeg")
     # build this library as dynamic (usually because it is LGPL licensed)
