@@ -21,6 +21,7 @@
 
 // Many of these tests are still being worked on.
 
+#include "api_request_hook.h"
 #include "env_var_accounts.h"
 #include "gmock/gmock.h"
 #include "gtest_common.h"
@@ -8608,6 +8609,161 @@ TEST_F(SyncTest, BasicSync_NewVersionsCreatedWhenFilesModified)
     matched &= !f && i == fingerprints.crend();
     ASSERT_TRUE(matched);
 }
+
+TEST_F(SyncTest, BasicSync_ReplacementIsAtomicWhenVersionsDisabled)
+{
+    const auto TESTROOT = makeNewTestRoot();
+    const auto TIMEOUT = std::chrono::seconds(8);
+
+    auto c = g_clientManager->getCleanStandardClient(0, TESTROOT);
+    ASSERT_TRUE(CatchupClients(c));
+
+    c->logcb = true;
+
+    ASSERT_TRUE(c->resetBaseFolderMulticlient());
+    ASSERT_TRUE(c->makeCloudSubdirs("x", 0, 0));
+    ASSERT_TRUE(CatchupClients(c));
+
+    const auto id = c->setupSync_mainthread("s", "x", false, true);
+    ASSERT_NE(id, UNDEF);
+
+    const auto SYNCROOT = c->syncSet(id).localpath;
+
+    Model model;
+
+    model.addfile("f", "a");
+    model.generate(SYNCROOT);
+
+    c->triggerPeriodicScanEarly(id);
+    waitonsyncs(TIMEOUT, c);
+    ASSERT_TRUE(c->confirmModel_mainthread(model.root.get(), id));
+
+    auto original = c->drillchildnodebyname(c->gettestbasenode(), "x/f");
+    ASSERT_TRUE(original);
+    const NodeHandle originalHandle = original->nodeHandle();
+    original.reset();
+
+    c->client.versions_disabled = true;
+
+    model.addfile("f", "b");
+    model.generate(SYNCROOT);
+
+    c->triggerPeriodicScanEarly(id);
+    waitonsyncs(TIMEOUT, c);
+    ASSERT_TRUE(c->confirmModel_mainthread(model.root.get(), id));
+
+    auto replacement = c->drillchildnodebyname(c->gettestbasenode(), "x/f");
+    ASSERT_TRUE(replacement);
+    ASSERT_FALSE(replacement->nodeHandle() == originalHandle);
+    ASSERT_TRUE(*replacement == c->fingerprint(SYNCROOT / "f"));
+    ASSERT_TRUE(c->client.getChildren(replacement.get()).empty())
+        << "A version was created on an account that has versioning disabled";
+
+    // Versions off means the API deletes `ov` outright. The engine parking it in the cloud
+    // SyncDebris instead is the two-phase sequence SDK-6486 is about.
+    ASSERT_TRUE(c->waitFor(
+        [originalHandle](StandardClient& sc)
+        {
+            return !sc.client.nodeByHandle(originalHandle);
+        },
+        std::chrono::seconds(30)))
+        << "The displaced node still exists, so the replacement was not a single putnodes";
+}
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+TEST_F(SyncTest, BasicSync_ReplacementKeepsLocalFileWhenPutnodesFails)
+{
+    const auto TESTROOT = makeNewTestRoot();
+    const auto TIMEOUT = std::chrono::seconds(4);
+
+    auto c = g_clientManager->getCleanStandardClient(0, TESTROOT);
+    ASSERT_TRUE(CatchupClients(c));
+
+    c->logcb = true;
+
+    ASSERT_TRUE(c->resetBaseFolderMulticlient());
+    ASSERT_TRUE(c->makeCloudSubdirs("x", 0, 0));
+    ASSERT_TRUE(CatchupClients(c));
+
+    const auto id = c->setupSync_mainthread("s", "x", false, true);
+    ASSERT_NE(id, UNDEF);
+
+    const auto SYNCROOT = c->syncSet(id).localpath;
+    const std::string syncRootHandle = toNodeHandle(c->syncSet(id).h);
+
+    Model model;
+
+    model.addfile("f", "original");
+    model.generate(SYNCROOT);
+
+    c->triggerPeriodicScanEarly(id);
+    waitonsyncs(TIMEOUT, c);
+    ASSERT_TRUE(c->confirmModel_mainthread(model.root.get(), id));
+
+    auto original = c->drillchildnodebyname(c->gettestbasenode(), "x/f");
+    ASSERT_TRUE(original);
+    const NodeHandle originalHandle = original->nodeHandle();
+    original.reset();
+
+    std::error_code ec;
+    const auto originalMtime = fs::last_write_time(SYNCROOT / "f", ec);
+    ASSERT_FALSE(ec) << "Could not read the synced file's mtime: " << ec.message();
+
+    c->client.versions_disabled = true;
+
+    {
+        // Only the putnodes aimed at the sync folder: displacing the previous node can need a
+        // putnodes of its own, to create the SyncDebris folder of the day, which must go through.
+        const sdk_test::ScopedApiErrorInjector putnodesFail{
+            API_EACCESS,
+            [&syncRootHandle](const std::string& command)
+            {
+                return sdk_test::commandStringArg(command, "a") == "p" &&
+                       sdk_test::commandStringArg(command, "t") == syncRootHandle;
+            }};
+
+        model.addfile("f", "a different revision");
+        model.generate(SYNCROOT);
+
+        c->triggerPeriodicScanEarly(id);
+
+        ASSERT_TRUE(c->waitFor(
+            [&putnodesFail](StandardClient&)
+            {
+                return putnodesFail.fired();
+            },
+            std::chrono::seconds(60)))
+            << "The sync never sent a putnodes, so no replacement failure could be simulated";
+
+        // Restore exactly the last synced state - content, mtime, and inode, since createFile()
+        // truncates in place. All three are what make the XSF arm read this as a remote deletion.
+        model.addfile("f", "original");
+        model.generate(SYNCROOT);
+        fs::last_write_time(SYNCROOT / "f", originalMtime, ec);
+        ASSERT_FALSE(ec) << "Could not restore the synced file's mtime: " << ec.message();
+
+        c->triggerPeriodicScanEarly(id);
+
+        // Restoring the file resynchronises the row, so the retries stop and the engine settles on
+        // both the fixed and the unfixed build. On the unfixed one, settling includes moving the
+        // local file into the local debris.
+        waitonsyncs(TIMEOUT, c);
+
+        EXPECT_TRUE(fs::exists(SYNCROOT / "f"))
+            << "The synced file was moved out of the sync folder after its replacement putnodes "
+               "failed";
+
+        auto current = c->drillchildnodebyname(c->gettestbasenode(), "x/f");
+        ASSERT_TRUE(current) << "The previous cloud node was displaced and never replaced";
+        EXPECT_TRUE(current->nodeHandle() == originalHandle)
+            << "The node in the sync folder is not the one that was there before the failure";
+
+        // ignoreDebris = false: an empty local debris is what this test is really about, and
+        // recursiveConfirm() synthesises the .debris node on both sides when it is absent.
+        ASSERT_TRUE(c->confirmModel_mainthread(model.root.get(), id, false));
+    }
+}
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
 
 #ifdef SRW_NEEDED_FOR_THIS_ONE
 TEST_F(SyncTest, DetectsAndReportsNameClashes)
