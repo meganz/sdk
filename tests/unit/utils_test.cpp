@@ -17,6 +17,7 @@
  */
 
 #include "megafs.h"
+#include "sdk_test_utils.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -32,6 +33,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace
@@ -750,6 +753,85 @@ TEST(IsSingleLineFtpResponse, rejectsTextThatIsNotTerminated)
     EXPECT_FALSE(isSingleLineFtpResponse("550 Not Found\r", "\r\n"));
     EXPECT_FALSE(isSingleLineFtpResponse(std::string_view{}, "\r\n"));
     EXPECT_FALSE(isSingleLineFtpResponse("550 Not Found\r\n", std::string_view{}));
+}
+
+// The whole byte range test below is only as strong as this helper, so pin what it accepts.
+TEST(FindInvalidXmlReference, acceptsOnlyReferencesAParserCouldResolve)
+{
+    using sdk_test::findInvalidXmlReference;
+
+    EXPECT_FALSE(findInvalidXmlReference("no references here").has_value());
+    EXPECT_FALSE(findInvalidXmlReference("&amp;&lt;&gt;&quot;&apos;").has_value());
+    EXPECT_FALSE(findInvalidXmlReference("&#37;&#43;&#9;&#x2B;").has_value());
+
+    EXPECT_TRUE(findInvalidXmlReference("&percnt;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&add;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("a & b").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#x;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#X2B;").has_value()); // Only lower case 'x' is valid.
+
+    // Well formed, but pointing at a character XML bans in any form.
+    EXPECT_TRUE(findInvalidXmlReference("&#0;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#1;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#11;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#x1F;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#xD800;").has_value()); // Lone surrogate.
+    EXPECT_TRUE(findInvalidXmlReference("&#1114112;").has_value()); // Above U+10FFFF.
+}
+
+TEST(EscapeWebDavChar, mapsXmlPredefinedCharacters)
+{
+    EXPECT_EQ(escapewebdavchar('&'), "&amp;");
+    EXPECT_EQ(escapewebdavchar('<'), "&lt;");
+    EXPECT_EQ(escapewebdavchar('>'), "&gt;");
+    EXPECT_EQ(escapewebdavchar('"'), "&quot;");
+    EXPECT_EQ(escapewebdavchar('\''), "&apos;");
+}
+
+TEST(EscapeWebDavChar, mapsSpecialCharactersToNumericReferences)
+{
+    EXPECT_EQ(escapewebdavchar('!'), "&#33;");
+    EXPECT_EQ(escapewebdavchar('='), "&#61;");
+    EXPECT_EQ(escapewebdavchar('%'), "&#37;");
+    EXPECT_EQ(escapewebdavchar('+'), "&#43;");
+}
+
+TEST(EscapeWebDavChar, leavesUnmappedAsciiUnchanged)
+{
+    EXPECT_EQ(escapewebdavchar('a'), "a");
+    EXPECT_EQ(escapewebdavchar('Z'), "Z");
+    EXPECT_EQ(escapewebdavchar('0'), "0");
+    EXPECT_EQ(escapewebdavchar(' '), " ");
+    EXPECT_EQ(escapewebdavchar('-'), "-");
+    EXPECT_EQ(escapewebdavchar('_'), "_");
+    EXPECT_EQ(escapewebdavchar('.'), ".");
+    EXPECT_EQ(escapewebdavchar('/'), "/");
+}
+
+TEST(WebDavNameEscape, leavesPlainNameUnchanged)
+{
+    EXPECT_EQ(webdavnameescape("plain_file-name.txt"), "plain_file-name.txt");
+    EXPECT_EQ(webdavnameescape(""), "");
+}
+
+TEST(WebDavNameEscape, escapesEachSpecialCharacterInPlace)
+{
+    EXPECT_EQ(webdavnameescape("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+    EXPECT_EQ(webdavnameescape("a!b=c"), "a&#33;b&#61;c");
+}
+
+// A node named with % or + must not emit the invalid entities &percnt; or
+// &add;, which are not XML predefined entities and break WebDAV PROPFIND
+// parsing of the whole collection response.
+TEST(WebDavNameEscape, percentAndPlusUseNumericReferences)
+{
+    EXPECT_EQ(webdavnameescape("a+b.txt"), "a&#43;b.txt");
+    EXPECT_EQ(webdavnameescape("100%done"), "100&#37;done");
+
+    const std::string escaped = webdavnameescape("a+b%c=d!e");
+    EXPECT_EQ(escaped.find("&add;"), std::string::npos);
+    EXPECT_EQ(escaped.find("&percnt;"), std::string::npos);
 }
 
 TEST(Filesystem, isContainingPathOf)

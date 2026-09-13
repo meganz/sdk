@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <variant>
@@ -19,6 +20,22 @@
 
 namespace sdk_test
 {
+
+/**
+ * @brief Looks for a reference that no XML parser could resolve.
+ *
+ * Every '&' in an XML document starts a reference. A document without a DTD, such as a WebDAV
+ * PROPFIND response, defines only the five predefined entities and numeric character references,
+ * so any other named reference makes a conforming parser reject the whole document rather than
+ * just the element carrying it. A numeric reference must also point to a character that XML
+ * allows, which rules out most of the C0 controls.
+ *
+ * @param xml Text to scan. It does not have to be a complete document, so a single escaped
+ *            character can be checked the same way as a whole response body.
+ * @return A description of the first offending reference, or nullopt when every reference in
+ *         @p xml is resolvable without a DTD.
+ */
+std::optional<std::string> findInvalidXmlReference(const std::string& xml);
 
 /**
  * @brief Opens a file with the given mode, and writes either "size" zeros or the given "contents".

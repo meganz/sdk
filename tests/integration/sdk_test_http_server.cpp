@@ -26,6 +26,7 @@
 #include "mega/common/testing/utility.h"
 #include "mega/utils.h"
 #include "sdk_server_test_utils.h"
+#include "sdk_test_utils.h"
 
 #include <curl/curl.h>
 
@@ -1803,6 +1804,77 @@ TEST_F(SdkHttpServerTest, FolderListingEscapesNodeNames)
     EXPECT_EQ(200, schemeResponse.statusCode);
     EXPECT_EQ(schemeResponse.body.find("href=\"javascript:"), std::string::npos)
         << "Child href must be a relative path, not a URI scheme. Body: " << schemeResponse.body;
+}
+
+/**
+ * Test that a name containing % or + is escaped with references that are legal in both
+ * consumers of escapewebdavchar(): the HTML directory listing and the WebDAV PROPFIND
+ * response.
+ *
+ * The named forms once used here, &percnt; and the non existent &add;, are undefined in
+ * XML without a DTD, and a single such name invalidates the whole multistatus response,
+ * so a strict client cannot list the collection at all rather than losing just that row.
+ * Each name is therefore checked positively, which also fails if the old named form comes
+ * back, and the response as a whole is checked for any unresolvable reference.
+ */
+TEST_F(SdkHttpServerTest, FolderListingAndPropFindEscapeNamesWithValidXmlReferences)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    auto folderNode = createFolder(0, "test_http_reference_escaping");
+    ASSERT_NE(folderNode, nullptr);
+
+    // % and + are valid in file names on every supported platform, so no guard is needed.
+    const std::string percentFileName = "100%done.txt";
+    auto percentFile = uploadFile(0, percentFileName, "content", folderNode.get());
+    ASSERT_NE(percentFile, nullptr);
+    ASSERT_STREQ(percentFileName.c_str(), percentFile->getName());
+
+    const std::string plusFileName = "a+b.txt";
+    auto plusFile = uploadFile(0, plusFileName, "content", folderNode.get());
+    ASSERT_NE(plusFile, nullptr);
+    ASSERT_STREQ(plusFileName.c_str(), plusFile->getName());
+
+    api->httpServerEnableFileServer(true);
+    api->httpServerEnableFolderServer(true);
+    ASSERT_TRUE(api->httpServerIsFolderServerEnabled());
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    // HTML directory listing: the visible name must not carry the bogus &add;, which a
+    // browser renders as literal text.
+    std::unique_ptr<char[]> listingLink(api->httpServerGetLocalLink(folderNode.get()));
+    ASSERT_NE(listingLink, nullptr);
+
+    auto listing = HttpClient::get(listingLink.get());
+    EXPECT_EQ(200, listing.statusCode);
+    EXPECT_NE(listing.body.find("a&#43;b.txt"), std::string::npos)
+        << "Escaped name not found in directory listing. Body: " << listing.body;
+    EXPECT_NE(listing.body.find("100&#37;done.txt"), std::string::npos)
+        << "Escaped name not found in directory listing. Body: " << listing.body;
+
+    // PROPFIND: the whole multistatus document must stay parseable.
+    std::unique_ptr<char[]> webDavLink(api->httpServerGetLocalWebDavLink(folderNode.get()));
+    ASSERT_NE(webDavLink, nullptr);
+
+    const std::map<std::string, std::string> propfindHeaders{{"Depth", "1"}};
+    auto propfind = HttpClient::request(webDavLink.get(), "PROPFIND", propfindHeaders);
+    EXPECT_EQ(207, propfind.statusCode);
+
+    EXPECT_NE(propfind.body.find("<d:displayname>a&#43;b.txt</d:displayname>"), std::string::npos)
+        << "Child not escaped with a numeric reference. Body: " << propfind.body;
+    EXPECT_NE(propfind.body.find("<d:displayname>100&#37;done.txt</d:displayname>"),
+              std::string::npos)
+        << "Child not escaped with a numeric reference. Body: " << propfind.body;
+
+    // Not just the two names: no element of the multistatus document may carry a reference
+    // that a parser without a DTD cannot resolve.
+    const auto invalidReference = sdk_test::findInvalidXmlReference(propfind.body);
+    EXPECT_FALSE(invalidReference.has_value())
+        << invalidReference.value_or("") << ". Body: " << propfind.body;
 }
 
 /**
