@@ -454,7 +454,25 @@ extern time_t stringToTimestamp(string stime, date_time_format_t format);
 
 std::string rfc1123_datetime(time_t time);
 std::string webdavurlescape(const std::string& value);
+
+/**
+ * @brief Escapes one byte of a node name for the WebDAV PROPFIND response and for the HTTP
+ * directory listing.
+ *
+ * The result must be valid both in XML without a DTD and in HTML. Only the five XML
+ * predefined entities, which are \&amp; \&lt; \&gt; \&quot; and \&apos;, and numeric
+ * character references may ever be emitted. Do not add a named reference like \&percnt;
+ * or the invalid \&add;. XML does not predefine them, so a client drops the whole PROPFIND
+ * response and not only the name that carries them.
+ *
+ * A byte that needs no escaping is returned as it is. This includes every byte of a
+ * multibyte UTF-8 sequence, so the output does not depend on the sign of char.
+ */
 std::string escapewebdavchar(const char c);
+
+/**
+ * @brief Applies escapewebdavchar() to every byte of a node name.
+ */
 std::string webdavnameescape(const std::string& value);
 
 /**

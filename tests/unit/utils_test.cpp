@@ -809,6 +809,50 @@ TEST(EscapeWebDavChar, leavesUnmappedAsciiUnchanged)
     EXPECT_EQ(escapewebdavchar('/'), "/");
 }
 
+TEST(EscapeWebDavChar, leavesHighBytesUnchanged)
+{
+    // A byte with the high bit set is part of a multibyte UTF-8 sequence and
+    // must be returned verbatim on every platform, whether char is signed
+    // (negative value) or unsigned (>= 0x80).
+    EXPECT_EQ(escapewebdavchar(static_cast<char>(0xC3)), std::string(1, static_cast<char>(0xC3)));
+    EXPECT_EQ(escapewebdavchar(static_cast<char>(0xA9)), std::string(1, static_cast<char>(0xA9)));
+    EXPECT_EQ(escapewebdavchar(static_cast<char>(0x80)), std::string(1, static_cast<char>(0x80)));
+    EXPECT_EQ(escapewebdavchar(static_cast<char>(0xFF)), std::string(1, static_cast<char>(0xFF)));
+}
+
+// The output of escapewebdavchar() goes into <d:displayname> of a PROPFIND response, which
+// is XML with no DTD, and into the HTTP directory listing. Walking the whole byte range
+// stops a later case in the switch from bringing back a named reference like &percnt; or
+// the invalid &add;, which would make a parser drop the entire response.
+TEST(EscapeWebDavChar, emitsNothingAnXmlParserCouldReject)
+{
+    for (int byte = 0; byte <= 0xFF; byte++)
+    {
+        const auto c = static_cast<char>(byte);
+        const std::string escaped = escapewebdavchar(c);
+
+        const auto invalidReference = sdk_test::findInvalidXmlReference(escaped);
+        ASSERT_FALSE(invalidReference.has_value()) << "byte " << byte << " escaped to " << escaped
+                                                   << ": " << invalidReference.value_or("");
+
+        if (escaped == std::string(1, c))
+        {
+            continue; // Emitted verbatim, which is legal for every byte.
+        }
+
+        ASSERT_GT(escaped.size(), 2u) << "byte " << byte << " escaped to " << escaped;
+        ASSERT_EQ('&', escaped.front()) << "byte " << byte << " escaped to " << escaped;
+        ASSERT_EQ(';', escaped.back()) << "byte " << byte << " escaped to " << escaped;
+
+        // A numeric reference must mean the byte that it replaces. A typo like "&#38;"
+        // for '%' would rename the node without any warning.
+        if (escaped[1] == '#')
+        {
+            EXPECT_EQ(escaped, "&#" + std::to_string(byte) + ";");
+        }
+    }
+}
+
 TEST(WebDavNameEscape, leavesPlainNameUnchanged)
 {
     EXPECT_EQ(webdavnameescape("plain_file-name.txt"), "plain_file-name.txt");
@@ -832,6 +876,16 @@ TEST(WebDavNameEscape, percentAndPlusUseNumericReferences)
     const std::string escaped = webdavnameescape("a+b%c=d!e");
     EXPECT_EQ(escaped.find("&add;"), std::string::npos);
     EXPECT_EQ(escaped.find("&percnt;"), std::string::npos);
+}
+
+TEST(WebDavNameEscape, passesMultibyteUtf8ThroughUnchanged)
+{
+    // Bytes with the high bit set are UTF-8 lead or continuation bytes. They
+    // must be emitted verbatim on every platform, independent of whether char
+    // is signed or unsigned.
+    EXPECT_EQ(webdavnameescape("caf\xC3\xA9"), "caf\xC3\xA9"); // U+00E9
+    EXPECT_EQ(webdavnameescape("\xE4\xB8\xAD\xE6\x96\x87"),
+              "\xE4\xB8\xAD\xE6\x96\x87"); // CJK "中文"
 }
 
 TEST(Filesystem, isContainingPathOf)
