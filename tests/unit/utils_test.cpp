@@ -938,6 +938,26 @@ TEST(WebDavNameEscape, passesMultibyteUtf8ThroughUnchanged)
               "\xE4\xB8\xAD\xE6\x96\x87"); // CJK "中文"
 }
 
+TEST(WebDavUrlEscape, keepsUnreservedCharacters)
+{
+    EXPECT_EQ(webdavurlescape("abcXYZ0189"), "abcXYZ0189");
+    EXPECT_EQ(webdavurlescape("a-_.~/:b"), "a-_.~/:b");
+    EXPECT_EQ(webdavurlescape(""), "");
+}
+
+TEST(WebDavUrlEscape, percentEncodesReservedCharactersUppercase)
+{
+    EXPECT_EQ(webdavurlescape("a b"), "a%20b");
+    EXPECT_EQ(webdavurlescape("+"), "%2B");
+    EXPECT_EQ(webdavurlescape("%"), "%25");
+    EXPECT_EQ(webdavurlescape("a?b=c&d"), "a%3Fb%3Dc%26d");
+}
+
+TEST(WebDavUrlEscape, percentEncodesUtf8Bytewise)
+{
+    EXPECT_EQ(webdavurlescape("caf\xC3\xA9"), "caf%C3%A9");
+}
+
 TEST(Filesystem, isContainingPathOf)
 {
     using namespace mega;

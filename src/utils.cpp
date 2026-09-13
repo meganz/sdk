@@ -2046,6 +2046,11 @@ std::string rfc1123_datetime( time_t time )
     return buffer;
 }
 
+static bool isAsciiAlphanumeric(const char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
 string webdavurlescape(const string &value)
 {
     ostringstream escaped;
@@ -2055,7 +2060,11 @@ string webdavurlescape(const string &value)
     for (string::const_iterator i = value.begin(), n = value.end(); i != n; ++i)
     {
         string::value_type c = (*i);
-        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/' || c == ':')
+        // Not isalnum() on purpose. Its result depends on LC_CTYPE, so a host that sets a
+        // non C locale can treat a byte above 0x7F as alphanumeric and put it raw into the
+        // URL. The unreserved set of RFC 3986 is pure ASCII and never changes.
+        if (isAsciiAlphanumeric(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/' ||
+            c == ':')
         {
             escaped << c;
         }

@@ -453,6 +453,17 @@ extern m_time_t m_mktime_UTC(const struct tm *src);
 extern time_t stringToTimestamp(string stime, date_time_format_t format);
 
 std::string rfc1123_datetime(time_t time);
+
+/**
+ * @brief Percent encodes a value for use in a URL, byte by byte.
+ *
+ * Every byte outside the ASCII letters, the ASCII digits and the characters - _ . ~ / :
+ * is percent encoded, so a multibyte UTF-8 sequence becomes one escape per byte. The set
+ * is pure ASCII, so it does not change with the locale or with the sign of char.
+ *
+ * The characters / and : are kept as they are. This escapes a whole URL and not a single
+ * path segment.
+ */
 std::string webdavurlescape(const std::string& value);
 
 /**
