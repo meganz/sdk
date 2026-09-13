@@ -1878,6 +1878,57 @@ TEST_F(SdkHttpServerTest, FolderListingAndPropFindEscapeNamesWithValidXmlReferen
 }
 
 /**
+ * Test that a control character in a node name does not break the PROPFIND response.
+ *
+ * XML 1.0 cannot carry such a byte in any form, not even as a numeric character reference,
+ * so passing it through would cost the client the whole collection, exactly like an unknown
+ * entity does. The SDK stores the name fine, because a node attribute is JSON and escapes
+ * the byte as \u0001, so the name survives the round trip and reaches the response.
+ *
+ * A folder is used because a control character is not valid in a file name on Windows,
+ * while a cloud folder name never touches the local filesystem.
+ */
+TEST_F(SdkHttpServerTest, PropFindSurvivesAControlCharacterInAName)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    auto folderNode = createFolder(0, "test_http_control_character");
+    ASSERT_NE(folderNode, nullptr);
+
+    const std::string controlName = std::string("ctrl\x01name");
+    auto childFolder = createFolder(0, controlName, folderNode.get());
+    ASSERT_NE(childFolder, nullptr);
+    ASSERT_EQ(controlName, std::string(childFolder->getName()))
+        << "The account did not keep the control character, so the case is not covered.";
+
+    api->httpServerEnableFolderServer(true);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> webDavLink(api->httpServerGetLocalWebDavLink(folderNode.get()));
+    ASSERT_NE(webDavLink, nullptr);
+
+    const std::map<std::string, std::string> propfindHeaders{{"Depth", "1"}};
+    auto propfind = HttpClient::request(webDavLink.get(), "PROPFIND", propfindHeaders);
+    EXPECT_EQ(207, propfind.statusCode);
+
+    // The raw byte must not reach the document, and neither must a reference to it.
+    EXPECT_EQ(propfind.body.find('\x01'), std::string::npos)
+        << "A control character reached the response. Body: " << propfind.body;
+
+    const auto invalidReference = sdk_test::findInvalidXmlReference(propfind.body);
+    EXPECT_FALSE(invalidReference.has_value())
+        << invalidReference.value_or("") << ". Body: " << propfind.body;
+
+    EXPECT_NE(propfind.body.find("<d:displayname>ctrl\xEF\xBF\xBDname</d:displayname>"),
+              std::string::npos)
+        << "The name was not repaired with U+FFFD. Body: " << propfind.body;
+}
+
+/**
  * Manual inspection helper for the HTTP directory listing.
  *
  * DISABLED by default. Run explicitly with:

@@ -2078,6 +2078,14 @@ string escapewebdavchar(const char c)
     // case here.
     switch (c)
     {
+        // Tab, LF and CR are the only C0 controls that XML allows. A parser turns a literal
+        // CR into LF, so only the reference keeps the real name.
+        case '\t':
+            return "&#9;";
+        case '\n':
+            return "&#10;";
+        case '\r':
+            return "&#13;";
         case '!':
             return "&#33;";
         case '"':
@@ -2097,6 +2105,16 @@ string escapewebdavchar(const char c)
         case '>':
             return "&gt;";
         default:
+            // No other C0 control can be in an XML 1.0 document, not even as a numeric
+            // reference. One such byte in a name breaks the whole PROPFIND response and
+            // there is no escape to fall back to, so use U+FFFD. An HTML5 parser does the
+            // same with a raw NUL. Only the shown name changes, because the href comes from
+            // webdavurlescape(), which percent encodes the byte without loss.
+            if (static_cast<unsigned char>(c) < 0x20)
+            {
+                return "\xEF\xBF\xBD";
+            }
+
             return string(1, c);
     }
 }

@@ -820,6 +820,19 @@ TEST(EscapeWebDavChar, leavesHighBytesUnchanged)
     EXPECT_EQ(escapewebdavchar(static_cast<char>(0xFF)), std::string(1, static_cast<char>(0xFF)));
 }
 
+namespace
+{
+// U+FFFD REPLACEMENT CHARACTER, the stand in for a byte that XML cannot represent at all.
+const std::string kXmlReplacementCharacter = "\xEF\xBF\xBD";
+
+// Returns true for the C0 controls that XML 1.0 does not allow. Tab, LF and CR are the
+// three that it does allow.
+bool isForbiddenInXml(const int byte)
+{
+    return byte < 0x20 && byte != '\t' && byte != '\n' && byte != '\r';
+}
+} // namespace
+
 // The output of escapewebdavchar() goes into <d:displayname> of a PROPFIND response, which
 // is XML with no DTD, and into the HTTP directory listing. Walking the whole byte range
 // stops a later case in the switch from bringing back a named reference like &percnt; or
@@ -837,7 +850,17 @@ TEST(EscapeWebDavChar, emitsNothingAnXmlParserCouldReject)
 
         if (escaped == std::string(1, c))
         {
-            continue; // Emitted verbatim, which is legal for every byte.
+            // Emitted verbatim, which is legal for every byte except a forbidden control.
+            EXPECT_FALSE(isForbiddenInXml(byte))
+                << "byte " << byte << " cannot appear in an XML document verbatim";
+            continue;
+        }
+
+        if (escaped == kXmlReplacementCharacter)
+        {
+            EXPECT_TRUE(isForbiddenInXml(byte))
+                << "byte " << byte << " has a representation and must not be replaced";
+            continue;
         }
 
         ASSERT_GT(escaped.size(), 2u) << "byte " << byte << " escaped to " << escaped;
@@ -851,6 +874,33 @@ TEST(EscapeWebDavChar, emitsNothingAnXmlParserCouldReject)
             EXPECT_EQ(escaped, "&#" + std::to_string(byte) + ";");
         }
     }
+}
+
+TEST(EscapeWebDavChar, keepsTheThreeControlsXmlAllows)
+{
+    // An XML parser turns a literal CR into LF, so only the references carry the real
+    // name across.
+    EXPECT_EQ(escapewebdavchar('\t'), "&#9;");
+    EXPECT_EQ(escapewebdavchar('\n'), "&#10;");
+    EXPECT_EQ(escapewebdavchar('\r'), "&#13;");
+}
+
+TEST(EscapeWebDavChar, replacesControlsXmlCannotRepresent)
+{
+    EXPECT_EQ(escapewebdavchar('\0'), kXmlReplacementCharacter);
+    EXPECT_EQ(escapewebdavchar('\x01'), kXmlReplacementCharacter);
+    EXPECT_EQ(escapewebdavchar('\x0B'), kXmlReplacementCharacter);
+    EXPECT_EQ(escapewebdavchar('\x1F'), kXmlReplacementCharacter);
+
+    // 0x7F is discouraged but legal in XML 1.0, so it is not replaced.
+    EXPECT_EQ(escapewebdavchar('\x7F'), std::string(1, '\x7F'));
+}
+
+TEST(WebDavNameEscape, keepsTheDocumentParseableForAControlCharacterInAName)
+{
+    EXPECT_EQ(webdavnameescape(std::string("a\0b", 3)), "a" + kXmlReplacementCharacter + "b");
+    EXPECT_EQ(webdavnameescape("line1\r\nline2"), "line1&#13;&#10;line2");
+    EXPECT_FALSE(sdk_test::findInvalidXmlReference(webdavnameescape("a\x01b&c")).has_value());
 }
 
 TEST(WebDavNameEscape, leavesPlainNameUnchanged)

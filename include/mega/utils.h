@@ -465,6 +465,10 @@ std::string webdavurlescape(const std::string& value);
  * or the invalid \&add;. XML does not predefine them, so a client drops the whole PROPFIND
  * response and not only the name that carries them.
  *
+ * XML cannot hold a C0 control other than tab, LF and CR in any form. Such a byte is
+ * replaced by U+FFFD instead of being escaped. This is the only case where the escaped name
+ * no longer means the original byte. The href from webdavurlescape() still keeps it.
+ *
  * A byte that needs no escaping is returned as it is. This includes every byte of a
  * multibyte UTF-8 sequence, so the output does not depend on the sign of char.
  */
