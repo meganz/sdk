@@ -1,0 +1,28 @@
+diff --git a/Source/FreeImage/PluginXBM.cpp b/Source/FreeImage/PluginXBM.cpp
+--- a/Source/FreeImage/PluginXBM.cpp
++++ b/Source/FreeImage/PluginXBM.cpp
+@@ -162,12 +162,24 @@
+ 	if( *heightP == -1 )
+ 		return( ERR_XBM_HEIGHT );
+ 
++	// Reject sizes that are not positive. FreeImage_Allocate() takes abs() of a
++	// negative size, so it would not catch them.
++	if( *widthP <= 0 || *widthP > INT_MAX - 8 )
++		return( ERR_XBM_WIDTH );
++	if( *heightP <= 0 )
++		return( ERR_XBM_HEIGHT );
++
+ 	padding = 0;
+ 	if ( ((*widthP % 16) >= 1) && ((*widthP % 16) <= 8) && (version == 10) )
+ 		padding = 1;
+ 
+ 	bytes_per_line = (*widthP + 7) / 8 + padding;
+ 
++	// raster_length is an int. If it wrapped, the buffer would be smaller than
++	// the width x height bits that Load() copies from it.
++	if( bytes_per_line > INT_MAX / *heightP )
++		return( ERR_XBM_MEMORY );
++
+ 	raster_length =  bytes_per_line * *heightP;
+ 	*dataP = (char*) malloc( raster_length );
+ 	if ( *dataP == (char*) 0 )

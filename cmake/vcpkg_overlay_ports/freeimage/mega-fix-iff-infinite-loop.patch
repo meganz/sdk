@@ -1,0 +1,46 @@
+diff --git a/Source/FreeImage/PluginIFF.cpp b/Source/FreeImage/PluginIFF.cpp
+--- a/Source/FreeImage/PluginIFF.cpp
++++ b/Source/FreeImage/PluginIFF.cpp
+@@ -227,19 +227,28 @@
+ 
+ 		unsigned width = 0, height = 0, planes = 0, depth = 0, comp = 0;
+ 
+-		while (size) {
++		while (size >= 8) {
+ 			DWORD ch_type,ch_size;
+ 
+-			io->read_proc(&ch_type, 4, 1, handle);
++			if (io->read_proc(&ch_type, 4, 1, handle) != 1) {
++				break;
++			}
+ #ifndef FREEIMAGE_BIGENDIAN
+ 			SwapLong(&ch_type);
+ #endif
+ 
+-			io->read_proc(&ch_size,4,1,handle );
++			if (io->read_proc(&ch_size, 4, 1, handle) != 1) {
++				break;
++			}
+ #ifndef FREEIMAGE_BIGENDIAN
+ 			SwapLong(&ch_size);
+ #endif
+ 
++			// size >= 8 here, so this cannot wrap the way ch_size + 8 > size would
++			if (ch_size > size - 8) {
++				break;
++			}
++
+ 			unsigned ch_end = io->tell_proc(handle) + ch_size;
+ 
+ 			if (ch_type == ID_BMHD) {			// Bitmap Header
+@@ -423,6 +432,10 @@
+ 
+ 			io->seek_proc(handle, ch_end - io->tell_proc(handle), SEEK_CUR);
+ 
++			// the pad byte above is not counted in ch_size and can reach past the FORM
++			if (ch_size > size - 8) {
++				break;
++			}
+ 			size -= ch_size + 8;
+ 		}
+ 

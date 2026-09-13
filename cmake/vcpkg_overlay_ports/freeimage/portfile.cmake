@@ -21,6 +21,30 @@ vcpkg_from_sourceforge(
         remove_auto_ptr.patch
         rawlib-build-fix.patch
         typedef-xcode.patch
+        # Our non-CVE patches (crashes etc.)
+        mega-fix-tiff-icc-use-after-free.patch
+        mega-fix-psd-thumbnail-allocation.patch
+        mega-fix-mng-phys-bkgd-length.patch
+        mega-fix-mng-text-unterminated.patch
+        mega-fix-iff-infinite-loop.patch
+        mega-fix-xbm-infinite-loop.patch
+        mega-fix-xbm-size-overflow.patch
+        # Top CVSS CVEs
+        mega-CVE-2024-31570.patch
+        mega-CVE-2025-70968.patch
+        mega-CVE-2020-24292.patch
+        mega-CVE-2021-40263.patch
+        mega-CVE-2024-28566.patch
+        # Top EPSS CVEs
+        mega-CVE-2019-12211.patch
+        mega-CVE-2019-12213.patch
+        mega-CVE-2020-22524.patch
+        mega-CVE-2021-40266.patch
+        mega-CVE-2023-47996.patch
+        mega-CVE-2023-47993.patch
+        mega-CVE-2020-21427.patch
+        mega-CVE-2020-21428.patch
+        mega-CVE-2024-9029.patch
 )
 
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.txt"
