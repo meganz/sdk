@@ -1,3 +1,10 @@
+# This overlay port is a verbatim copy of the upstream vcpkg openjph port (0.30.1, vcpkg baseline
+# 9e593bb18ea69cc5095e012465dcd675a822ed0d) plus a workaround for an MSVC internal compiler error
+# (C1001) when compiling ojph_block_encoder_avx2.cpp for 32-bit x86 in Debug (/Od /arch:AVX2).
+# The crash reproduces with both the v142 and v143 toolsets, see
+# https://github.com/aous72/OpenJPH/issues/340. Once the CI compilers no longer hit the ICE this
+# overlay port can be removed.
+
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO aous72/OpenJPH
@@ -13,6 +20,12 @@ vcpkg_check_features(
     FEATURES
         tools OJPH_BUILD_EXECUTABLES
 )
+
+# Disabling the AVX2 code paths on x86 Windows avoids the MSVC C1001 described above. The runtime
+# dispatcher falls back to the SSSE3/SSE2 implementations, which produce identical output.
+if(VCPKG_TARGET_IS_WINDOWS AND VCPKG_TARGET_ARCHITECTURE STREQUAL "x86")
+    list(APPEND FEATURE_OPTIONS -DOJPH_DISABLE_AVX2=ON)
+endif()
 
 vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
