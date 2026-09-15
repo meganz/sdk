@@ -28,8 +28,6 @@
 #include "mega/utils.h"
 
 #include <algorithm>
-#include <cassert>
-#include <set>
 #include <tuple>
 
 namespace mega
@@ -253,6 +251,44 @@ error validatePinnedItemsHandles(const PinnedItemsOp op, const std::vector<NodeH
     return API_EARGS;
 }
 
+NormalisedPinnedItems
+    normalisePinnedItems(std::vector<PinnedItem> items,
+                         const std::function<NodeHandle(NodeHandle)>& resolveHandle,
+                         const std::function<bool(NodeHandle)>& handleIsTaken)
+{
+    NormalisedPinnedItems result;
+    result.items.reserve(items.size());
+
+    for (PinnedItem& item: items)
+    {
+        if (const NodeHandle current = resolveHandle(item.handle);
+            !current.isUndef() && current != item.handle)
+        {
+            item.handle = current;
+            result.changed = true;
+        }
+
+        const bool taken = (handleIsTaken && handleIsTaken(item.handle)) ||
+                           std::any_of(result.items.begin(),
+                                       result.items.end(),
+                                       [&item](const PinnedItem& kept)
+                                       {
+                                           return kept.handle == item.handle;
+                                       });
+        if (taken)
+        {
+            LOG_warn << "Dropping a repeated pinned-items record for " << toNodeHandle(item.handle);
+            result.changed = true;
+            continue;
+        }
+
+        item.position = static_cast<uint32_t>(result.items.size());
+        result.items.push_back(std::move(item));
+    }
+
+    return result;
+}
+
 error applyPinnedItemsOp(string_map& records,
                          const PinnedItemsOp op,
                          const std::vector<NodeHandle>& handles,
@@ -465,47 +501,20 @@ error applyPinnedItemsOp(string_map& records,
         }
     }
 
+    // Keep a record this version cannot read when it already holds the key. It may carry data
+    // this version does not understand, so do not overwrite it.
+    const NormalisedPinnedItems normalised =
+        normalisePinnedItems(std::move(updated),
+                             resolveHandle,
+                             [&unreadableRecords](const NodeHandle h)
+                             {
+                                 return unreadableRecords.count(PinnedItems::encodeKey(h)) != 0;
+                             });
+
     string_map result{std::move(unreadableRecords)};
-    std::set<std::string> occupiedKeys;
-    for (const auto& record: result)
+    for (const PinnedItem& item: normalised.items)
     {
-        occupiedKeys.insert(record.first);
-    }
-    for (const PinnedItem& item: updated)
-    {
-        occupiedKeys.insert(PinnedItems::encodeKey(item.handle));
-    }
-
-    for (uint32_t position = 0; position < updated.size(); ++position)
-    {
-        PinnedItem& item = updated[position];
-        item.position = position;
-
-        // Store the handle the file has now. Keep the old one if it no longer resolves or another
-        // record already owns the current key; neither case can be rewritten without losing data.
-        const std::string storedKey = PinnedItems::encodeKey(item.handle);
-        occupiedKeys.erase(storedKey);
-        if (const NodeHandle current = resolveHandle(item.handle); !current.isUndef())
-        {
-            const std::string currentKey = PinnedItems::encodeKey(current);
-            if (occupiedKeys.insert(currentKey).second)
-            {
-                item.handle = current;
-            }
-            else
-            {
-                occupiedKeys.insert(storedKey);
-            }
-        }
-        else
-        {
-            occupiedKeys.insert(storedKey);
-        }
-
-        [[maybe_unused]] const bool inserted =
-            result.emplace(PinnedItems::encodeKey(item.handle), PinnedItems::encodeValue(item))
-                .second;
-        assert(inserted);
+        result.emplace(PinnedItems::encodeKey(item.handle), PinnedItems::encodeValue(item));
     }
 
     records.swap(result);

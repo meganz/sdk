@@ -2582,6 +2582,9 @@ class MegaRequestPrivate : public MegaRequest
         MegaBackupInfoList* getMegaBackupInfoList() const override;
         void setMegaBackupInfoList(std::unique_ptr<MegaBackupInfoList> bkps);
 
+        MegaPinnedItemList* getMegaPinnedItemList() const override;
+        void setMegaPinnedItemList(std::unique_ptr<MegaPinnedItemList> items);
+
         MegaVpnRegionList* getMegaVpnRegionsDetailed() const override;
         void setMegaVpnRegionsDetailed(MegaVpnRegionList* vpnRegions);
 
@@ -2669,6 +2672,7 @@ class MegaRequestPrivate : public MegaRequest
         unique_ptr<MegaSetElementList> mMegaSetElementList;
         unique_ptr<MegaIntegerList> mMegaIntegerList;
         unique_ptr<MegaBackupInfoList> mMegaBackupInfoList;
+        unique_ptr<MegaPinnedItemList> mMegaPinnedItemList;
         unique_ptr<MegaVpnRegionList> mMegaVpnRegions;
         unique_ptr<MegaVpnCredentials> mMegaVpnCredentials;
         unique_ptr<MegaNetworkConnectivityTestResults> mNetworkConnectivityTestResults;
@@ -5061,6 +5065,16 @@ class MegaApiImpl : public MegaApp
         // Resolve a pinned handle against the node tree. Assumes sdkMutex is held.
         ResolvedPinnedNode resolvePinnedNode(NodeHandle h) const;
 
+        // The list a read answers with, or null when the items are not known. Assumes sdkMutex is
+        // held. Reports each file once, as the write path stores it. Sets `resolveHandles` when a
+        // pinned file has been overwritten and the stored handles are to be moved forward, which
+        // the caller queues as a request of its own.
+        std::unique_ptr<MegaPinnedItemList> buildPinnedItemList(bool& resolveHandles);
+
+        // Answer a listener-based read from what is in memory. False when there is nothing to
+        // answer with yet, leaving the request untouched.
+        bool completePinnedItemsRead(MegaRequestPrivate* request);
+
         // Whether a pin record names this node, as far as this client knows.
         bool isPinnedHandle(NodeHandle h) const;
 
@@ -5306,8 +5320,7 @@ public:
         void unpinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
         void resetPinnedItems(const MegaHandleList* orderedHandles,
                               MegaRequestListener* listener = NULL);
-        MegaPinnedItemList* getPinnedItems();
-        static int getMaxPinnedItems();
+        void getPinnedItems(MegaRequestListener* listener);
 
         MegaNodeList* search(const MegaSearchFilter* filter, int order, CancelToken cancelToken, const MegaSearchPage* searchPage);
 

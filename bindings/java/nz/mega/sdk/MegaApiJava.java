@@ -9689,13 +9689,12 @@ public class MegaApiJava {
      * - MegaError::API_EARGS - nodeHandle is not a valid node handle
      * - MegaError::API_ENOENT - The handle is not already pinned and the node does not exist
      * - MegaError::API_ETOOMANY - The maximum number of stored pinned-item records has been
-     *   reached, see getMaxPinnedItems()
+     *   reached
      * - MegaError::API_EACCESS - There is no logged-in account
      * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
      *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
-     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, call getPinnedItems(). If it returns null,
-     *   wait for a later update; otherwise use the current list to decide whether this operation
-     *   should be retried.
+     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, read the pinned items and use the current
+     *   list to decide whether this operation should be retried.
      *
      * @param nodeHandle Handle of the node to pin
      * @param listener   MegaRequestListener to track this request
@@ -9730,9 +9729,8 @@ public class MegaApiJava {
      * - MegaError::API_EACCESS - There is no logged-in account
      * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
      *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
-     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, call getPinnedItems(). If it returns null,
-     *   wait for a later update; otherwise use the current list to decide whether this operation
-     *   should be retried.
+     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, read the pinned items and use the current
+     *   list to decide whether this operation should be retried.
      *
      * @param nodeHandle Handle of the node to unpin
      * @param listener   MegaRequestListener to track this request
@@ -9771,14 +9769,13 @@ public class MegaApiJava {
      *   handle repeated either literally or by naming a file another handle in the list names
      * - MegaError::API_ENOENT - A handle that names no already pinned file does not
      *   refer to an existing node
-     * - MegaError::API_ETOOMANY - More than getMaxPinnedItems() handles were given
+     * - MegaError::API_ETOOMANY - More handles were given than may be pinned at a time
      * - MegaError::API_EACCESS - There is no logged-in account
      * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
      *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
-     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, call getPinnedItems(). If it returns null,
-     *   wait for a later update; otherwise reconcile the current list and submit a new order if
-     *   needed. Do not blindly retry the same order because it was based on stale state and could
-     *   discard concurrent changes.
+     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, read the pinned items, then reconcile the
+     *   current list and submit a new order if needed. Do not blindly retry the same order because
+     *   it was based on stale state and could discard concurrent changes.
      *
      * @param orderedHandles Handles to pin, in the order they should be shown
      * @param listener       MegaRequestListener to track this request
@@ -9797,43 +9794,38 @@ public class MegaApiJava {
     }
 
     /**
-     * Get the pinned items, in the order the user chose.
+     * Read the pinned items, in the order the user chose.
      * <p>
-     * Reads a copy the SDK keeps in memory, so it answers at once and takes no listener. When a
-     * stored handle names an older version of its file, the SDK may asynchronously update the
-     * attribute with the current handle. Call this method whenever the list is needed - after the
-     * fetchNodes completion, in response to a MegaUser.CHANGE_TYPE_PINNED_ITEMS update, and on
-     * onNodesUpdate. The notification may indicate that the cached value was invalidated before a
-     * refreshed value is available, so this method can still return null.
+     * The SDK keeps a copy in memory, so in the ordinary case the list is already there and no
+     * request is sent to the API. It is not there while a refreshed value is on its way, and then
+     * this waits for it rather than answering that the list is unknown.
      * <p>
+     * Read the list whenever it is needed - after the fetchNodes completion, in response to a
+     * MegaUser.CHANGE_TYPE_PINNED_ITEMS update, and on onNodesUpdate.
      * MegaPinnedItem.getMegaNode() and MegaPinnedItem.isAccessible() are snapshots read from the
      * node tree when the list is built, so a change to the node makes them stale while producing
-     * no MegaUser.CHANGE_TYPE_PINNED_ITEMS of its own - hence the onNodesUpdate case above. The
-     * node that getMegaNode() returns is yours; it stays valid after the item is released.
+     * no MegaUser.CHANGE_TYPE_PINNED_ITEMS of its own - hence the onNodesUpdate case. The node
+     * that getMegaNode() returns is yours; it stays valid after the item is released.
      * <p>
-     * <b>null means the pinned items are not known right now</b>, not that none are pinned: the
-     * SDK holds no valid cached value at that moment, for example because a refresh is in progress
-     * or the cached value could not be decoded. An empty list means that this SDK has no pinned
-     * items it can report. Records stored in an unsupported format may still exist and count
-     * toward the pinned-items limit.
-     *
-     * @return List of pinned items, or null if they are not known right now
-     */
-    public ArrayList<MegaPinnedItem> getPinnedItems() {
-        return pinnedItemListToArray(megaApi.getPinnedItems());
-    }
-
-    /**
-     * Get how many nodes may be pinned at the same time.
+     * An empty list means that this SDK has no pinned items it can report. Records stored in an
+     * unsupported format may still exist and count toward the pinned-items limit.
      * <p>
-     * The limit applies to the number of stored records, including any this version of the SDK
-     * cannot read. Items already stored are never removed on the app's behalf, so an account can
-     * hold more than this if the limit is ever lowered.
+     * The associated request type with this request is MegaRequest.TYPE_GET_ATTR_USER
+     * Valid data in the MegaRequest object received on callbacks:
+     * <ul>
+     * <li>MegaRequest.getParamType() - Returns MegaApiJava.USER_ATTR_PINNED_ITEMS</li>
+     * </ul>
+     * Valid data in the MegaRequest object received in onRequestFinish when the error code is
+     * MegaError.API_OK:
+     * <ul>
+     * <li>MegaRequest.getMegaPinnedItemList() - The pinned items. The request owns it, so call
+     * MegaPinnedItemList.copy() to keep it past the callback.</li>
+     * </ul>
      *
-     * @return Maximum number of pinned items
+     * @param listener MegaRequestListener to track this request
      */
-    public static int getMaxPinnedItems() {
-        return MegaApi.getMaxPinnedItems();
+    public void getPinnedItems(MegaRequestListenerInterface listener) {
+        megaApi.getPinnedItems(createDelegateRequestListener(listener));
     }
 
     /**
@@ -11182,20 +11174,6 @@ public class MegaApiJava {
         ArrayList<MegaUserAlert> result = new ArrayList<>(userAlertList.size());
         for (int i = 0; i < userAlertList.size(); i++) {
             result.add(userAlertList.get(i).copy());
-        }
-
-        return result;
-    }
-
-    static ArrayList<MegaPinnedItem> pinnedItemListToArray(MegaPinnedItemList pinnedItemList) {
-
-        if (pinnedItemList == null) {
-            return null;
-        }
-
-        ArrayList<MegaPinnedItem> result = new ArrayList<>((int) pinnedItemList.size());
-        for (long i = 0; i < pinnedItemList.size(); i++) {
-            result.add(pinnedItemList.get(i).copy());
         }
 
         return result;

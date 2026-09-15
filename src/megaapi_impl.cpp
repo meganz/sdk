@@ -4544,6 +4544,8 @@ MegaRequestPrivate::MegaRequestPrivate(MegaRequestPrivate *request)
     this->mHandleList.reset(request->mHandleList ? request->mHandleList->copy() : nullptr);
     this->mRecentActions.reset(request->mRecentActions ? request->mRecentActions->copy() : nullptr);
     this->mMegaBackupInfoList.reset(request->mMegaBackupInfoList ? request->mMegaBackupInfoList->copy() : nullptr);
+    this->mMegaPinnedItemList.reset(
+        request->mMegaPinnedItemList ? request->mMegaPinnedItemList->copy() : nullptr);
     this->mMegaSet.reset(request->mMegaSet ? request->mMegaSet->copy() : nullptr);
     this->mMegaSetElementList.reset(request->mMegaSetElementList ? request->mMegaSetElementList->copy() : nullptr);
     this->mMegaIntegerList.reset(request->mMegaIntegerList ? request->mMegaIntegerList->copy() : nullptr);
@@ -5238,6 +5240,16 @@ MegaBackupInfoList* MegaRequestPrivate::getMegaBackupInfoList() const
 void MegaRequestPrivate::setMegaBackupInfoList(std::unique_ptr<MegaBackupInfoList> bkps)
 {
     mMegaBackupInfoList.swap(bkps);
+}
+
+MegaPinnedItemList* MegaRequestPrivate::getMegaPinnedItemList() const
+{
+    return mMegaPinnedItemList.get();
+}
+
+void MegaRequestPrivate::setMegaPinnedItemList(std::unique_ptr<MegaPinnedItemList> items)
+{
+    mMegaPinnedItemList.swap(items);
 }
 
 MegaVpnRegionList* MegaRequestPrivate::getMegaVpnRegionsDetailed() const
@@ -17594,8 +17606,9 @@ void MegaApiImpl::getua_completion(unique_ptr<string_map> uaRecords,
 
     if (type == ATTR_PINNED_ITEMS)
     {
-        // No request reads this attribute on its own; its only reader is the read-modify-write
-        // behind pinNode/unpinNode/resetPinnedItems.
+        // Nothing that reads this attribute arrives here. The read-modify-write behind
+        // pinNode/unpinNode/resetPinnedItems does, and MegaApi::getPinnedItems
+        // carries its own completion, so a plain get here is the generic interface being refused.
         if (request->getType() != MegaRequest::TYPE_SET_ATTR_USER)
         {
             fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_EARGS));
@@ -28640,8 +28653,8 @@ MegaApiImpl::ResolvedPinnedNode MegaApiImpl::resolvePinnedNode(NodeHandle h) con
     {
         // Removed, or in an incoming share that was revoked: revoked shares are purged from the
         // node tree, so the two look the same here. A node already marked as removed is still in
-        // the tree until notifyPurge() has finished reporting it, and an app reading from inside
-        // onNodesUpdate reads it in exactly that window.
+        // the tree until notifyPurge() has finished reporting it, so a read that runs in that
+        // window finds it there.
         return {nullptr, false};
     }
 
@@ -28674,53 +28687,128 @@ MegaApiImpl::ResolvedPinnedNode MegaApiImpl::resolvePinnedNode(NodeHandle h) con
     return {n, true}; // in our own Cloud drive or Vault
 }
 
-int MegaApiImpl::getMaxPinnedItems()
+std::unique_ptr<MegaPinnedItemList> MegaApiImpl::buildPinnedItemList(bool& resolveHandles)
 {
-    return static_cast<int>(PinnedItems::MAX_PIN_ITEMS);
-}
+    resolveHandles = false;
 
-MegaPinnedItemList* MegaApiImpl::getPinnedItems()
-{
-    std::vector<MegaPinnedItemPrivate> items;
-    bool resolveHandles = false;
-
+    const PinnedItems* const pinnedItems = client->pinnedItems();
+    if (!pinnedItems)
     {
-        SdkMutexGuard lock(sdkMutex);
-
-        const PinnedItems* const pinnedItems = client->pinnedItems();
-        if (!pinnedItems)
-        {
-            return nullptr; // not known right now, which is not the same as nothing being pinned
-        }
-
-        bool drifted = false;
-        items.reserve(pinnedItems->items().size());
-        for (const PinnedItem& item: pinnedItems->items())
-        {
-            const ResolvedPinnedNode resolved = resolvePinnedNode(item.handle);
-            drifted = drifted || (resolved.node && resolved.node->nodeHandle() != item.handle);
-            items.emplace_back(
-                item,
-                std::unique_ptr<MegaNode>{MegaNodePrivate::fromNode(resolved.node.get())},
-                resolved.accessible);
-        }
-
-        // When a pinned node is not the file's latest version, store the latest one's handle in
-        // the *!pin user attribute, so the pinned item always links to the latest version.
-        if (drifted && !pinnedItems->isDecodedFrom(mPinnedItemsResolveVersion))
-        {
-            mPinnedItemsResolveVersion = pinnedItems->attributeVersion();
-            resolveHandles = true;
-            LOG_debug << "Pinned items: a pinned file was overwritten, updating stored handles";
-        }
+        return nullptr; // not known right now, which is not the same as nothing being pinned
     }
 
+    // The same rule the write path stores by, so that what a read reports is what a write would
+    // keep. Nothing outside the list can claim a file here: a record this version cannot read is
+    // not one of these items.
+    const NormalisedPinnedItems normalised =
+        normalisePinnedItems(pinnedItems->items(),
+                             [this](const NodeHandle h)
+                             {
+                                 const std::shared_ptr<Node> n = resolvePinnedNode(h).node;
+                                 return n ? n->nodeHandle() : NodeHandle();
+                             });
+
+    std::vector<MegaPinnedItemPrivate> items;
+    items.reserve(normalised.items.size());
+    for (const PinnedItem& item: normalised.items)
+    {
+        const ResolvedPinnedNode resolved = resolvePinnedNode(item.handle);
+        items.emplace_back(
+            item,
+            std::unique_ptr<MegaNode>{MegaNodePrivate::fromNode(resolved.node.get())},
+            resolved.accessible);
+    }
+
+    // When a pinned node is not the file's latest version, store the latest one's handle in
+    // the *!pin user attribute, so the pinned item always links to the latest version.
+    if (normalised.changed && !pinnedItems->isDecodedFrom(mPinnedItemsResolveVersion))
+    {
+        mPinnedItemsResolveVersion = pinnedItems->attributeVersion();
+        resolveHandles = true;
+        LOG_debug << "Pinned items: a pinned file was overwritten, updating stored handles";
+    }
+
+    return std::make_unique<MegaPinnedItemListPrivate>(std::move(items));
+}
+
+bool MegaApiImpl::completePinnedItemsRead(MegaRequestPrivate* request)
+{
+    bool resolveHandles = false;
+    std::unique_ptr<MegaPinnedItemList> items = buildPinnedItemList(resolveHandles);
+    if (!items)
+    {
+        return false;
+    }
+
+    request->setMegaPinnedItemList(std::move(items));
     if (resolveHandles)
     {
         queuePinnedItemsRequest(PinnedItemsOp::ResolveHandles, INVALID_HANDLE, nullptr, nullptr);
     }
 
-    return new MegaPinnedItemListPrivate(std::move(items));
+    fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_OK));
+    return true;
+}
+
+void MegaApiImpl::getPinnedItems(MegaRequestListener* listener)
+{
+    MegaRequestPrivate* const request =
+        new MegaRequestPrivate(MegaRequest::TYPE_GET_ATTR_USER, listener);
+    request->setParamType(MegaApi::USER_ATTR_PINNED_ITEMS);
+
+    request->performRequest = [this, request]() -> error
+    {
+        User* const ownUser = client->ownuser();
+        if (!ownUser)
+        {
+            return API_EACCESS;
+        }
+
+        if (completePinnedItemsRead(request))
+        {
+            return API_OK; // already in memory, which is the ordinary case
+        }
+
+        // Nothing usable is cached. Ask for the value and answer once it lands. A fetch may
+        // already be on its way -- from the action packet that expired the value, or from a write
+        // that lost its race -- and this asks again rather than keep track of it, so reading
+        // repeatedly while the value is unknown costs a request each time.
+        auto answer = [this, request]()
+        {
+            if (!completePinnedItemsRead(request))
+            {
+                // Every path that caches a value validates it first, so the value that just
+                // arrived is readable. Report rather than wait for something that is not coming.
+                fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_EINTERNAL));
+            }
+        };
+
+        client->getua(
+            ownUser,
+            ATTR_PINNED_ITEMS,
+            request->getTag(),
+            [this, request, answer](Error e)
+            {
+                // API_ENOENT says the attribute does not exist, so nothing is pinned. That is now
+                // cached as such, and the read below turns it into an empty list.
+                if (e != API_OK && e != API_ENOENT)
+                {
+                    fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(e));
+                    return;
+                }
+                answer();
+            },
+            nullptr,
+            [answer](std::unique_ptr<string_map>, attr_t)
+            {
+                answer();
+            });
+
+        return API_OK;
+    };
+
+    requestQueue.push(request);
+    waiter->notify();
 }
 
 bool MegaApiImpl::isPinnedHandle(NodeHandle h) const

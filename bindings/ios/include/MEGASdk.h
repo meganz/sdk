@@ -8435,14 +8435,14 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
 /// - MEGAErrorTypeApiENoent - The handle is not already pinned and the node does not exist
 ///
 /// - MEGAErrorTypeApiETooMany - The maximum number of stored pinned-item records has been
-/// reached, see [MEGASdk maxPinnedItems]
+/// reached
 ///
 /// - MEGAErrorTypeApiEAccess - There is no logged-in account
 ///
 /// - MEGAErrorTypeApiEExpired - The cached pinned-items version was stale, so this request stored
 /// nothing. The SDK will asynchronously refresh the attribute from the API. In response to
-/// MEGAUserChangeTypePinnedItems, call [MEGASdk pinnedItems]. If it returns nil, wait for a later
-/// update, otherwise use the current list to decide whether this operation should be retried.
+/// MEGAUserChangeTypePinnedItems, read the pinned items and use the current list to decide
+/// whether this operation should be retried.
 ///
 /// @param nodeHandle Handle of the node to pin
 /// @param delegate MEGARequestDelegate to track this request
@@ -8475,8 +8475,8 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
 ///
 /// - MEGAErrorTypeApiEExpired - The cached pinned-items version was stale, so this request stored
 /// nothing. The SDK will asynchronously refresh the attribute from the API. In response to
-/// MEGAUserChangeTypePinnedItems, call [MEGASdk pinnedItems]. If it returns nil, wait for a later
-/// update, otherwise use the current list to decide whether this operation should be retried.
+/// MEGAUserChangeTypePinnedItems, read the pinned items and use the current list to decide
+/// whether this operation should be retried.
 ///
 /// @param nodeHandle Handle of the node to unpin
 /// @param delegate MEGARequestDelegate to track this request
@@ -8513,15 +8513,15 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
 /// - MEGAErrorTypeApiENoent - A handle that names no already pinned file does not
 /// refer to an existing node
 ///
-/// - MEGAErrorTypeApiETooMany - More than [MEGASdk maxPinnedItems] handles were given
+/// - MEGAErrorTypeApiETooMany - More handles were given than may be pinned at a time
 ///
 /// - MEGAErrorTypeApiEAccess - There is no logged-in account
 ///
 /// - MEGAErrorTypeApiEExpired - The cached pinned-items version was stale, so this request stored
 /// nothing. The SDK will asynchronously refresh the attribute from the API. In response to
-/// MEGAUserChangeTypePinnedItems, call [MEGASdk pinnedItems]. If it returns nil, wait for a later
-/// update, otherwise reconcile the current list and submit a new order if needed. Do not blindly
-/// retry the same order because it was based on stale state and could discard concurrent changes.
+/// MEGAUserChangeTypePinnedItems, read the pinned items, then reconcile the current list and
+/// submit a new order if needed. Do not blindly retry the same order because it was based on
+/// stale state and could discard concurrent changes.
 ///
 /// @param orderedHandles Handles to pin, in the order they should be shown
 /// @param delegate MEGARequestDelegate to track this request
@@ -8532,37 +8532,33 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
 /// @param orderedHandles Handles to pin, in the order they should be shown
 - (void)resetPinnedItemsWithOrderedHandles:(nullable MEGAHandleList *)orderedHandles;
 
-/// The pinned items, in the order the user chose.
+/// Read the pinned items, in the order the user chose.
 ///
-/// Reads a copy the SDK keeps in memory, so it answers at once and takes no delegate. When a stored
-/// handle names an older version of its file, the SDK may asynchronously update the attribute with
-/// the current handle. Call this method whenever the list is needed - after [MEGASdk fetchNodes]
-/// completes, in response to a MEGAUserChangeTypePinnedItems update, and on onNodesUpdate. The
-/// notification may indicate that the cached value was invalidated before a refreshed value is
-/// available, so this method can still return nil.
+/// The SDK keeps a copy in memory, so in the ordinary case the list is already there and no
+/// request is sent to the API. It is not there while a refreshed value is on its way, and then
+/// this waits for it rather than answering that the list is unknown.
 ///
-/// The node and accessible properties of MEGAPinnedItem are snapshots read from the node tree when
-/// the list is built, so a change to the node makes them stale while producing no
-/// MEGAUserChangeTypePinnedItems of its own - hence the onNodesUpdate case above.
+/// Read the list whenever it is needed - after [MEGASdk fetchNodes] completes, in response to a
+/// MEGAUserChangeTypePinnedItems update, and on onNodesUpdate. The node and accessible properties
+/// of MEGAPinnedItem are snapshots read from the node tree when the list is built, so a change to
+/// the node makes them stale while producing no MEGAUserChangeTypePinnedItems of its own - hence
+/// the onNodesUpdate case.
 ///
-/// nil means the pinned items are not known right now, not that none are pinned: the SDK holds no
-/// valid cached value at that moment, for example because a refresh is in progress or the cached
-/// value could not be decoded. An empty list means that this SDK has no pinned items it can
-/// report. Records stored in an unsupported format may still exist and count toward the
-/// pinned-items limit.
+/// The associated request type with this request is MEGARequestTypeGetAttrUser
+/// Valid data in the MEGARequest object received on callbacks:
 ///
-/// @return The pinned items, or nil if they are not known right now
-- (nullable MEGAPinnedItemList *)pinnedItems;
+/// - [MEGARequest paramType] - Returns MEGAUserAttributePinnedItems
+///
+/// Valid data in the MEGARequest object received in onRequestFinish when the error code is
+/// MEGAErrorTypeApiOk:
+///
+/// - [MEGARequest pinnedItemList] - The pinned items
+///
+/// @param delegate MEGARequestDelegate to track this request
+- (void)pinnedItemsWithDelegate:(id<MEGARequestDelegate>)delegate;
 
-/// How many nodes may be pinned at the same time.
-///
-/// The limit applies to the number of stored records, including any this version of the SDK
-/// cannot read. Items already stored are never removed on the app's behalf, so an account can
-/// hold more than this if the limit is ever lowered; [MEGASdk pinNodeWithHandle:] then refuses to
-/// add more until enough have been unpinned.
-///
-/// @return Maximum number of pinned items
-+ (NSInteger)maxPinnedItems;
+/// Read the pinned items, in the order the user chose.
+- (void)pinnedItems;
 
 /**
  * @brief Process a node tree using a MEGATreeProcessorDelegate implementation

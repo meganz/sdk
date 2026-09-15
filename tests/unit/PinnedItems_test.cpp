@@ -832,29 +832,40 @@ TEST(PinnedItems, ResolveHandlesReplacesOnlyTheDriftedHandle)
     EXPECT_EQ(decoded.items[1].ts, 200);
 }
 
-TEST(PinnedItems, ResolveHandlesDoesNotOverwriteAnUnreadableRecordAtTheCurrentHandle)
+TEST(PinnedItems, ResolveHandlesYieldsToAnUnreadableRecordAtTheCurrentHandle)
 {
+    // Only another client can have stored both, and the one this version cannot read is the one a
+    // newer client is maintaining, so that is the record to keep.
     const std::string currentKey = PinnedItems::encodeKey(makeHandle(0xCCull));
+    const std::string driftedKey = PinnedItems::encodeKey(makeHandle(0xAAull));
     string_map records = recordsOf({{0xAAull, 100}});
     records[currentKey] = newerValue(200, 1);
-    const string_map before = records;
+    const std::string unreadable = records[currentKey];
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
     ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, overwritten, NOW),
               API_OK);
-    EXPECT_EQ(records, before)
-        << "a current handle owned by a record this SDK cannot read must not be replaced";
+    EXPECT_EQ(records.count(driftedKey), 0u) << "the drifted record moved onto the current handle";
+    ASSERT_EQ(records.count(currentKey), 1u);
+    EXPECT_EQ(records[currentKey], unreadable)
+        << "a record this version cannot read must survive untouched";
+    EXPECT_EQ(records.size(), 1u) << "one record per file";
 }
 
-TEST(PinnedItems, ResolveHandlesDoesNotMergeRecordsAtTheCurrentHandle)
+TEST(PinnedItems, ResolveHandlesKeepsOneRecordPerFile)
 {
+    // Two records naming the same file, one of them through an older version of it. Keeping both
+    // would report the file twice and make the order unsubmittable, since it would repeat a handle.
     string_map records = recordsOf({{0xAAull, 100}, {0xCCull, 200}});
-    const string_map before = records;
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
     ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, overwritten, NOW),
               API_OK);
-    EXPECT_EQ(records, before) << "storing a current handle must not discard another stored record";
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xCCull));
+
+    const PinnedItems::DecodedRecords decoded = PinnedItems::decode(records);
+    ASSERT_EQ(decoded.items.size(), 1u);
+    EXPECT_EQ(decoded.items[0].ts, 100) << "the record the user put first is the one that stands";
 }
 
 TEST(PinnedItems, ResolveHandlesChangesNothingWhenNoHandleDrifted)
@@ -1189,4 +1200,91 @@ TEST(PinnedItems, MegaPinnedItemReportsANodeItCannotReach)
     const MegaPinnedItemPrivate gone{makeItem(0xAAull, 100, 0), nullptr, false};
     EXPECT_FALSE(gone.isAccessible());
     EXPECT_EQ(gone.getMegaNode(), nullptr);
+}
+
+// normalisePinnedItems() is the rule the write path stores by and the read path reports by, so
+// these pin down what both of them do with a list.
+
+TEST(PinnedItems, NormaliseMovesEachHandleToTheCurrentVersion)
+{
+    const NormalisedPinnedItems normalised =
+        normalisePinnedItems({makeItem(0xAAull, 100, 0), makeItem(0xBBull, 200, 1)},
+                             overwrittenAs({{0xAAull, 0xCCull}}));
+
+    ASSERT_EQ(normalised.items.size(), 2u);
+    EXPECT_EQ(normalised.items[0].handle, makeHandle(0xCCull));
+    EXPECT_EQ(normalised.items[1].handle, makeHandle(0xBBull)) << "a current handle stands";
+    EXPECT_TRUE(normalised.changed) << "a handle moved, so the stored value is behind";
+}
+
+TEST(PinnedItems, NormaliseReportsEachFileOnce)
+{
+    // Two records naming two versions of one file. Reporting both would show the file twice and
+    // make the list unsubmittable, since resetPinnedItems rejects a repeated handle.
+    const NormalisedPinnedItems normalised =
+        normalisePinnedItems({makeItem(0xAAull, 100, 0), makeItem(0xCCull, 200, 1)},
+                             overwrittenAs({{0xAAull, 0xCCull}}));
+
+    ASSERT_EQ(normalised.items.size(), 1u) << "one entry per file";
+    EXPECT_EQ(normalised.items[0].handle, makeHandle(0xCCull));
+    EXPECT_EQ(normalised.items[0].ts, 100) << "the one the user put first is the one that stands";
+    EXPECT_TRUE(normalised.changed);
+}
+
+TEST(PinnedItems, NormaliseRenumbersPositionsWithoutGaps)
+{
+    // Dropping the middle record must not leave a hole: the positions are what the order is
+    // stored as, and a reader renumbers them anyway, so produce them already contiguous.
+    const NormalisedPinnedItems normalised = normalisePinnedItems(
+        {makeItem(0xAAull, 100, 0), makeItem(0xBBull, 200, 1), makeItem(0xDDull, 300, 2)},
+        overwrittenAs({{0xBBull, 0xAAull}}));
+
+    ASSERT_EQ(normalised.items.size(), 2u);
+    EXPECT_EQ(normalised.items[0].position, 0u);
+    EXPECT_EQ(normalised.items[1].position, 1u);
+    EXPECT_EQ(normalised.items[1].handle, makeHandle(0xDDull));
+}
+
+TEST(PinnedItems, NormaliseKeepsAHandleThatResolvesToNothing)
+{
+    // The node is gone, so there is no current version to move to. The record must keep naming
+    // it, because that handle is what the user unpins with.
+    const NormalisedPinnedItems normalised = normalisePinnedItems({makeItem(0xAAull, 100, 0)},
+                                                                  [](NodeHandle)
+                                                                  {
+                                                                      return NodeHandle{};
+                                                                  });
+
+    ASSERT_EQ(normalised.items.size(), 1u);
+    EXPECT_EQ(normalised.items[0].handle, makeHandle(0xAAull));
+    EXPECT_FALSE(normalised.changed) << "nothing moved and nothing was dropped";
+}
+
+TEST(PinnedItems, NormaliseYieldsToAHandleAlreadyTaken)
+{
+    // What the write path does with a record this version cannot read: it already stands for that
+    // file, and only a newer client can have written it, so it is the one being maintained.
+    const NormalisedPinnedItems normalised =
+        normalisePinnedItems({makeItem(0xAAull, 100, 0), makeItem(0xBBull, 200, 1)},
+                             overwrittenAs({{0xAAull, 0xCCull}}),
+                             [](const NodeHandle h)
+                             {
+                                 return h == makeHandle(0xCCull);
+                             });
+
+    ASSERT_EQ(normalised.items.size(), 1u);
+    EXPECT_EQ(normalised.items[0].handle, makeHandle(0xBBull));
+    EXPECT_EQ(normalised.items[0].position, 0u) << "the survivor is renumbered from 0";
+    EXPECT_TRUE(normalised.changed);
+}
+
+TEST(PinnedItems, NormaliseReportsNoChangeWhenNothingMoved)
+{
+    const NormalisedPinnedItems normalised =
+        normalisePinnedItems({makeItem(0xAAull, 100, 0), makeItem(0xBBull, 200, 1)},
+                             overwrittenAs({}));
+
+    ASSERT_EQ(normalised.items.size(), 2u);
+    EXPECT_FALSE(normalised.changed)
+        << "a read must not queue a repair write when the stored handles are current";
 }

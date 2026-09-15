@@ -7,6 +7,7 @@
  *   - Delete attribute
  */
 
+#include "api_request_hook.h"
 #include "mega/scoped_helpers.h"
 #include "megaapi_impl.h"
 #include "SdkTest_test.h"
@@ -921,9 +922,31 @@ std::vector<MegaHandle> pinnedItemHandles(const MegaPinnedItemList& items)
     return handles;
 }
 
+// Reads the pinned items and waits for the answer. Never call it from inside an SDK callback: the
+// thread that would run the request is the one blocked waiting for it.
+int readPinnedItems(MegaApi* api, std::unique_ptr<MegaPinnedItemList>& items)
+{
+    RequestTracker tracker{api};
+    api->getPinnedItems(&tracker);
+    const int result = tracker.waitForResult();
+    if (result == API_OK)
+    {
+        const MegaPinnedItemList* const list = tracker.request->getMegaPinnedItemList();
+        items.reset(list ? list->copy() : nullptr); // the request owns what it reported
+    }
+    return result;
+}
+
+std::unique_ptr<MegaPinnedItemList> getPinnedItemsNow(MegaApi* api)
+{
+    std::unique_ptr<MegaPinnedItemList> items;
+    readPinnedItems(api, items);
+    return items;
+}
+
 std::vector<MegaHandle> pinnedItemHandles(MegaApi* api)
 {
-    const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+    const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
     if (!items)
     {
         return {};
@@ -992,7 +1015,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
     ASSERT_NO_FATAL_FAILURE(testGenericGet(at, {API_EARGS}));
 
     MegaApi* const api = megaApi[0].get();
-    ASSERT_EQ(api->getMaxPinnedItems(), 10);
+    ASSERT_EQ(PinnedItems::MAX_PIN_ITEMS, 10u);
 
     // The attribute belongs to the account, so leave it empty however this test ends.
     ASSERT_EQ(clearPinnedItems(api), API_OK) << "Failed to clear the pinned items to begin with";
@@ -1030,7 +1053,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
     int64_t firstTs = 0;
     int64_t secondTs = 0;
     {
-        const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+        const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
         ASSERT_THAT(items, testing::NotNull());
         ASSERT_EQ(items->size(), 2u);
         EXPECT_EQ(items->get(0)->getNodeHandle(), first) << "items must come back in pin order";
@@ -1069,7 +1092,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
     // --- reordering keeps the moment each item was pinned
     ASSERT_EQ(resetPinnedItems(api, {second, first}), API_OK);
     {
-        const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+        const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
         ASSERT_THAT(items, testing::NotNull());
         ASSERT_EQ(items->size(), 2u);
         EXPECT_EQ(items->get(0)->getNodeHandle(), second);
@@ -1093,7 +1116,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
                          rubbish.get()),
               API_OK);
     {
-        const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+        const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
         ASSERT_THAT(items, testing::NotNull());
         ASSERT_EQ(items->size(), 2u) << "a record must outlive its node reaching the rubbish bin";
         const MegaPinnedItem* item = findPinnedItem(*items, first);
@@ -1115,7 +1138,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
                          root.get()),
               API_OK);
     {
-        const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+        const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
         ASSERT_THAT(items, testing::NotNull());
         const MegaPinnedItem* item = findPinnedItem(*items, first);
         ASSERT_THAT(item, testing::NotNull());
@@ -1127,7 +1150,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
     ASSERT_EQ(doDeleteNode(0, std::unique_ptr<MegaNode>{api->getNodeByHandle(first)}.get()),
               API_OK);
     {
-        const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+        const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
         ASSERT_THAT(items, testing::NotNull());
         ASSERT_EQ(items->size(), 2u) << "a record must outlive the removal of its node";
         const MegaPinnedItem* item = findPinnedItem(*items, first);
@@ -1154,7 +1177,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
     // --- unpinning leaves the other records intact
     ASSERT_EQ(unpinNode(api, first), API_OK);
     {
-        const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+        const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
         ASSERT_THAT(items, testing::NotNull());
         ASSERT_EQ(items->size(), 1u);
         EXPECT_EQ(items->get(0)->getNodeHandle(), second);
@@ -1208,7 +1231,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
 
         int64_t firstVersionTs = 0;
         {
-            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
             ASSERT_THAT(items, testing::NotNull());
             const MegaPinnedItem* item = findPinnedItem(*items, original);
             ASSERT_THAT(item, testing::NotNull());
@@ -1245,7 +1268,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
             });
 
         {
-            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
             ASSERT_THAT(items, testing::NotNull());
             const MegaPinnedItem* item = findPinnedItem(*items, latest);
             ASSERT_THAT(item, testing::NotNull())
@@ -1272,7 +1295,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
         ASSERT_TRUE(WaitFor(
             [api, &counter]()
             {
-                const std::unique_ptr<MegaPinnedItemList> polled{api->getPinnedItems()};
+                const std::unique_ptr<MegaPinnedItemList> polled{getPinnedItemsNow(api)};
                 return polled != nullptr && counter.updates() >= 1;
             },
             60 * 1000))
@@ -1280,7 +1303,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
 
         for (int i = 0; i < 5; ++i)
         {
-            const std::unique_ptr<MegaPinnedItemList> settled{api->getPinnedItems()};
+            const std::unique_ptr<MegaPinnedItemList> settled{getPinnedItemsNow(api)};
             ASSERT_THAT(settled, testing::NotNull());
         }
 
@@ -1317,7 +1340,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
             60 * 1000))
             << "the version the item was pinned with was not removed";
         {
-            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
             ASSERT_THAT(items, testing::NotNull());
             const MegaPinnedItem* item = findPinnedItem(*items, latest);
             ASSERT_THAT(item, testing::NotNull())
@@ -1361,13 +1384,13 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
         ASSERT_TRUE(WaitFor(
             [api, replacement]()
             {
-                const std::unique_ptr<MegaPinnedItemList> moved{api->getPinnedItems()};
+                const std::unique_ptr<MegaPinnedItemList> moved{getPinnedItemsNow(api)};
                 return moved && findPinnedItem(*moved, replacement) != nullptr;
             },
             60 * 1000))
             << "the record was not moved to the node that replaced the pinned one";
         {
-            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
             ASSERT_THAT(items, testing::NotNull());
             const MegaPinnedItem* item = findPinnedItem(*items, replacement);
             ASSERT_THAT(item, testing::NotNull());
@@ -1438,13 +1461,13 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
         ASSERT_TRUE(WaitFor(
             [api, replaced]()
             {
-                const std::unique_ptr<MegaPinnedItemList> moved{api->getPinnedItems()};
+                const std::unique_ptr<MegaPinnedItemList> moved{getPinnedItemsNow(api)};
                 return moved && findPinnedItem(*moved, replaced) != nullptr;
             },
             60 * 1000))
             << "the record was not moved to the node that replaced the pinned one";
         {
-            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
             ASSERT_THAT(items, testing::NotNull());
             const MegaPinnedItem* item = findPinnedItem(*items, replaced);
             ASSERT_THAT(item, testing::NotNull());
@@ -1459,7 +1482,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
 
     // --- the limit
     std::vector<MegaHandle> everything{second};
-    for (int i = 1; i < api->getMaxPinnedItems(); ++i)
+    for (size_t i = 1; i < PinnedItems::MAX_PIN_ITEMS; ++i)
     {
         const std::string name = "pinned_" + std::to_string(i);
         const MegaHandle h = createFolder(0, name.c_str(), root.get());
@@ -1467,7 +1490,7 @@ TEST_F(SdkTestUserAttribute, PinnedItems)
         everything.push_back(h);
         ASSERT_EQ(pinNode(api, h), API_OK) << "failed to pin item " << i;
     }
-    ASSERT_EQ(pinnedItemHandles(api).size(), static_cast<size_t>(api->getMaxPinnedItems()));
+    ASSERT_EQ(pinnedItemHandles(api).size(), PinnedItems::MAX_PIN_ITEMS);
 
     const MegaHandle excess = createFolder(0, "pinned_excess", root.get());
     ASSERT_NE(excess, UNDEF);
@@ -1502,14 +1525,32 @@ public:
 
     void onRequestFinish(MegaApi*, MegaRequest* request, MegaError* e) override
     {
-        if (request->getType() != MegaRequest::TYPE_FETCH_NODES)
+        if (request->getType() == MegaRequest::TYPE_FETCH_NODES)
+        {
+            mError = e->getErrorCode();
+            // This is where an app reads. The answer cannot be waited for from inside a callback,
+            // so the read is started here and picked up below.
+            mApi->getPinnedItems(this);
+            return;
+        }
+
+        if (request->getType() != MegaRequest::TYPE_GET_ATTR_USER ||
+            request->getParamType() != MegaApi::USER_ATTR_PINNED_ITEMS)
         {
             return;
         }
 
-        mError = e->getErrorCode();
-        mHandles = pinnedItemHandles(mApi);
+        mReadError = e->getErrorCode();
+        if (const MegaPinnedItemList* const items = request->getMegaPinnedItemList())
+        {
+            mHandles = pinnedItemHandles(*items);
+        }
         mFinished = true;
+    }
+
+    int readError() const
+    {
+        return mReadError;
     }
 
     bool finished() const
@@ -1531,6 +1572,7 @@ private:
     MegaApi* mApi;
     std::atomic<bool> mFinished{false};
     int mError{-999};
+    int mReadError{-999};
     std::vector<MegaHandle> mHandles;
 };
 
@@ -1591,8 +1633,9 @@ TEST_F(SdkTestUserAttribute, PinnedItemsReadyWhenFetchNodesFinishes)
         300 * 1000))
         << "fetchnodes did not finish";
     ASSERT_EQ(listener.error(), API_OK);
+    ASSERT_EQ(listener.readError(), API_OK);
     EXPECT_THAT(listener.handles(), testing::ElementsAre(folder))
-        << "the pinned items must already be readable when fetchnodes reports completion";
+        << "a read started at the fetchnodes completion must report the pinned items";
 }
 
 /**
@@ -1664,7 +1707,7 @@ TEST_F(SdkTestUserAttribute, PinnedItemsBackToBackRequests)
     const std::unique_ptr<MegaNode> root{api->getNodeByHandle(rootHandle)};
     ASSERT_THAT(root, testing::NotNull());
 
-    const size_t maxItems = static_cast<size_t>(MegaApi::getMaxPinnedItems());
+    const size_t maxItems = PinnedItems::MAX_PIN_ITEMS;
     std::vector<MegaHandle> nodes;
     for (size_t i = 0; i <= maxItems; ++i)
     {
@@ -1805,7 +1848,7 @@ TEST_F(SdkTestUserAttribute, PinnedItemsConcurrentChange)
     // the refetch lands. Two states are legitimate: unknown, or already caught up. Reporting an
     // empty list would be a third, wrong one -- it would claim nothing is pinned -- and so would
     // reporting the write that was just rejected.
-    const std::unique_ptr<MegaPinnedItemList> loserItems{loser->getPinnedItems()};
+    const std::unique_ptr<MegaPinnedItemList> loserItems{getPinnedItemsNow(loser)};
     if (loserItems)
     {
         EXPECT_THAT(pinnedItemHandles(*loserItems), testing::ElementsAre(shared, byWinner))
@@ -1823,142 +1866,126 @@ TEST_F(SdkTestUserAttribute, PinnedItemsConcurrentChange)
         << "the losing session never picked up the value that won";
 }
 
-namespace
-{
-
-// Reads one pinned item from inside onNodesUpdate, which is where an app refreshing its home
-// screen would read it. At that moment a node being deleted is still in the node tree:
-// NodeManager::notifyPurge() reports the update before it purges.
-class PinnedItemWhenNodeRemoved: public MegaGlobalListener
-{
-public:
-    PinnedItemWhenNodeRemoved(MegaApi* api, MegaHandle watched):
-        mApi(api),
-        mWatched(watched)
-    {}
-
-    void onNodesUpdate(MegaApi*, MegaNodeList* nodes) override
-    {
-        if (!nodes || mSeen.load())
-        {
-            return;
-        }
-
-        for (int i = 0; i < nodes->size(); ++i)
-        {
-            MegaNode* const n = nodes->get(i);
-            if (n->getHandle() != mWatched || !n->hasChanged(MegaNode::CHANGE_TYPE_REMOVED))
-            {
-                continue;
-            }
-
-            const std::unique_ptr<MegaPinnedItemList> items{mApi->getPinnedItems()};
-            if (!items)
-            {
-                // A node update does not touch the attribute, so the list must be known here.
-                mKnown = false;
-                mSeen = true;
-                return;
-            }
-
-            const MegaPinnedItem* const item = findPinnedItem(*items, mWatched);
-            mStillPinned = item != nullptr;
-            mAccessible = item && item->isAccessible();
-            mSeen = true;
-            return;
-        }
-    }
-
-    bool seen() const
-    {
-        return mSeen.load();
-    }
-
-    bool known() const
-    {
-        return mKnown;
-    }
-
-    bool stillPinned() const
-    {
-        return mStillPinned;
-    }
-
-    bool accessible() const
-    {
-        return mAccessible;
-    }
-
-private:
-    MegaApi* mApi;
-    MegaHandle mWatched;
-    std::atomic<bool> mSeen{false};
-    bool mKnown{true};
-    bool mStillPinned{false};
-    bool mAccessible{true};
-};
-
-} // namespace
-
 /**
- * @brief SdkTestUserAttribute.PinnedItemNotAccessibleWhileNodeIsBeingRemoved
+ * @brief SdkTestUserAttribute.PinnedItemsReadWaitsForTheValue
  *
- * An app that refreshes on onNodesUpdate reads the pinned items while a deletion is being
- * reported, and the node is still in the tree at that point, so a plain nodeByHandle() check would
- * call it accessible.
+ * Losing a versioned write expires the cached attribute, which is the one state in which there is
+ * nothing in memory to answer a read with. A read must wait for the refreshed value rather than
+ * report that the list is unknown, so a single call answers with the list that won.
+ *
+ * Withholding action packets is the only way to make a session's version go stale on purpose. It
+ * is done here for the same reason as in SdkTestUserAttribute.PinnedItemsConcurrentChange, and
+ * the refetch this test depends on is a plain read, which completes while they are paused.
+ *
+ * Losing the write queues a refetch of its own, which would answer the read from memory and leave
+ * the waiting untested. Where the test hooks are compiled in, that refetch is failed so that the
+ * attribute is still expired when the read runs, which is the state that forces the read to go to
+ * the API. Without the hooks the read is still asserted to report the value that won, whichever
+ * way it obtained it.
  */
-TEST_F(SdkTestUserAttribute, PinnedItemNotAccessibleWhileNodeIsBeingRemoved)
+TEST_F(SdkTestUserAttribute, PinnedItemsReadWaitsForTheValue)
 {
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    ASSERT_NO_FATAL_FAILURE(loginSameAccountsForTest(0)); // megaApi[1]: same account, 2nd session
+    ASSERT_GE(megaApi.size(), 2u);
 
-    MegaApi* const api = megaApi[0].get();
-    ASSERT_EQ(clearPinnedItems(api), API_OK) << "Failed to clear the pinned items to begin with";
+    MegaApi* const winner = megaApi[0].get();
+    MegaApi* const loser = megaApi[1].get();
+
+    ASSERT_EQ(clearPinnedItems(winner), API_OK) << "Failed to clear the pinned items to begin with";
     const auto cleanup = makeScopedDestructor(
-        [api]()
+        [winner]()
         {
-            clearPinnedItems(api);
+            clearPinnedItems(winner);
         });
 
-    const std::unique_ptr<MegaNode> cloud{api->getRootNode()};
+    const std::unique_ptr<MegaNode> cloud{winner->getRootNode()};
     ASSERT_THAT(cloud, testing::NotNull());
-    const MegaHandle folder = createFolder(0, "pinned_removal_window", cloud.get());
-    ASSERT_NE(folder, UNDEF);
-
-    ASSERT_EQ(pinNode(api, folder), API_OK);
-
-    PinnedItemWhenNodeRemoved watcher{api, folder};
-    api->addGlobalListener(&watcher);
-    const auto removeListener = makeScopedDestructor(
-        [api, &watcher]()
+    const MegaHandle rootHandle = createFolder(0, "pinned_async_wait_test", cloud.get());
+    ASSERT_NE(rootHandle, UNDEF);
+    const auto removeFolder = makeScopedDestructor(
+        [this, winner, rootHandle]()
         {
-            api->removeGlobalListener(&watcher);
+            doDeleteNode(0, std::unique_ptr<MegaNode>{winner->getNodeByHandle(rootHandle)}.get());
         });
+    const std::unique_ptr<MegaNode> root{winner->getNodeByHandle(rootHandle)};
+    ASSERT_THAT(root, testing::NotNull());
 
-    ASSERT_EQ(doDeleteNode(0, std::unique_ptr<MegaNode>{api->getNodeByHandle(folder)}.get()),
-              API_OK);
+    const MegaHandle shared = createFolder(0, "async_wait_shared", root.get());
+    ASSERT_NE(shared, UNDEF);
+    const MegaHandle byWinner = createFolder(0, "async_wait_by_winner", root.get());
+    ASSERT_NE(byWinner, UNDEF);
+    const MegaHandle byLoser = createFolder(0, "async_wait_by_loser", root.get());
+    ASSERT_NE(byLoser, UNDEF);
 
+    // Both sessions must hold the same version of the attribute before the race.
+    ASSERT_EQ(pinNode(winner, shared), API_OK);
     ASSERT_TRUE(WaitFor(
-        [&watcher]()
+        [loser, shared]()
         {
-            return watcher.seen();
+            return pinnedItemHandles(loser) == std::vector<MegaHandle>{shared};
         },
         maxTimeout * 1000))
-        << "the removal of the pinned node was never reported";
+        << "the second session never caught up, so there is no shared version to race from";
 
-    EXPECT_TRUE(watcher.known()) << "a node update must not make the pinned items unknown";
-    EXPECT_TRUE(watcher.stillPinned()) << "removing the node must not remove the record";
-    EXPECT_FALSE(watcher.accessible())
-        << "a node already marked as removed must not be reported as accessible";
+    loser->pauseActionPackets();
+    const auto resume = makeScopedDestructor(
+        [loser]()
+        {
+            loser->resumeActionPackets();
+        });
+
+    ASSERT_EQ(pinNode(winner, byWinner), API_OK);
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // Fail the refetch that losing the write issues, so that the attribute is still expired when
+    // the read below runs. The predicate is switched off rather than the injector destroyed: it
+    // runs on the thread that posts requests, and tearing it down from here would race with it.
+    std::atomic_bool blockRefetch{true};
+    const sdk_test::ScopedApiErrorInjector refetchFails{
+        API_EACCESS,
+        [&blockRefetch](const std::string& command)
+        {
+            return blockRefetch.load() && sdk_test::commandStringArg(command, "a") == "uga" &&
+                   sdk_test::commandStringArg(command, "ua") == "*!pin";
+        }};
+#endif
+
+    ASSERT_EQ(pinNode(loser, byLoser), API_EEXPIRED)
+        << "the second session was expected to write from a version the API had moved past";
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // The refetch is queued as a command, so the write result arrives before it reaches the wire.
+    // Waiting for the injection is what makes the state below certain.
+    ASSERT_TRUE(WaitFor(
+        [&refetchFails]()
+        {
+            return refetchFails.fired();
+        },
+        maxTimeout * 1000))
+        << "the refetch that losing the write issues was never sent";
+    blockRefetch = false;
+#endif
+
+    // The read must return the list that won, and must never report that there is none.
+    // With the hooks, the refetch above failed, so the attribute is still expired and the read
+    // has to fetch the value itself. Without them the refetch may have succeeded already, and
+    // the read is answered from memory.
+    std::unique_ptr<MegaPinnedItemList> items;
+    ASSERT_EQ(readPinnedItems(loser, items), API_OK)
+        << "a read must wait for a value rather than report there is none";
+    ASSERT_THAT(items, testing::NotNull());
+    EXPECT_THAT(pinnedItemHandles(*items), testing::ElementsAre(shared, byWinner));
 }
 
 namespace
 {
 
-// Reads the pinned items from inside the callback and reports whether that read returned exactly
-// the handles expected. That is the acceptance criterion itself:
-// after onUsersUpdate, a single read already sees the change. Counting notifications instead would
-// depend on how many the SDK happens to send, and on nothing else having sent one just before.
-class PinnedItemsOnNotification: public MegaGlobalListener
+// Starts a read from inside onUsersUpdate and reports whether it came back with exactly the
+// handles expected. That is the acceptance criterion itself: a read triggered by the notification
+// sees the change. Counting notifications instead would depend on how many the SDK happens to
+// send, and on nothing else having sent one just before.
+class PinnedItemsOnNotification: public MegaGlobalListener, public MegaRequestListener
 {
 public:
     PinnedItemsOnNotification(MegaApi* api, std::vector<MegaHandle> expected):
@@ -1971,6 +1998,7 @@ public:
     ~PinnedItemsOnNotification() override
     {
         mApi->removeGlobalListener(this);
+        mApi->removeRequestListener(this);
     }
 
     void onUsersUpdate(MegaApi*, MegaUserList* users) override
@@ -1982,17 +2010,28 @@ public:
 
         for (int i = 0; i < users->size(); ++i)
         {
-            if (!users->get(i)->hasChanged(MegaUser::CHANGE_TYPE_PINNED_ITEMS))
+            if (users->get(i)->hasChanged(MegaUser::CHANGE_TYPE_PINNED_ITEMS))
             {
-                continue;
-            }
-
-            const std::unique_ptr<MegaPinnedItemList> items{mApi->getPinnedItems()};
-            if (items && pinnedItemHandles(*items) == mExpected)
-            {
-                mMatched = true;
+                // Waiting here would deadlock: the thread that runs the request is this one.
+                mApi->getPinnedItems(this);
                 return;
             }
+        }
+    }
+
+    void onRequestFinish(MegaApi*, MegaRequest* request, MegaError* e) override
+    {
+        if (request->getType() != MegaRequest::TYPE_GET_ATTR_USER ||
+            request->getParamType() != MegaApi::USER_ATTR_PINNED_ITEMS ||
+            e->getErrorCode() != API_OK)
+        {
+            return;
+        }
+
+        const MegaPinnedItemList* const items = request->getMegaPinnedItemList();
+        if (items && pinnedItemHandles(*items) == mExpected)
+        {
+            mMatched = true;
         }
     }
 
@@ -2166,7 +2205,7 @@ TEST_F(SdkTestSyncPinnedItems, PinFollowsAnOverwriteWithVersioningOff)
 
     int64_t pinnedAt = 0;
     {
-        const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+        const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
         ASSERT_THAT(items, testing::NotNull());
         ASSERT_EQ(items->size(), 1u);
         ASSERT_EQ(items->get(0)->getNodeHandle(), original);
@@ -2198,14 +2237,14 @@ TEST_F(SdkTestSyncPinnedItems, PinFollowsAnOverwriteWithVersioningOff)
     ASSERT_TRUE(sdk_test::waitFor(
         [api, replacement]()
         {
-            const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+            const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
             return items && items->size() == 1 && items->get(0)->getNodeHandle() == replacement;
         },
         COMMON_TIMEOUT,
         std::chrono::seconds(1)))
         << "the pin still names the node the sync moved to the debris";
 
-    const std::unique_ptr<MegaPinnedItemList> items{api->getPinnedItems()};
+    const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
     ASSERT_THAT(items, testing::NotNull());
     ASSERT_EQ(items->size(), 1u);
     const MegaPinnedItem* const item = items->get(0);

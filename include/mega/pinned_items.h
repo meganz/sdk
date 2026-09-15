@@ -176,6 +176,35 @@ enum class PinnedItemsOp : int
 // Validate the handles carried by an operation without consulting the current attribute value.
 error validatePinnedItemsHandles(PinnedItemsOp op, const std::vector<NodeHandle>& handles);
 
+// What normalisePinnedItems() made of a list.
+struct NormalisedPinnedItems
+{
+    std::vector<PinnedItem> items; // resolved, one per file, positions renumbered from 0
+    bool changed = false; // a handle moved forward, or a record was dropped
+};
+
+/**
+ * @brief Point each item at the current version of its file, and report each file once
+ *
+ * The stored and the read side have to agree on this, or a read reports a list that the write
+ * path would not store: two records naming two versions of one file would show the file twice,
+ * and MegaApi::resetPinnedItems rejects a list that repeats a handle. Sharing the rule is what
+ * keeps them from drifting apart.
+ *
+ * A handle that resolves to nothing is kept as it stands, so that a record whose node is gone
+ * still names it, which is what removes the record.
+ *
+ * @param items Items in the order the user chose
+ * @param resolveHandle Returns the current version of the file a handle names, or undef when the
+ * node is absent
+ * @param handleIsTaken Whether something outside this list already stands for that file, and so
+ * wins it. Left out when nothing can.
+ */
+NormalisedPinnedItems
+    normalisePinnedItems(std::vector<PinnedItem> items,
+                         const std::function<NodeHandle(NodeHandle)>& resolveHandle,
+                         const std::function<bool(NodeHandle)>& handleIsTaken = {});
+
 /**
  * @brief Turn the records of *!pin into what the given operation asks for
  *

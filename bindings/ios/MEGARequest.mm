@@ -35,6 +35,7 @@
 #import "MEGACurrency+init.h"
 #import "MEGARecentActionBucket+init.h"
 #import "MEGABackupInfo+init.h"
+#import "MEGAPinnedItemList+init.h"
 #import "MEGAVPNCredentials.h"
 #import "MEGAVPNCredentials+init.h"
 #import "MEGAVPNRegion.h"
@@ -338,6 +339,14 @@ using namespace mega;
     }
 
     return backupInfoMutableArray;
+}
+
+- (nullable MEGAPinnedItemList *)pinnedItemList {
+    if (!self.megaRequest) {
+        return nil;
+    }
+    MegaPinnedItemList *list = self.megaRequest->getMegaPinnedItemList();
+    return list ? [MEGAPinnedItemList.alloc initWithMegaPinnedItemList:list->copy() cMemoryOwn:YES] : nil;
 }
 
 - (nullable MEGASet *)set {

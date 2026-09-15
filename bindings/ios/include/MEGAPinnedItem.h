@@ -77,9 +77,9 @@ NS_ASSUME_NONNULL_BEGIN
  * If an overwrite turns the pinned node into a previous file version, this follows the version
  * chain and returns the current version, which is the node nodeHandle names as well. Either handle
  * identifies the pinned file while the version chain remains in the account. The SDK also tries to
- * store the current handle, asynchronously and without a request of its own, so that the record can
- * survive the removal of the version it was made with; that attempt can fail, and it is skipped
- * when another record already holds the current handle.
+ * store the current handle, so that the record can survive the removal of the version it was made
+ * with; that attempt is made in the background and can fail. Should two records end up naming one
+ * file, they are reported as one item and merged into one record by the next write.
  *
  * It is a snapshot taken when the list was built and does not follow later changes to the node.
  */

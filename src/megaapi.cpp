@@ -1281,6 +1281,11 @@ MegaBackupInfoList* MegaRequest::getMegaBackupInfoList() const
     return nullptr;
 }
 
+MegaPinnedItemList* MegaRequest::getMegaPinnedItemList() const
+{
+    return nullptr;
+}
+
 #ifdef ENABLE_SYNC
 
 MegaSyncStallList* MegaRequest::getMegaSyncStallList() const
@@ -4514,14 +4519,9 @@ void MegaApi::resetPinnedItems(const MegaHandleList* orderedHandles, MegaRequest
     pImpl->resetPinnedItems(orderedHandles, listener);
 }
 
-MegaPinnedItemList* MegaApi::getPinnedItems()
+void MegaApi::getPinnedItems(MegaRequestListener* listener)
 {
-    return pImpl->getPinnedItems();
-}
-
-int MegaApi::getMaxPinnedItems()
-{
-    return MegaApiImpl::getMaxPinnedItems();
+    pImpl->getPinnedItems(listener);
 }
 
 MegaPinnedItem::MegaPinnedItem() {}

@@ -3434,14 +3434,16 @@ using namespace mega;
     }
 }
 
-- (MEGAPinnedItemList *)pinnedItems {
-    if (self.megaApi == nil) return nil;
-    MegaPinnedItemList *list = self.megaApi->getPinnedItems();
-    return list ? [[MEGAPinnedItemList alloc] initWithMegaPinnedItemList:list cMemoryOwn:YES] : nil;
+- (void)pinnedItemsWithDelegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->getPinnedItems([self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
 }
 
-+ (NSInteger)maxPinnedItems {
-    return MegaApi::getMaxPinnedItems();
+- (void)pinnedItems {
+    if (self.megaApi != nil) {
+        self.megaApi->getPinnedItems(nil);
+    }
 }
 
 - (BOOL)processMEGANodeTree:(MEGANode *)node recursive:(BOOL)recursive delegate:(id<MEGATreeProcessorDelegate>)delegate {
