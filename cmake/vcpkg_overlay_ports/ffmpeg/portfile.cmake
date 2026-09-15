@@ -1,3 +1,9 @@
+# This overlay port is a verbatim copy of the upstream vcpkg ffmpeg port (8.1.2#3, vcpkg baseline
+# 9e593bb18ea69cc5095e012465dcd675a822ed0d) plus one extra patch (0060) that works around a bug in
+# the MSVC v142 toolset (cl 19.29): the global optimizer needs exponential time and memory when
+# compiling codec4_gen_tiles() in libavcodec/sanm.c and fails with fatal error C1002.
+# Once every CI agent builds with the v143 toolset this overlay port can be removed.
+
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO ffmpeg/ffmpeg
@@ -19,6 +25,7 @@ vcpkg_from_github(
         0048-backport-23039.patch
         0049-fix-twolame-pkgconfig.patch
         0050-fix-test-ld-absolute-lib-paths.patch
+        0060-fix-msvc-v142-c1002-sanm-codec4.patch # Workaround for MSVC v142 (cl 19.29) C1002 in sanm.c. Remove with the overlay once CI is on v143.
 )
 
 if(SOURCE_PATH MATCHES " ")
