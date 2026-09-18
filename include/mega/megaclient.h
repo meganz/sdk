@@ -32,6 +32,7 @@
 #include "http.h"
 #include "json.h"
 #include "mediafileattribute.h"
+#include "mega/feature_toggle.h"
 #include "name_collision.h"
 #include "nodemanager.h"
 #include "pendingcontactrequest.h"
@@ -1972,6 +1973,9 @@ public:
     // if logged into writable folder
     bool loggedIntoWritableFolder() const;
 
+    // false for folder links or when FEATURE_USER_ALERT is off
+    bool userAlertsEnabled() const;
+
     // start receiving external drive [dis]connect notifications
     bool startDriveMonitor();
 
@@ -2318,6 +2322,8 @@ public:
     // Device-wide preferences store (persistent connections today, more client
     // preferences can migrate here later without growing MegaClient).
     std::unique_ptr<ClientPrefsStore> mClientPrefsStore;
+
+    FeatureToggle mFeatureToggle;
 
     // DbTable iface to handle "statecache" for logged in user (implemented at SqliteAccountState object)
     unique_ptr<DbTable> sctable;

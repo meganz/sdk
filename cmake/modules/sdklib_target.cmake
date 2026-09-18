@@ -54,6 +54,7 @@ set(SDKLIB_HEADERS
     include/mega/raid.h
     include/mega/raidproxy.h
     include/mega/logging.h
+    include/mega/feature_toggle.h
     include/mega/file.h
     include/mega/sync.h
     include/mega/syncfilter.h
@@ -122,6 +123,7 @@ set(SDKLIB_SOURCES
     src/command.cpp
     src/commands.cpp
     src/db.cpp
+    src/feature_toggle.cpp
     src/file.cpp
     src/fileattributefetch.cpp
     src/filefingerprint.cpp

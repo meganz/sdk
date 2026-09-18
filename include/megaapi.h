@@ -12351,6 +12351,35 @@ class MegaApi
         };
 
         /**
+         * @brief SDK features that can be turned on or off with
+         * MegaApi::setFeatureToggleEnabled.
+         */
+        enum
+        {
+            /**
+             * Delivery of user alerts (MegaUserAlert), including the historic alert catch-up
+             * request sent after login. Enabled by default.
+             *
+             * It may be changed at any time and is NOT reset by logout. While it is off, no
+             * MegaGlobalListener::onUserAlertsUpdate is fired, and the alerts held in memory and
+             * cached on this device are discarded; the removal from the local cache is persisted
+             * with the next local state commit. The discard happens asynchronously: if the
+             * feature is re-enabled before it takes effect, nothing is discarded and a pending
+             * catch-up still runs.
+             *
+             * The historic alert catch-up only runs if this feature is enabled when
+             * MegaApi::fetchNodes completes. Enabling it after that point, including after it was
+             * disabled mid-session, never runs the catch-up: only alerts generated afterwards are
+             * delivered, although a change still being processed when it is re-enabled (e.g. a
+             * node removed from a shared folder) may produce one. To receive the alert history,
+             * enable it before calling MegaApi::fetchNodes. A resumed session restores its history
+             * from the local cache instead, unless it was discarded while this feature was
+             * disabled.
+             */
+            FEATURE_USER_ALERT = 0,
+        };
+
+        /**
          * @enum ActionType
          * @brief Enumeration representing different types of trigger actions for surveys.
          *
@@ -14197,16 +14226,17 @@ class MegaApi
         void setPSA(int id, MegaRequestListener *listener = NULL);
 
         /**
-        * @brief Command to acknowledge user alerts.
-        *
-        * Other clients will be notified that alerts to this point have been seen.
-        *
-        * The associated request type with this request is MegaRequest::TYPE_USERALERT_ACKNOWLEDGE.
-        *
-        * @param listener MegaRequestListener to track this request
-        *
-        * @see MegaApi::getUserAlerts
-        */
+         * @brief Command to acknowledge user alerts.
+         *
+         * Other clients will be notified that alerts to this point have been seen.
+         * While MegaApi::FEATURE_USER_ALERT is disabled this does nothing and finishes with API_OK.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_USERALERT_ACKNOWLEDGE.
+         *
+         * @param listener MegaRequestListener to track this request
+         *
+         * @see MegaApi::getUserAlerts
+         */
         void acknowledgeUserAlerts(MegaRequestListener *listener = NULL);
 
         /**
@@ -14425,6 +14455,44 @@ class MegaApi
          * @param listener MegaRequestListener to track this request
          */
         void resetCredentials(MegaUser *user, MegaRequestListener *listener = NULL);
+
+        /**
+         * @brief Enable or disable an SDK feature
+         *
+         * Feature toggles are per MegaApi instance and are not persisted between runs of the
+         * app, so this must be called again on every start.
+         *
+         * Features may be changed at any time. The setting is not reset by MegaApi::logout,
+         * so it stays in effect for every session.
+         *
+         * @param feature Feature to change. Valid values are:
+         * - MegaApi::FEATURE_USER_ALERT
+         *
+         * @param enabled True to enable the feature, false to disable it
+         *
+         * @return
+         * - MegaError::API_OK if the feature was changed
+         * - MegaError::API_EARGS if \c feature is not a valid feature
+         */
+        int setFeatureToggleEnabled(int feature, bool enabled);
+
+        /**
+         * @brief Check whether an SDK feature is enabled
+         *
+         * This reports the value configured with MegaApi::setFeatureToggleEnabled, which is
+         * not necessarily the behaviour in effect: a feature may additionally be unavailable
+         * for the current session. MegaApi::FEATURE_USER_ALERT, for instance, reports as
+         * enabled while logged into a folder link, but user alerts are never generated there.
+         *
+         * This may be called at any time.
+         *
+         * @param feature Feature to query. Valid values are:
+         * - MegaApi::FEATURE_USER_ALERT
+         *
+         * @return True if the feature is enabled. False if it is disabled, or if \c feature
+         * is not a valid feature.
+         */
+        bool isFeatureToggleEnabled(int feature);
 
         /**
          * @brief Set the active log level
@@ -20620,18 +20688,19 @@ class MegaApi
         MegaUser* getContact(const char *user);
 
         /**
-        * @brief Get all MegaUserAlerts for the logged in user
-        *
-        * You take the ownership of the returned value
-        *
-        * @return List of MegaUserAlert objects
-        */
+         * @brief Get all MegaUserAlerts for the logged in user
+         *
+         * You take the ownership of the returned value
+         *
+         * @return List of MegaUserAlert objects, empty while MegaApi::FEATURE_USER_ALERT is
+         * disabled
+         */
         MegaUserAlertList* getUserAlerts();
 
         /**
          * @brief Get the number of unread user alerts for the logged in user
          *
-         * @return Number of unread user alerts
+         * @return Number of unread user alerts, 0 while MegaApi::FEATURE_USER_ALERT is disabled
          */
         int getNumUnreadUserAlerts();
 

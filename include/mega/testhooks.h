@@ -745,6 +745,8 @@ namespace mega {
         std::function<bool(std::uint32_t /*fileno*/, std::string& /*payload*/)>
             onWsUploadCorruptToken;
         std::function<void(int /*tag*/)> onUploadPutnodesStarted;
+        std::function<void(MegaClient* /*client*/, std::uint64_t /*apType nameid*/)>
+            onActionPacketProcessed;
         // B9 regression hooks. Read/written only from the pool worker thread + test
         // thread; assignment to either field must go through globalMegaTestHooks like
         // every other hook. Returning true from onWsConnForceCloseNow requests that the
@@ -971,6 +973,7 @@ namespace mega {
             onWsUploadFailureDetached = std::move(other.onWsUploadFailureDetached);
             onWsUploadCorruptToken = std::move(other.onWsUploadCorruptToken);
             onUploadPutnodesStarted = std::move(other.onUploadPutnodesStarted);
+            onActionPacketProcessed = std::move(other.onActionPacketProcessed);
             onWsConnForceCloseNow = std::move(other.onWsConnForceCloseNow);
             onWsPoolReconnectAttempt = std::move(other.onWsPoolReconnectAttempt);
             onWsAckStallForceReconnect = std::move(other.onWsAckStallForceReconnect);
@@ -1765,6 +1768,19 @@ namespace mega {
                 _fn((WASOWNED)); \
         } \
         while (0)
+
+#define DEBUG_TEST_HOOK_ACTION_PACKET_PROCESSED(CLIENT, NAME) \
+        do \
+        { \
+            std::function<void(MegaClient*, std::uint64_t)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onActionPacketProcessed; \
+            } \
+            if (_fn) \
+                _fn((CLIENT), (NAME)); \
+        } \
+        while (0)
 #else
     #define DEBUG_TEST_HOOK_HTTPREQ_POST(x)
     #define DEBUG_TEST_HOOK_RAIDBUFFERMANAGER_SETISRAID(x)
@@ -1828,6 +1844,7 @@ namespace mega {
 #define DEBUG_TEST_HOOK_PARTIAL_DOWNLOAD(H, L, O)
 #define DEBUG_TEST_HOOK_TCP_SERVER_SIMULATE_ACCEPT_FAILURE(OUT_FAIL)
 #define DEBUG_TEST_HOOK_TCP_SERVER_CONNECTION_CLOSED(WASOWNED)
+#define DEBUG_TEST_HOOK_ACTION_PACKET_PROCESSED(CLIENT, NAME)
 #endif
 
 } // namespace

@@ -31,6 +31,7 @@
 #include "mega/canceller.h"
 #include "mega/common/node_key_data.h"
 #include "mega/common/utility.h"
+#include "mega/feature_toggle.h"
 #include "mega/file_service/file.h"
 #include "mega/file_service/file_callbacks.h"
 #include "mega/file_service/file_id.h"
@@ -7638,6 +7639,41 @@ void MegaApiImpl::resetCredentials(MegaUser *user, MegaRequestListener *listener
     waiter->notify();
 }
 
+// MegaApi's public feature constants and mega::MegaFeature are two independent enumerations,
+// and set/isFeatureToggleEnabled cast straight between them. Every new feature needs its own
+// line here, otherwise a mismatched value silently toggles the wrong feature.
+static_assert(static_cast<int>(MegaApi::FEATURE_USER_ALERT) ==
+                  static_cast<int>(MegaFeature::FEATURE_USER_ALERT),
+              "Mega feature enum must match");
+
+int MegaApiImpl::setFeatureToggleEnabled(int feature, bool enabled)
+{
+    const auto f = static_cast<MegaFeature>(feature);
+    if (!FeatureToggle::isValid(f))
+    {
+        return API_EARGS;
+    }
+
+    SdkMutexGuard g(sdkMutex);
+    client->mFeatureToggle.setEnabled(f, enabled);
+    waiter->notify();
+
+    return API_OK;
+}
+
+bool MegaApiImpl::isFeatureToggleEnabled(int feature)
+{
+    const auto f = static_cast<MegaFeature>(feature);
+    if (!FeatureToggle::isValid(f))
+    {
+        LOG_warn << "Invalid feature for isFeatureToggleEnabled: " << feature
+                 << ". Reported as disabled.";
+        return false;
+    }
+
+    return client->mFeatureToggle.isEnabled(f);
+}
+
 void MegaApiImpl::setLogExtraForModules(bool networking, [[maybe_unused]] bool syncs)
 {
     g_netLoggingOn = networking;
@@ -12714,6 +12750,11 @@ MegaUserAlertList* MegaApiImpl::getUserAlerts()
 {
     SdkMutexGuard g(sdkMutex);
 
+    if (!client->userAlertsEnabled())
+    {
+        return new MegaUserAlertListPrivate(nullptr, 0, client);
+    }
+
     vector<UserAlert::Base*> v;
     v.reserve(client->useralerts.alerts.size());
     for (UserAlerts::Alerts::iterator it = client->useralerts.alerts.begin(); it != client->useralerts.alerts.end(); ++it)
@@ -12730,6 +12771,10 @@ int MegaApiImpl::getNumUnreadUserAlerts()
 {
     int result = 0;
     SdkMutexGuard g(sdkMutex);
+    if (!client->userAlertsEnabled())
+    {
+        return 0;
+    }
     for (UserAlerts::Alerts::iterator it = client->useralerts.alerts.begin(); it != client->useralerts.alerts.end(); ++it)
     {
         if (!(*it)->removed() && !(*it)->seen())
@@ -15698,11 +15743,19 @@ void MegaApiImpl::users_updated(User** u, int count)
 
 void MegaApiImpl::useralerts_updated(UserAlert::Base** b, int count)
 {
-    if (count)
+    if (!client->userAlertsEnabled())
     {
-        MegaUserAlertList *userAlertList = b ? new MegaUserAlertListPrivate(b, count, client) : NULL;
-        fireOnUserAlertsUpdate(userAlertList);
-        delete userAlertList;
+        LOG_debug << "User alerts disabled, discarding useralerts_updated";
+    }
+    else
+    {
+        if (count)
+        {
+            MegaUserAlertList* userAlertList =
+                b ? new MegaUserAlertListPrivate(b, count, client) : NULL;
+            fireOnUserAlertsUpdate(userAlertList);
+            delete userAlertList;
+        }
     }
 }
 
@@ -27380,11 +27433,17 @@ void MegaApiImpl::acknowledgeUserAlerts(MegaRequestListener* listener)
 {
     MegaRequestPrivate* request = new MegaRequestPrivate(MegaRequest::TYPE_USERALERT_ACKNOWLEDGE, listener);
 
-    request->performRequest = [this]()
+    request->performRequest = [this, request]()
+    {
+        if (!client->userAlertsEnabled())
         {
-            client->acknowledgeuseralerts();
+            fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_OK));
             return API_OK;
-        };
+        }
+
+        client->acknowledgeuseralerts();
+        return API_OK;
+    };
 
     requestQueue.push(request);
     waiter->notify();

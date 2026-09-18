@@ -25,6 +25,7 @@ target_sources(test_unit
     CurlHttpIoConfig_test.cpp
     cxx20_features_test.cpp
     ExecTimers_test.cpp
+    FeatureToggle_test.cpp
     FileFingerprint_test.cpp
     FileFingerprint_CRC_test.cpp
     File_test.cpp

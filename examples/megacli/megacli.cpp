@@ -859,13 +859,20 @@ void printAlert(UserAlert::Base& b)
 
 void DemoApp::useralerts_updated(UserAlert::Base** b, int count)
 {
-    if (b && notifyAlerts)
+    if (!client->userAlertsEnabled())
     {
-        for (int i = 0; i < count; ++i)
+        LOG_debug << "User alerts disabled, discarding useralerts_updated";
+    }
+    else
+    {
+        if (b && notifyAlerts)
         {
-            if (!b[i]->seen())
+            for (int i = 0; i < count; ++i)
             {
-                printAlert(*b[i]);
+                if (!b[i]->seen())
+                {
+                    printAlert(*b[i]);
+                }
             }
         }
     }

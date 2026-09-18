@@ -120,6 +120,34 @@ private:
     ScopedHttpReqPostHook mHook;
 };
 
+/**
+ * @class ScopedSc50Counter
+ * @brief Counts the sc50 user-alert catch-up requests one client posts, for as long as it lives.
+ *
+ * The hook is global, so the client is told apart by the logging name its MegaApi was given
+ * (MegaApi::setLoggingName), which prefixes the log name of every request that client sends.
+ */
+class ScopedSc50Counter
+{
+public:
+    explicit ScopedSc50Counter(const std::string& loggingName);
+
+    int count() const
+    {
+        return mCount.load();
+    }
+
+private:
+    bool record(::mega::HttpReq* req);
+
+    const std::string mLogNamePrefix;
+    std::atomic<int> mCount{0};
+
+    // Declared last so the hook, which holds a pointer to this object, is uninstalled before the
+    // members it uses are destroyed.
+    ScopedHttpReqPostHook mHook;
+};
+
 } // namespace sdk_test
 
 #endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED

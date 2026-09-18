@@ -669,6 +669,8 @@ public:
     // the API notified us another client updated the last acknowleged
     void onAcknowledgeReceived();
 
+    void discardAll();
+
     // re-init eg. on logout
     void clear();
 

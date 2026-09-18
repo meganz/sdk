@@ -2259,6 +2259,16 @@ void MegaApi::resetCredentials(MegaUser *user, MegaRequestListener *listener)
     pImpl->resetCredentials(user, listener);
 }
 
+int MegaApi::setFeatureToggleEnabled(int feature, bool enabled)
+{
+    return pImpl->setFeatureToggleEnabled(feature, enabled);
+}
+
+bool MegaApi::isFeatureToggleEnabled(int feature)
+{
+    return pImpl->isFeatureToggleEnabled(feature);
+}
+
 void MegaApi::setLogLevel(int logLevel)
 {
     MegaApiImpl::setLogLevel(logLevel);
