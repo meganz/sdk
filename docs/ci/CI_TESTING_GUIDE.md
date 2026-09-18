@@ -117,11 +117,11 @@ uses a separate build dir with the flag ON.
 
 ## What does TSAN actually cover today?
 
-The `--tsan` stage runs a narrow **WS-upload surface filter** — the 8
+The `--tsan` stage runs a narrow **WS-upload surface filter** — the 12
 cells named by `TSAN_SURFACE_FILTER` in the MR Jenkinsfiles, covering the
 WS pool / worker threads / session URL fallback / overquota + quota-hold
-signalling / watchdog recovery state machine. The live Jenkinsfiles are
-the source of truth (`jenkinsfile/Jenkinsfile_MR_macOS_cmake`; the
+signalling / watchdog recovery / logout and quit teardown state machines.
+The live Jenkinsfiles are the source of truth (`jenkinsfile/Jenkinsfile_MR_macOS_cmake`; the
 portable copy in
 `docs/methodology/portable_template/Jenkinsfile_snippets.md` must stay in
 sync):
@@ -136,6 +136,10 @@ sync):
 | `SdkWsUploadTest.TailCompletionWatchdogRecoversDroppedCompletion` | Tail-completion watchdog recovery of a lost completion frame |
 | `SdkWsUploadTest.QuotaCrossPoolHoldDoesNotBlockOtherPool` | Cross-pool quota holds |
 | `SdkWsUploadTest.QuotaAccountRedOverquotaCoexistsWithPredictiveHolds` | Account-red overquota alongside predictive holds |
+| `SdkWsUploadTest.LocallogoutCancelsBlackholedHandshake` | Stop-aware handshake at logout (SDK-6476) |
+| `SdkWsUploadTest.LeakedEngineOutlivesCurlGlobalCleanup` | Leaked engine (file-read park) vs `curl_global_cleanup()` (SDK-6515) |
+| `SdkWsUploadTest.QuitWithSendParkedWorkerTwoApis` | Two-MegaApi quit with a send-parked worker (SDK-6515) |
+| `SdkWsUploadTest.LocallogoutThenQuitWithSendParkedWorker` | Logout-then-quit with a send-parked worker (SDK-6515) |
 
 `SdkWsUploadTest.B9ClosedThrottleReconnectPacing` is no longer in the
 filter; run it as a standalone HR43 timing cell instead

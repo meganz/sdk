@@ -44,7 +44,7 @@ Recommended TSAN_OPTIONS (matches the Jenkinsfile lines ~420):
 ## Surface filter vs full sweep
 
 The full TSAN sweep is expensive. For per-commit gates, use the
-9-cell **WS-upload surface filter** (matches the Jenkinsfile
+12-cell **WS-upload surface filter** (matches the Jenkinsfile
 `TSAN_SURFACE_FILTER` — the single source of truth; this list mirrors it):
 
 ```
@@ -57,12 +57,16 @@ SdkWsUploadTest.TailCompletionWatchdogRecoversDroppedCompletion # S11 watchdog (
 SdkWsUploadTest.QuotaCrossPoolHoldDoesNotBlockOtherPool      # SDK-6298 T3 (quota x engine)
 SdkWsUploadTest.QuotaAccountRedOverquotaCoexistsWithPredictiveHolds # SDK-6298 T14 (quota x legacy OQ)
 SdkWsUploadTest.LocallogoutCancelsBlackholedHandshake         # SDK-6476 stop-aware handshake at logout
+SdkWsUploadTest.LeakedEngineOutlivesCurlGlobalCleanup        # SDK-6515 leaked engine vs curl_global_cleanup at logout
+SdkWsUploadTest.QuitWithSendParkedWorkerTwoApis              # SDK-6515 two-MegaApi quit, send-parked worker
+SdkWsUploadTest.LocallogoutThenQuitWithSendParkedWorker      # SDK-6515 logout then quit, send-parked worker
 ```
 
 This is the minimum surface that exercises the WS pool + worker thread
 + session URL fallback + watchdog + quota-hold paths where new races
 would land. (History: 4-cell through S11; S12 added the watchdog pair;
-SDK-6298 added the two quota cells.)
+SDK-6298 added the two quota cells; SDK-6476 the stop-aware handshake cell; SDK-6515 the leaked-engine cell and the two
+send-parked quit cells.)
 
 For final session sweeps, extend with the full `SdkWsUploadTest.*`
 suite at lower n.
@@ -121,17 +125,22 @@ input. Lines unique to one input are flagged.
 
 ## Coverage today vs expansion ideas
 
-**What the surface filter actually exercises today.** The 8 cells of
+**What the surface filter actually exercises today.** The 12 cells of
 `TSAN_SURFACE_FILTER` (`ActivePoolUsesParallelConnections`,
 `InvalidPinnedSessionFallsBackToFreshSession`, `OverquotaDuringTransfer`,
 `RepeatedPauseResumeMixedPools`, `AckStallForceReconnectsHungConnection`,
 `TailCompletionWatchdogRecoversDroppedCompletion`,
 `QuotaCrossPoolHoldDoesNotBlockOtherPool`,
-`QuotaAccountRedOverquotaCoexistsWithPredictiveHolds`; the live MR
+`QuotaAccountRedOverquotaCoexistsWithPredictiveHolds`,
+`LocallogoutCancelsBlackholedHandshake`,
+`LeakedEngineOutlivesCurlGlobalCleanup`,
+`QuitWithSendParkedWorkerTwoApis`,
+`LocallogoutThenQuitWithSendParkedWorker`; the live MR
 Jenkinsfiles are the source of truth) together cover the WS pool lifecycle,
 worker thread spin-up/tear-down, session URL fallback, pause/resume rotation,
-the ack-stall and tail-completion watchdogs, and overquota / quota-hold
-signalling — i.e. the WS **upload** state machine. `B9ClosedThrottleReconnectPacing`
+the ack-stall and tail-completion watchdogs, overquota / quota-hold
+signalling, and the locallogout quiesce/leak and quit paths (SDK-6476,
+SDK-6515) — i.e. the WS **upload** state machine. `B9ClosedThrottleReconnectPacing`
 is no longer in the filter (standalone HR43 timing cell). They do NOT exercise:
 
 - Downloads (any code path through `DirectReadSlot` / `MegaFileGet`).
