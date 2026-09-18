@@ -276,15 +276,22 @@ public:
     // SDK-6515: pin libcurl's process-global state so no ~CurlHttpIO ever calls
     // curl_global_cleanup() again. Call it before abandoning anything that still owns a live
     // CURL* handle: the WS upload engine leaked at locallogout keeps an orphaned worker that
-    // runs curl_easy_cleanup() when it unblocks (and may be parked inside curl_ws_send/recv or
-    // the handshake's curl_easy_perform meanwhile), while curl_global_cleanup() tears the TLS
+    // runs curl_easy_cleanup() when it unblocks, while curl_global_cleanup() tears the TLS
     // backend down under it - on Schannel it frees secur32 and NULLs Curl_pSecFn, and on
-    // Windows it also calls WSACleanup(). Sticky and idempotent; acquires curlMutex, which a
-    // concurrent CurlHttpIO ctor holds across curl_global_init(). It pins process-global state
-    // only: curlsh is still freed by ~CurlHttpIO, which is safe because wsHandshake() detaches
-    // CURLOPT_SHARE from every handle it hands to a worker, and a worker still inside the
-    // handshake's curl_easy_perform keeps the share busy (curl_share_cleanup then returns
-    // CURLSHE_IN_USE and leaks it instead of freeing it).
+    // Windows it also calls WSACleanup(). The leaked manager thread keeps pumping its own
+    // CURLM as well. (curl_ws_send/recv are non-blocking here; the only blocking libcurl call
+    // on a worker is the handshake's curl_easy_perform, which SDK-6476 cancels within ~1 s.)
+    // Sticky and idempotent; acquires curlMutex, which a concurrent CurlHttpIO ctor holds
+    // across curl_global_init(). It pins process-global state only: curlsh is still freed by
+    // ~CurlHttpIO. The orphan's existing handle is safe because wsHandshake() detaches
+    // CURLOPT_SHARE from every handle it hands to a worker, and libcurl never frees a share
+    // while any easy handle still has it attached (share->dirty > 0 makes curl_share_cleanup()
+    // return CURLSHE_IN_USE and leave it allocated; ~CurlHttpIO logs that case). What keeps a
+    // leaked worker from attaching a NEW handle to the freed share is not this pin but the stop
+    // checks at the top of WsConn::connectWS() (client.wsEngine() is null once the engine is
+    // released, and the pool is stopping), which it reaches through a MegaClient& that may
+    // itself be destroyed by then: that residual belongs to the leaked-engine lifecycle
+    // follow-up, not to SDK-6515.
     static void keepGlobalStateAlive();
 
 #ifdef WIN32

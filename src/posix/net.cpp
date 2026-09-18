@@ -600,7 +600,15 @@ CurlHttpIO::~CurlHttpIO()
     curl_multi_cleanup(curlm[API]);
     curl_multi_cleanup(curlm[GET]);
     curl_multi_cleanup(curlm[PUT]);
-    curl_share_cleanup(curlsh);
+    // SDK-6515: CURLSHE_IN_USE means an easy handle still has CURLOPT_SHARE attached (an
+    // in-flight WS handshake, or a request handle that outlived the multi cleanup above) and
+    // libcurl has left the share allocated; any other non-OK code is a bad share handle. Log it
+    // instead of losing the only trace of that.
+    if (const CURLSHcode shareRc = curl_share_cleanup(curlsh); shareRc != CURLSHE_OK)
+    {
+        LOG_warn << "CurlHttpIO: curl_share_cleanup() returned " << shareRc << " ("
+                 << curl_share_strerror(shareRc) << "): the share handle was not freed";
+    }
 
     closecurlevents(API);
     closecurlevents(GET);
