@@ -220,17 +220,24 @@ InodeDB::Queries::Queries(Database& database):
 InodeRef InodeDB::add(InodePtr (InodeDB::*build)(const NodeInfo&), const NodeInfo& info)
 {
     // Convenience.
-    auto id = InodeID::from(info.mHandle);
     auto handle = info.mHandle;
 
     // Sanity.
     assert(build);
     assert(!handle.isUndef());
     assert(!mByHandle.count(handle));
-    assert(!mByID.count(id));
 
     // Instantiate a new inode.
     auto ptr = (this->*build)(info);
+
+    // Which ID was the inode assigned?
+    //
+    // Usually the ID is derived from the node's handle but a file that
+    // was created locally and later uploaded retains its synthetic ID.
+    auto id = ptr->id();
+
+    // Sanity.
+    assert(!mByID.count(id));
 
     // Add the inode to the index.
     auto h = mByHandle.emplace(handle, ptr.get()).first;
@@ -259,6 +266,25 @@ InodeRef InodeDB::add(const NodeInfo& info, [[maybe_unused]] const AnyLockSet& l
     // Actually instantiating a directory.
     if (info.mIsDirectory)
         build = &InodeDB::buildDirectory;
+
+    // Instantiating a file.
+    else
+    {
+        // Which file is associated with this node?
+        //
+        // A file created locally and later uploaded retains its synthetic
+        // ID and its state is recorded in the inode database. Load it from
+        // there so the file keeps the same ID however it's reached.
+        auto id = map(info.mHandle);
+
+        // File was created locally.
+        if (synthetic(id))
+        {
+            // Try and load the file from the inode database.
+            if (auto ref = get(fileService(), id, locks))
+                return ref;
+        }
+    }
 
     // Instantiate new inode and add it to the index.
     auto ref = const_cast<InodeDB&>(*this).add(build, info);
@@ -301,8 +327,11 @@ InodePtr InodeDB::buildDirectory(const NodeInfo& info)
 
 InodePtr InodeDB::buildFile(const NodeInfo& nodeInfo)
 {
-    // Convenience.
-    auto id = InodeID::from(nodeInfo.mHandle);
+    // Which file is associated with this node?
+    //
+    // Usually the ID is derived from the node's handle but a file that
+    // was created locally and later uploaded retains its synthetic ID.
+    auto id = map(nodeInfo.mHandle);
 
     // Try and retrieve this file's local information.
     auto fileInfo = fileService().info(id);
@@ -312,6 +341,9 @@ InodePtr InodeDB::buildFile(const NodeInfo& nodeInfo)
         throw FUSEErrorF("Couldn't retrieve file information: %s: %s",
                          toString(id).c_str(),
                          toString(fileInfo.error()));
+
+    // Sanity: The File Service should agree on the file's identity.
+    assert(fileInfo->id() == id);
 
     // Return a new inode to our caller.
     return std::make_unique<FileInode>(*fileInfo, id, nodeInfo, *this);
