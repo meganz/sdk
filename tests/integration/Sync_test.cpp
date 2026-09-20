@@ -18844,6 +18844,317 @@ TEST_F(SyncTest, RemovedJustAsPutNodesSent)
     ASSERT_TRUE(client->confirmModel_mainthread(model.root.get(), id));
 }
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+// Takes the work the sync thread queues for the client thread and holds it, so a test can let the
+// cloud change underneath it before handing it back. Parking it in the queue instead starves the
+// client: MegaClient::preparewait() registers no network I/O while that queue is non-empty.
+//
+// It takes everything, not only the work under test, so what it held runs after what the sync
+// thread queued once it was disarmed. That reordering is the first thing to suspect if a test
+// using this ends up somewhere strange.
+class ClientQueueSiphon
+{
+    struct State
+    {
+        std::mutex mLock;
+        std::deque<Syncs::QueuedClientFunc> mHeld;
+        bool mArmed{true};
+        bool mRetired{false};
+    };
+
+    struct Siphon
+    {
+        Syncs* mSyncs;
+        std::shared_ptr<State> mState;
+
+        void operator()(MegaClient&, TransferDbCommitter&) const
+        {
+            // Paces the requeue below. Outside the lock, so release() never waits on it.
+            WaitMillisec(5);
+
+            std::lock_guard<std::mutex> guard(mState->mLock);
+
+            // Retiring before touching the queue is what makes release() safe: once this is
+            // retired, nothing can take back what release() is about to hand over.
+            if (!mState->mArmed)
+            {
+                mState->mRetired = true;
+
+                return;
+            }
+
+            for (auto& f: mSyncs->clientThreadActions.popAll())
+                mState->mHeld.push_back(std::move(f));
+
+            mSyncs->clientThreadActions.unpopFront(Syncs::QueuedClientFunc(*this));
+        }
+    };
+
+    Syncs& mSyncs;
+    std::shared_ptr<State> mState;
+
+public:
+    explicit ClientQueueSiphon(Syncs& syncs):
+        mSyncs(syncs),
+        mState(std::make_shared<State>())
+    {
+        // queueClient rather than unpopFront: it notifies the client thread's waiter, which may
+        // otherwise be parked with a long deadline. It queues at the back, so callers must arm the
+        // siphon before the work under test can be queued; position is irrelevant after that.
+        mSyncs.queueClient(Syncs::QueuedClientFunc(Siphon{&mSyncs, mState}), true);
+    }
+
+    ~ClientQueueSiphon()
+    {
+        release();
+    }
+
+    ClientQueueSiphon(const ClientQueueSiphon&) = delete;
+    ClientQueueSiphon& operator=(const ClientQueueSiphon&) = delete;
+
+    size_t held() const
+    {
+        std::lock_guard<std::mutex> guard(mState->mLock);
+
+        return mState->mHeld.size();
+    }
+
+    // Leaves the client thread's queue empty again, so its network I/O resumes.
+    void disarm()
+    {
+        std::lock_guard<std::mutex> guard(mState->mLock);
+
+        mState->mArmed = false;
+    }
+
+    void release()
+    {
+        disarm();
+
+        // Bounded: a client thread that has stopped running never retires it, and hanging a test
+        // here would say less than the assertion that follows.
+        for (int i = 0; i < 200 && !retired(); ++i)
+            WaitMillisec(10);
+
+        std::deque<Syncs::QueuedClientFunc> held;
+
+        {
+            std::lock_guard<std::mutex> guard(mState->mLock);
+
+            held.swap(mState->mHeld);
+        }
+
+        for (auto& f: held)
+            mSyncs.queueClient(std::move(f), true);
+    }
+
+private:
+    bool retired() const
+    {
+        std::lock_guard<std::mutex> guard(mState->mLock);
+
+        return mState->mRetired;
+    }
+}; // ClientQueueSiphon
+
+// Sync::resolve_upsync picks the node to replace from a CloudNode snapshot on the sync thread, and
+// sends the putnodes naming it as `ov` from the client thread. Another client can move or rename
+// that node in between, and only the guard in resolve_upsync catches it, dropping `ov` rather than
+// naming a node the row no longer describes.
+//
+// What the assertion reads is the putnodes itself, not what the API makes of a stale `ov`: the API
+// ignores one that names a node outside the target folder, so the outcome alone would not tell the
+// two behaviours apart for a node that was moved away.
+static void replacementSendsNoOvForANodeTheRowNoLongerDescribes(
+    const std::function<bool(StandardClient&, NodeHandle)>& disturb,
+    const std::function<bool(StandardClient&, NodeHandle)>& wasDisturbed)
+{
+    const auto TIMEOUT = std::chrono::seconds(16);
+    const auto TESTROOT = makeNewTestRoot();
+
+    auto c = g_clientManager->getCleanStandardClient(0, TESTROOT); // runs the sync
+    auto other = g_clientManager->getCleanStandardClient(0, TESTROOT); // same account, no sync
+
+    ASSERT_TRUE(c->resetBaseFolderMulticlient(other));
+    ASSERT_TRUE(c->makeCloudSubdirs("s", 0, 0));
+    ASSERT_TRUE(CatchupClients(c, other));
+
+    c->logcb = true;
+
+    Model model;
+    model.addfolder("d");
+    model.addfile("f", "original");
+    model.generate(c->fsBasePath / "s");
+
+    const auto id = c->setupSync_mainthread("s", "s", false, false);
+    ASSERT_NE(id, UNDEF);
+
+    waitonsyncs(TIMEOUT, c);
+    ASSERT_TRUE(c->confirmModel_mainthread(model.root.get(), id));
+
+    const std::string syncRootHandle = toNodeHandle(c->syncSet(id).h);
+
+    auto original = c->drillchildnodebyname(c->gettestbasenode(), "s/f");
+    ASSERT_TRUE(original);
+    const NodeHandle target = original->nodeHandle();
+    original.reset();
+
+    // Versions off is what makes a stale `ov` unrecoverable: the API deletes the node it names
+    // instead of keeping it as a version of the replacement.
+    c->client.versions_disabled = true;
+
+    auto controller = std::make_shared<StandardSyncController>();
+
+    c->setSyncController(controller);
+    c->setIsImmediateStall(isDeferredStall);
+    c->setHasImmediateStall(hasDeferredStall);
+
+    auto resetter = makeScopedStallPredicateResetter(*c);
+
+    // Stop the sync thread just before it hands the putnodes over, so that the upload is already
+    // finished and none of it is on the client thread's queue yet.
+    controller->setDeferPutnodeCallback(
+        [&](const fs::path& path)
+        {
+            return c->fsBasePath / "s" / "f" == path;
+        });
+
+    model.addfile("f", "replacement");
+    model.generate(c->fsBasePath / "s");
+
+    ASSERT_TRUE(c->waitFor(SyncHasLocalStallMatching(SyncWaitReason::UploadIssue,
+                                                     c->fsBasePath / "s" / "f",
+                                                     PathProblem::PutnodeDeferredByController),
+                           DEFAULTWAIT));
+
+    std::atomic<bool> handedBack{false};
+    std::atomic<bool> putnodesSeen{false};
+    std::atomic<bool> escaped{false};
+    std::atomic<bool> namedAnOv{false};
+
+    // Reads the `ov` decision off the request itself, and catches a putnodes the siphon never
+    // held: one sent before the disturbance carries a legitimate `ov`, and one queued after it
+    // carries none because the row stopped matching rather than because of the guard.
+    const sdk_test::ScopedHttpReqPostHook watchPutnodes{
+        [&](HttpReq* req)
+        {
+            if (!req || req->type != REQ_JSON || !req->out)
+                return false;
+
+            for (const auto& command: sdk_test::splitApiCommands(*req->out))
+            {
+                if (sdk_test::commandStringArg(command, "a") != "p" ||
+                    sdk_test::commandStringArg(command, "t") != syncRootHandle)
+                    continue;
+
+                if (!handedBack.load())
+                    escaped.store(true);
+
+                if (!sdk_test::commandStringArg(command, "ov").empty())
+                    namedAnOv.store(true);
+
+                putnodesSeen.store(true);
+            }
+
+            return false;
+        }};
+
+    ClientQueueSiphon siphon(c->client.syncs);
+
+    const auto heldBefore = siphon.held();
+
+    // The snapshot the sync thread takes now still finds the node where the row says it is.
+    controller->setDeferPutnodeCallback(nullptr);
+
+    ASSERT_TRUE(c->waitFor(
+        [&](StandardClient&)
+        {
+            return siphon.held() > heldBefore;
+        },
+        DEFAULTWAIT))
+        << "The sync thread never queued the putnodes";
+
+    // The sync thread queues the putnodes in the pass that follows, so anything it queues within a
+    // second of the first item is siphoned off with it.
+    WaitMillisec(1000);
+
+    siphon.disarm();
+
+    // Only now, with the putnodes held back, does the node stop being the one the row matched.
+    ASSERT_TRUE(disturb(*other, target));
+
+    ASSERT_TRUE(c->waitFor(
+        [&](StandardClient& sc)
+        {
+            return wasDisturbed(sc, target);
+        },
+        DEFAULTWAIT))
+        << "The syncing client never saw the other client's change";
+
+    handedBack.store(true);
+
+    siphon.release();
+
+    ASSERT_TRUE(c->waitFor(
+        [&](StandardClient&)
+        {
+            return putnodesSeen.load();
+        },
+        std::chrono::seconds(60)))
+        << "The putnodes that was held back was never sent";
+
+    ASSERT_FALSE(escaped.load())
+        << "A putnodes into the sync root went out before the siphon handed it back, so the one "
+           "under test did not name the node the guard is meant to catch";
+
+    EXPECT_FALSE(namedAnOv.load())
+        << "The putnodes named an `ov` although the row no longer described that node";
+
+    // The upload still has to land, under a node of its own.
+    ASSERT_TRUE(c->waitFor(
+        [&](StandardClient& sc)
+        {
+            auto replacement = sc.drillchildnodebyname(sc.gettestbasenode(), "s/f");
+            return replacement && !(replacement->nodeHandle() == target);
+        },
+        std::chrono::seconds(60)))
+        << "The replacement never appeared in the sync folder";
+
+    EXPECT_TRUE(wasDisturbed(*c, target)) << "The node the other client had changed is gone";
+}
+
+TEST_F(SyncTest, ReplacementSendsNoOvWhenTheNodeWasRenamedMeanwhile)
+{
+    ASSERT_NO_FATAL_FAILURE(replacementSendsNoOvForANodeTheRowNoLongerDescribes(
+        [](StandardClient& other, NodeHandle target)
+        {
+            return other.rename(target, "g");
+        },
+        [](StandardClient& sc, NodeHandle target)
+        {
+            auto n = sc.client.nodeByHandle(target);
+            return n && string(n->displayname()) == "g";
+        }));
+}
+
+TEST_F(SyncTest, ReplacementSendsNoOvWhenTheNodeWasMovedMeanwhile)
+{
+    ASSERT_NO_FATAL_FAILURE(replacementSendsNoOvForANodeTheRowNoLongerDescribes(
+        [](StandardClient& other, NodeHandle target)
+        {
+            return other.movenode(target, "s/d");
+        },
+        [](StandardClient& sc, NodeHandle target)
+        {
+            auto n = sc.client.nodeByHandle(target);
+            auto d = sc.drillchildnodebyname(sc.gettestbasenode(), "s/d");
+            return n && d && n->parentHandle() == d->nodeHandle();
+        }));
+}
+
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
 TEST_F(SyncTest, UndecryptableSharesBehavior)
 {
     const auto TESTROOT = makeNewTestRoot();
