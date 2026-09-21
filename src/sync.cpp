@@ -11184,8 +11184,6 @@ bool Sync::resolve_upsync(SyncRow& row,
             string displaceName = row.cloudNode ? row.cloudNode->name : string();
             const bool caseInsensitive = mCaseInsensitive;
 
-            std::function<void(MegaClient&)> signalPutnodesBegin;
-
             if (parentRow.cloudNode &&
                 existingUpload->h != parentRow.cloudNode->handle)
             {
@@ -11202,8 +11200,7 @@ bool Sync::resolve_upsync(SyncRow& row,
                  displaceName,
                  targetHandle,
                  uploadName,
-                 caseInsensitive,
-                 signalPutnodesBegin](MegaClient& mc, TransferDbCommitter&)
+                 caseInsensitive](MegaClient& mc, TransferDbCommitter&)
                 {
                     std::shared_ptr<Node> displaceNode = mc.nodeByHandle(displaceHandle);
 
@@ -11227,9 +11224,6 @@ bool Sync::resolve_upsync(SyncRow& row,
                     }
 
                     existingUpload->previousNode = displaceNode;
-
-                    if (signalPutnodesBegin)
-                        signalPutnodesBegin(mc);
 
                     // With `ov` in the same putnodes there is never a moment when the folder holds
                     // no node for this name, and a failed putnodes changes nothing in the cloud.
