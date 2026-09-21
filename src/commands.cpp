@@ -41,6 +41,36 @@
 
 namespace mega {
 
+namespace
+{
+
+// Reads the next JSON value into a fixed-size text field and always ends it with a zero.
+// The server decides the value length, so a value longer than the field is cut.
+// A value of a different length than the field is logged, because the server should not send it.
+// Returns false and leaves the field empty if there is no value.
+template<size_t N>
+bool readFixedField(JSON& json, const char* name, char (&field)[N])
+{
+    field[0] = '\0';
+
+    string value;
+    if (!json.storeobject(&value))
+    {
+        return false;
+    }
+
+    if (value.size() != N - 1)
+    {
+        LOG_warn << "Unexpected length of " << name << ": " << value.size() << " instead of "
+                 << N - 1;
+    }
+
+    field[value.copy(field, N - 1)] = '\0';
+    return true;
+}
+
+} // namespace
+
 CommandPutFA::CommandPutFA(NodeOrUploadHandle cth,
                            fatype /*ctype*/,
                            bool forceSSL,
@@ -6156,20 +6186,13 @@ bool CommandGetUserQuota::procresult(Result r, JSON& json)
             // Balance of your account
                 if (json.enterarray())
                 {
-                    const char* cur;
-                    double amount;
-
                     while (json.enterarray())
                     {
-                        amount = json.getfloat();
-                        cur = json.getvalue();
-                        if (cur)
+                        AccountBalance balance{};
+                        balance.amount = json.getfloat();
+                        if (readFixedField(json, "balance currency", balance.currency))
                         {
-                            size_t t = details->balances.size();
-                            details->balances.resize(t + 1);
-                            details->balances[t].amount = amount;
-                            memcpy(details->balances[t].currency, cur, 3);
-                            details->balances[t].currency[3] = 0;
+                            details->balances.push_back(balance);
                         }
 
                         json.leavearray();
@@ -6652,21 +6675,15 @@ bool CommandGetUserTransactions::procresult(Result, JSON& json)
 
     while (json.enterarray())
     {
-        const char* handle = json.getvalue();
-        m_time_t ts = json.getint();
-        double delta = json.getfloat();
-        const char* cur = json.getvalue();
+        AccountTransaction transaction{};
+        const bool hasHandle = readFixedField(json, "transaction handle", transaction.handle);
+        transaction.timestamp = json.getint();
+        transaction.delta = json.getfloat();
+        const bool hasCurrency = readFixedField(json, "transaction currency", transaction.currency);
 
-        if (handle && (ts > 0) && cur)
+        if (hasHandle && (transaction.timestamp > 0) && hasCurrency)
         {
-            size_t t = details->transactions.size();
-            details->transactions.resize(t + 1);
-            memcpy(details->transactions[t].handle, handle, 11);
-            details->transactions[t].handle[11] = 0;
-            details->transactions[t].timestamp = ts;
-            details->transactions[t].delta = delta;
-            memcpy(details->transactions[t].currency, cur, 3);
-            details->transactions[t].currency[3] = 0;
+            details->transactions.push_back(transaction);
         }
 
         if (!json.leavearray())
@@ -6696,23 +6713,16 @@ bool CommandGetUserPurchases::procresult(Result, JSON& json)
 
     while (json.enterarray())
     {
-        const char* handle = json.getvalue();
-        const m_time_t ts = json.getint();
-        double amount = json.getfloat();
-        const char* cur = json.getvalue();
-        int method = (int)json.getint();
+        AccountPurchase purchase{};
+        const bool hasHandle = readFixedField(json, "purchase handle", purchase.handle);
+        purchase.timestamp = json.getint();
+        purchase.amount = json.getfloat();
+        const bool hasCurrency = readFixedField(json, "purchase currency", purchase.currency);
+        purchase.method = (int)json.getint();
 
-        if (handle && (ts > 0) && cur && (method >= 0))
+        if (hasHandle && (purchase.timestamp > 0) && hasCurrency && (purchase.method >= 0))
         {
-            size_t t = details->purchases.size();
-            details->purchases.resize(t + 1);
-            memcpy(details->purchases[t].handle, handle, 11);
-            details->purchases[t].handle[11] = 0;
-            details->purchases[t].timestamp = ts;
-            details->purchases[t].amount = amount;
-            memcpy(details->purchases[t].currency, cur, 3);
-            details->purchases[t].currency[3] = 0;
-            details->purchases[t].method = method;
+            details->purchases.push_back(purchase);
         }
 
         if (!json.leavearray())
@@ -6750,9 +6760,7 @@ bool CommandGetUserSessions::procresult(Result, JSON& json)
         json.storeobject(&details->sessions[t].useragent);
         json.storeobject(&details->sessions[t].ip);
 
-        const char* country = json.getvalue();
-        memcpy(details->sessions[t].country, country ? country : "\0\0", 2);
-        details->sessions[t].country[2] = 0;
+        readFixedField(json, "session country", details->sessions[t].country);
 
         details->sessions[t].current = (int)json.getint();
 

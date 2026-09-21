@@ -512,4 +512,154 @@ TEST(Commands, CommandGetUserQuota_parseFailureStillReportsToCompletion)
     EXPECT_EQ(API_EINTERNAL, *completionError);
 }
 
+// Runs procresult(CmdArray) of an account details command on a server reply.
+template<typename CommandType>
+std::shared_ptr<AccountDetails> parseAccountDetailsReply(const char* reply)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto details = std::make_shared<AccountDetails>();
+
+    CommandType command(client.get(), details);
+    command.client = client.get();
+
+    // The framework enters the reply array before calling procresult(CmdArray).
+    JSON json;
+    json.pos = reply;
+    EXPECT_TRUE(json.enterarray());
+    command.procresult(Command::CmdArray, json);
+
+    return details;
+}
+
+TEST(Commands, CommandGetUserTransactions_readsOnlyTheValueOfEachField)
+{
+    // Short values must not pull in the JSON text that follows them.
+    auto details =
+        parseAccountDetailsReply<CommandGetUserTransactions>(R"([["ab",1700000000,2.5,"EU"]])");
+
+    ASSERT_EQ(1u, details->transactions.size());
+    const AccountTransaction& transaction = details->transactions[0];
+    EXPECT_STREQ("ab", transaction.handle);
+    EXPECT_STREQ("EU", transaction.currency);
+    EXPECT_EQ(1700000000, transaction.timestamp);
+    EXPECT_EQ(2.5, transaction.delta);
+}
+
+TEST(Commands, CommandGetUserTransactions_cutsTooLongValues)
+{
+    auto details = parseAccountDetailsReply<CommandGetUserTransactions>(
+        R"([["abcdefghijkLONGER",1700000000,2.5,"EURO"]])");
+
+    ASSERT_EQ(1u, details->transactions.size());
+    EXPECT_STREQ("abcdefghijk", details->transactions[0].handle);
+    EXPECT_STREQ("EUR", details->transactions[0].currency);
+}
+
+TEST(Commands, CommandGetUserTransactions_skipsEntryWithoutCurrency)
+{
+    auto details =
+        parseAccountDetailsReply<CommandGetUserTransactions>(R"([["abcdefghijk",1700000000,2.5]])");
+
+    EXPECT_TRUE(details->transactions.empty());
+}
+
+TEST(Commands, CommandGetUserTransactions_truncatedReplyDoesNotReadPastTheBuffer)
+{
+    // The reply ends right after the first letter of the currency. The buffer has exactly the
+    // reply size, so reading 3 bytes of the currency would go past it.
+    const std::string reply = R"([["abcdefghijk",1700000000,2.5,"E)";
+    auto buffer = std::make_unique<char[]>(reply.size() + 1);
+    std::copy(reply.begin(), reply.end(), buffer.get());
+    buffer[reply.size()] = '\0';
+
+    auto details = parseAccountDetailsReply<CommandGetUserTransactions>(buffer.get());
+
+    EXPECT_TRUE(details->transactions.empty());
+}
+
+TEST(Commands, CommandGetUserPurchases_readsOnlyTheValueOfEachField)
+{
+    auto details =
+        parseAccountDetailsReply<CommandGetUserPurchases>(R"([["ab",1700000000,9.99,"EU",4]])");
+
+    ASSERT_EQ(1u, details->purchases.size());
+    const AccountPurchase& purchase = details->purchases[0];
+    EXPECT_STREQ("ab", purchase.handle);
+    EXPECT_STREQ("EU", purchase.currency);
+    EXPECT_EQ(1700000000, purchase.timestamp);
+    EXPECT_EQ(9.99, purchase.amount);
+    EXPECT_EQ(4, purchase.method);
+}
+
+TEST(Commands, CommandGetUserTransactions_keepsEntryWithEmptyHandle)
+{
+    auto details =
+        parseAccountDetailsReply<CommandGetUserTransactions>(R"([["",1700000000,2.5,"EUR"]])");
+
+    ASSERT_EQ(1u, details->transactions.size());
+    EXPECT_STREQ("", details->transactions[0].handle);
+    EXPECT_STREQ("EUR", details->transactions[0].currency);
+}
+
+TEST(Commands, CommandGetUserSessions_readsOnlyTheValueOfCountry)
+{
+    auto details = parseAccountDetailsReply<CommandGetUserSessions>(
+        R"([[1700000000,1700000001,"agent","1.2.3.4","N",1,"AAAAAAAAAAA",1,"device"]])");
+
+    ASSERT_EQ(1u, details->sessions.size());
+    const AccountSession& session = details->sessions[0];
+    EXPECT_STREQ("N", session.country);
+    EXPECT_EQ(1, session.current);
+    EXPECT_EQ(1, session.alive);
+    EXPECT_EQ("device", session.deviceid);
+}
+
+TEST(Commands, CommandGetUserSessions_emptyCountryStaysEmpty)
+{
+    auto details = parseAccountDetailsReply<CommandGetUserSessions>(
+        R"([[1700000000,1700000001,"agent","1.2.3.4","",1,"AAAAAAAAAAA",1,"device"]])");
+
+    ASSERT_EQ(1u, details->sessions.size());
+    EXPECT_STREQ("", details->sessions[0].country);
+    EXPECT_EQ(1, details->sessions[0].current);
+}
+
+// Runs procresult(CmdObject) of CommandGetUserQuota on a server reply.
+std::shared_ptr<AccountDetails> parseAccountQuotaReply(const char* reply)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto details = std::make_shared<AccountDetails>();
+
+    // storage/transfer/pro all false: this skips the storage sanity checks.
+    CommandGetUserQuota command(client.get(), details, false, false, false, 0);
+    command.client = client.get();
+
+    JSON json;
+    json.pos = reply;
+    EXPECT_TRUE(json.enterobject());
+    command.procresult(Command::CmdObject, json);
+
+    return details;
+}
+
+TEST(Commands, CommandGetUserQuota_balanceReadsOnlyTheValueOfCurrency)
+{
+    auto details = parseAccountQuotaReply(R"({"balance":[[1.5,"E"]]})");
+
+    ASSERT_EQ(1u, details->balances.size());
+    EXPECT_EQ(1.5, details->balances[0].amount);
+    EXPECT_STREQ("E", details->balances[0].currency);
+}
+
+TEST(Commands, CommandGetUserQuota_balanceWithoutCurrencyIsSkipped)
+{
+    auto details = parseAccountQuotaReply(R"({"balance":[[1.5],[2.5,"EUR"]]})");
+
+    ASSERT_EQ(1u, details->balances.size());
+    EXPECT_EQ(2.5, details->balances[0].amount);
+    EXPECT_STREQ("EUR", details->balances[0].currency);
+}
+
 } // anonymous
