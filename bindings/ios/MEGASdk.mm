@@ -30,8 +30,6 @@
 #import "MEGATransferList+init.h"
 #import "MEGAHandleList+init.h"
 #import "MEGANodeList+init.h"
-#import "MEGAPinnedItemList+init.h"
-#import "MEGAHandleList+init.h"
 #import "MEGADateSection+init.h"
 #import "MEGAUserList+init.h"
 #import "MEGAUserAlertList+init.h"
@@ -3395,54 +3393,6 @@ using namespace mega;
 - (void)clearRecentActionHistoryUntil:(int64_t)until delegate:(id<MEGARequestDelegate>)delegate {
     if (self.megaApi != nil) {
         self.megaApi->clearRecentActionHistory((MegaTimeStamp)until, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
-    }
-}
-
-- (void)pinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate {
-    if (self.megaApi != nil) {
-        self.megaApi->pinNode(nodeHandle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
-    }
-}
-
-- (void)pinNodeWithHandle:(uint64_t)nodeHandle {
-    if (self.megaApi != nil) {
-        self.megaApi->pinNode(nodeHandle);
-    }
-}
-
-- (void)unpinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate {
-    if (self.megaApi != nil) {
-        self.megaApi->unpinNode(nodeHandle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
-    }
-}
-
-- (void)unpinNodeWithHandle:(uint64_t)nodeHandle {
-    if (self.megaApi != nil) {
-        self.megaApi->unpinNode(nodeHandle);
-    }
-}
-
-- (void)resetPinnedItemsWithOrderedHandles:(nullable MEGAHandleList *)orderedHandles delegate:(id<MEGARequestDelegate>)delegate {
-    if (self.megaApi != nil) {
-        self.megaApi->resetPinnedItems(orderedHandles.getCPtr, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
-    }
-}
-
-- (void)resetPinnedItemsWithOrderedHandles:(nullable MEGAHandleList *)orderedHandles {
-    if (self.megaApi != nil) {
-        self.megaApi->resetPinnedItems(orderedHandles.getCPtr);
-    }
-}
-
-- (void)pinnedItemsWithDelegate:(id<MEGARequestDelegate>)delegate {
-    if (self.megaApi != nil) {
-        self.megaApi->getPinnedItems([self createDelegateMEGARequestListener:delegate singleListener:YES]);
-    }
-}
-
-- (void)pinnedItems {
-    if (self.megaApi != nil) {
-        self.megaApi->getPinnedItems(nil);
     }
 }
 

@@ -32,7 +32,6 @@
 #import "MEGACurrency.h"
 #import "MEGARecentActionBucket.h"
 #import "MEGABackupInfo.h"
-#import "MEGAPinnedItemList.h"
 #import "MEGASet.h"
 #import "MEGASetElement.h"
 #import "MEGAVPNCredentials.h"
@@ -675,14 +674,6 @@ NS_SWIFT_SENDABLE
 /// - [MEGASdk getBackupInfo:]
 ///
 @property (readonly, nonatomic, nullable) NSArray<MEGABackupInfo *> *backupInfoList;
-
-/// The pinned items, in the order the user chose
-///
-/// This value is valid for these requests:
-///
-/// - [MEGASdk pinnedItemsWithDelegate:]
-///
-@property (readonly, nonatomic, nullable) MEGAPinnedItemList *pinnedItemList;
 
 /**
  * @brief Returns a MEGASet explicitly fetched from online API (typically using 'aft' command)

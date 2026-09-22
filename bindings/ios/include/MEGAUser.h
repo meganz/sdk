@@ -62,8 +62,7 @@ typedef NS_ENUM(NSInteger, MEGAUserChangeType) {
     MEGAUserChangeTypeCookieSetting           = 0x10000000,
     MEGAUserChangeTypeNoCallKit               = 0x20000000,
     MEGAUserChangeTypeAppsPrefs               = 0x40000000,
-    MEGAUserChangeTypeCCPrefs                 = 0x80000000,
-    MEGAUserChangeTypePinnedItems             = 0x200000000
+    MEGAUserChangeTypeCCPrefs                 = 0x80000000
 };
 
 /**
@@ -224,9 +223,6 @@ typedef NS_ENUM(NSInteger, MEGAUserChangeType) {
  * - MEGAUserChangeTypeCCPrefs = 0x80000000
  * Check if content consumption prefs have changed
  *
- * - MEGAUserChangeTypePinnedItems = 0x200000000
- * Check if the pinned-items attribute has changed or its cached value was invalidated
- *
  */
 @property (readonly, nonatomic) MEGAUserChangeType changes;
 
@@ -346,9 +342,6 @@ typedef NS_ENUM(NSInteger, MEGAUserChangeType) {
  *
  * - MEGAUserChangeTypeNoCallKit  = 0x20000000
  * Check if option for iOS CallKit has changed
- *
- * - MEGAUserChangeTypePinnedItems = 0x200000000
- * Check if the pinned-items attribute has changed or its cached value was invalidated
  *
  * @return YES if this user has an specific change
  */

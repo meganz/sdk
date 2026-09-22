@@ -56,8 +56,6 @@
 #import "MEGAUserAlert.h"
 #import "MEGABackupInfo.h"
 #import "MEGABackupInfoList.h"
-#import "MEGAHandleList.h"
-#import "MEGAPinnedItemList.h"
 #import "MEGAScheduledCopy.h"
 #import "MEGAScheduledCopyDelegate.h"
 #import "BackUpState.h"
@@ -163,10 +161,7 @@ typedef NS_ENUM(NSInteger, MEGAUserAttribute) {
     MEGAUserAttributeContentConsumptionPreferences = 39, // private - byte array - versioned (content consumption preferences)
     MEGAUserAttributeLastReadNotification    = 44, // private - char array
     MEGAUserAttributeS4                      = 48, // private - non-encrypted - char array
-    MEGAUserAttributeS4Container             = 49, // private - non-encrypted - char array
-    // private - encrypted - byte array (TLV) - versioned. Read and written through the
-    // pinned-items API only; the generic accessors reject it.
-    MEGAUserAttributePinnedItems             = 54
+    MEGAUserAttributeS4Container             = 49  // private - non-encrypted - char array
 };
 
 typedef NS_ENUM(NSInteger, MEGANodeAttribute) {
@@ -8413,152 +8408,6 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
 /// @param excludeSensitives Set to true to filter out sensitive nodes
 /// @param delegate MEGARequestDelegate to track this request
 - (void)getRecentActionByBucketId:(NSString *)bucketId excludeSensitives:(BOOL)excludeSensitives delegate:(id<MEGARequestDelegate>)delegate;
-
-/// Pin a node so it shows on the account's home screen.
-///
-/// The pinned items are shared by every session of the account and carry the order the user chose.
-/// Pinning a node that is already pinned does nothing and succeeds. While version history links an
-/// old and current file handle, either identifies the same pinned file.
-///
-/// The associated request type with this request is MEGARequestTypeSetAttrUser
-///
-/// Valid data in the MEGARequest object received on callbacks:
-///
-/// - [MEGARequest paramType] - Returns MEGAUserAttributePinnedItems
-///
-/// - [MEGARequest nodeHandle] - Returns the handle of the node to pin
-///
-/// On the onRequestFinish error, the error code associated to the MEGAError can be:
-///
-/// - MEGAErrorTypeApiEArgs - nodeHandle is not a valid node handle
-///
-/// - MEGAErrorTypeApiENoent - The handle is not already pinned and the node does not exist
-///
-/// - MEGAErrorTypeApiETooMany - The maximum number of stored pinned-item records has been
-/// reached
-///
-/// - MEGAErrorTypeApiEAccess - There is no logged-in account
-///
-/// - MEGAErrorTypeApiEExpired - The cached pinned-items version was stale, so this request stored
-/// nothing. The SDK will asynchronously refresh the attribute from the API. In response to
-/// MEGAUserChangeTypePinnedItems, read the pinned items and use the current list to decide
-/// whether this operation should be retried.
-///
-/// @param nodeHandle Handle of the node to pin
-/// @param delegate MEGARequestDelegate to track this request
-- (void)pinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate;
-
-/// Pin a node so it shows on the account's home screen.
-///
-/// @param nodeHandle Handle of the node to pin
-- (void)pinNodeWithHandle:(uint64_t)nodeHandle;
-
-/// Unpin a node, leaving the records of the other pinned items intact.
-///
-/// Unpinning a node that is not pinned does nothing and succeeds. While version history links an
-/// old and current file handle, either identifies the pinned file, and every record identifying it
-/// is removed.
-///
-/// The associated request type with this request is MEGARequestTypeSetAttrUser
-///
-/// Valid data in the MEGARequest object received on callbacks:
-///
-/// - [MEGARequest paramType] - Returns MEGAUserAttributePinnedItems
-///
-/// - [MEGARequest nodeHandle] - Returns the handle of the node to unpin
-///
-/// On the onRequestFinish error, the error code associated to the MEGAError can be:
-///
-/// - MEGAErrorTypeApiEArgs - nodeHandle is not a valid node handle
-///
-/// - MEGAErrorTypeApiEAccess - There is no logged-in account
-///
-/// - MEGAErrorTypeApiEExpired - The cached pinned-items version was stale, so this request stored
-/// nothing. The SDK will asynchronously refresh the attribute from the API. In response to
-/// MEGAUserChangeTypePinnedItems, read the pinned items and use the current list to decide
-/// whether this operation should be retried.
-///
-/// @param nodeHandle Handle of the node to unpin
-/// @param delegate MEGARequestDelegate to track this request
-- (void)unpinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate;
-
-/// Unpin a node, leaving the records of the other pinned items intact.
-///
-/// @param nodeHandle Handle of the node to unpin
-- (void)unpinNodeWithHandle:(uint64_t)nodeHandle;
-
-/// Replace the whole set of pinned items.
-///
-/// This is how the order is changed: the position of each item is the position of its handle in
-/// orderedHandles. A handle naming a file that is already pinned keeps that item's timestamp, the
-/// rest are timestamped now, and handles left out are unpinned, so an empty list removes every
-/// pinned item.
-///
-/// While version history links an old and current file handle, either matches the same stored
-/// record. Two handles identifying one file count as a repeat and are rejected.
-///
-/// The associated request type with this request is MEGARequestTypeSetAttrUser
-///
-/// Valid data in the MEGARequest object received on callbacks:
-///
-/// - [MEGARequest paramType] - Returns MEGAUserAttributePinnedItems
-///
-/// - [MEGARequest megaHandleArray] - Returns the requested order
-///
-/// On the onRequestFinish error, the error code associated to the MEGAError can be:
-///
-/// - MEGAErrorTypeApiEArgs - orderedHandles is nil, holds an invalid handle, or holds a handle
-/// repeated either literally or by naming a file another handle in the list names
-///
-/// - MEGAErrorTypeApiENoent - A handle that names no already pinned file does not
-/// refer to an existing node
-///
-/// - MEGAErrorTypeApiETooMany - More handles were given than may be pinned at a time
-///
-/// - MEGAErrorTypeApiEAccess - There is no logged-in account
-///
-/// - MEGAErrorTypeApiEExpired - The cached pinned-items version was stale, so this request stored
-/// nothing. The SDK will asynchronously refresh the attribute from the API. In response to
-/// MEGAUserChangeTypePinnedItems, read the pinned items, then reconcile the current list and
-/// submit a new order if needed. Do not blindly retry the same order because it was based on
-/// stale state and could discard concurrent changes.
-///
-/// @param orderedHandles Handles to pin, in the order they should be shown
-/// @param delegate MEGARequestDelegate to track this request
-- (void)resetPinnedItemsWithOrderedHandles:(nullable MEGAHandleList *)orderedHandles delegate:(id<MEGARequestDelegate>)delegate;
-
-/// Replace the whole set of pinned items.
-///
-/// @param orderedHandles Handles to pin, in the order they should be shown
-- (void)resetPinnedItemsWithOrderedHandles:(nullable MEGAHandleList *)orderedHandles;
-
-/// Read the pinned items, in the order the user chose.
-///
-/// The SDK keeps a copy in memory, so in the ordinary case the list is already there and no
-/// request is sent to the API. It is not there while a refreshed value is on its way, and then
-/// this waits for it rather than answering that the list is unknown.
-///
-/// Read the list whenever it is needed - after [MEGASdk fetchNodes] completes, in response to a
-/// MEGAUserChangeTypePinnedItems update, and on onNodesUpdate. The node and accessible properties
-/// of MEGAPinnedItem are snapshots read from the node tree when the list is built, so a change to
-/// the node makes them stale while producing no MEGAUserChangeTypePinnedItems of its own - hence
-/// the onNodesUpdate case.
-///
-/// The associated request type with this request is MEGARequestTypeGetAttrUser
-/// Valid data in the MEGARequest object received on callbacks:
-///
-/// - [MEGARequest paramType] - Returns MEGAUserAttributePinnedItems
-///
-/// Valid data in the MEGARequest object received in onRequestFinish when the error code is
-/// MEGAErrorTypeApiOk:
-///
-/// - [MEGARequest pinnedItemList] - The pinned items
-///
-/// @param delegate MEGARequestDelegate to track this request
-- (void)pinnedItemsWithDelegate:(id<MEGARequestDelegate>)delegate;
-
-/// Read the pinned items, in the order the user chose.
-- (void)pinnedItems;
 
 /**
  * @brief Process a node tree using a MEGATreeProcessorDelegate implementation

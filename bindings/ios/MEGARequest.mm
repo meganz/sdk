@@ -35,7 +35,6 @@
 #import "MEGACurrency+init.h"
 #import "MEGARecentActionBucket+init.h"
 #import "MEGABackupInfo+init.h"
-#import "MEGAPinnedItemList+init.h"
 #import "MEGAVPNCredentials.h"
 #import "MEGAVPNCredentials+init.h"
 #import "MEGAVPNRegion.h"
@@ -298,12 +297,7 @@ using namespace mega;
     if (!self.megaRequest) {
         return nil;
     }
-    // A request rejected for its arguments can carry no list at all, so this must not be assumed.
-    mega::MegaHandleList *handles = self.megaRequest->getMegaHandleList();
-    if (!handles) {
-        return nil;
-    }
-    MEGAHandleList *handleList = [MEGAHandleList.alloc initWithMegaHandleList:handles->copy() cMemoryOwn:YES];
+    MEGAHandleList *handleList = [MEGAHandleList.alloc initWithMegaHandleList:self.megaRequest->getMegaHandleList()->copy() cMemoryOwn:YES];
     NSMutableArray<NSNumber *> *handleArray = [NSMutableArray.alloc initWithCapacity:handleList.size];
     for (int i = 0; i < handleList.size; i++) {
         [handleArray addObject:[NSNumber numberWithUnsignedLongLong:[handleList megaHandleAtIndex:i]]];
@@ -339,14 +333,6 @@ using namespace mega;
     }
 
     return backupInfoMutableArray;
-}
-
-- (nullable MEGAPinnedItemList *)pinnedItemList {
-    if (!self.megaRequest) {
-        return nil;
-    }
-    MegaPinnedItemList *list = self.megaRequest->getMegaPinnedItemList();
-    return list ? [MEGAPinnedItemList.alloc initWithMegaPinnedItemList:list->copy() cMemoryOwn:YES] : nil;
 }
 
 - (nullable MEGASet *)set {
