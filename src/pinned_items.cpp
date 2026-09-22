@@ -136,12 +136,16 @@ bool PinnedItems::decodeValue(const std::string& value, PinnedItem& item)
         return false;
     }
 
-    if (version > VALUE_VERSION)
+    if (version != VALUE_VERSION)
     {
-        // Written by a newer client. Skip it instead of misparsing fields we do not know about.
-        LOG_warn << "Version mismatch: pinned item record is at format version " << version
-                 << ", this build reads up to " << static_cast<unsigned>(VALUE_VERSION);
-        return false;
+        // 1. version < VALUE_VERSION: an older build wrote this record last. This is where a
+        //    later version reconciles -- if this build has a field that depends on an older one,
+        //    that field is now stale and has to be recomputed from the one it depends on.
+        //    Version 1 has no such field, so there is nothing to do yet.
+        // 2. version > VALUE_VERSION: a newer build wrote it. Nothing to do -- rule 1 freezes
+        //    every published field, so the ones this build knows still read correctly.
+        LOG_debug << "Pinned items: record written at format version " << version
+                  << ", this build writes " << static_cast<unsigned>(VALUE_VERSION);
     }
 
     item.ts = static_cast<m_time_t>(ts);

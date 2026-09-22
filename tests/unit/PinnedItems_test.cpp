@@ -70,12 +70,27 @@ std::string leBytes(uint64_t value, size_t width)
     return out;
 }
 
+// A well-formed record from a client one version ahead. Its fields are the ones this build knows,
+// which is what rule 1 at VALUE_VERSION guarantees, so it reads normally.
 std::string newerValue(m_time_t ts, uint32_t position)
 {
     return buildValue({
         {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION + 1))},
         {PinnedItems::TAG_TIMESTAMP,
          leBytes(static_cast<uint64_t>(ts), PinnedItems::TIMESTAMP_WIDTH)},
+        {PinnedItems::TAG_POSITION, leBytes(position, PinnedItems::POSITION_WIDTH)},
+    });
+}
+
+// A record this build cannot read: the timestamp is the wrong width, so decodeValue refuses it.
+// Whatever produced it, the rules for handling it are the same, and these tests only need one
+// such record rather than a particular cause.
+std::string unreadableValue(m_time_t ts, uint32_t position)
+{
+    return buildValue({
+        {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION))},
+        {PinnedItems::TAG_TIMESTAMP,
+         leBytes(static_cast<uint64_t>(ts), PinnedItems::TIMESTAMP_WIDTH - 1)},
         {PinnedItems::TAG_POSITION, leBytes(position, PinnedItems::POSITION_WIDTH)},
     });
 }
@@ -322,11 +337,14 @@ TEST(PinnedItems, ValueRejectsMalformed)
             "empty version");
 }
 
-TEST(PinnedItems, ValueRejectsNewerVersion)
+TEST(PinnedItems, ValueReadsANewerVersion)
 {
+    // Published fields are frozen, so a record from a newer client still carries the ones this
+    // build knows, with the meaning it knows. Refusing it would hide the item for no reason.
     PinnedItem item;
-    EXPECT_FALSE(PinnedItems::decodeValue(newerValue(1, 0), item))
-        << "a record written by a newer client must be skipped, not misparsed";
+    ASSERT_TRUE(PinnedItems::decodeValue(newerValue(123, 4), item));
+    EXPECT_EQ(item.ts, 123);
+    EXPECT_EQ(item.position, 4u);
 }
 
 TEST(PinnedItems, RebuildOrdersByPosition)
@@ -387,7 +405,7 @@ TEST(PinnedItems, DecodeKeepsUnreadableRecordsVerbatim)
     records[PinnedItems::encodeKey(makeHandle(0xAAull))] =
         PinnedItems::encodeValue(makeItem(0xAAull, 100, 0));
     records["not-a-handle"] = "whatever";
-    records[PinnedItems::encodeKey(makeHandle(0xCCull))] = newerValue(1, 0);
+    records[PinnedItems::encodeKey(makeHandle(0xCCull))] = unreadableValue(1, 0);
 
     const auto [items, unreadable] = PinnedItems::decode(records);
 
@@ -742,7 +760,7 @@ TEST(PinnedItems, UnpinRemovesEveryRecordNamingTheFile)
 TEST(PinnedItems, UnpinCurrentHandleRemovesUnreadableOldHandleRecord)
 {
     const std::string oldHandleKey = PinnedItems::encodeKey(makeHandle(0xAAull));
-    const std::string futureValue = newerValue(100, 0);
+    const std::string futureValue = unreadableValue(100, 0);
     string_map records = recordsOf({{0xBBull, 200}});
     records[oldHandleKey] = futureValue;
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
@@ -817,7 +835,7 @@ TEST(PinnedItems, ResolveHandlesReplacesOnlyTheDriftedHandle)
     // that changes nothing else still has a reason to store the current handle.
     const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
     string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
-    records[futureKey] = newerValue(500, 0);
+    records[futureKey] = unreadableValue(500, 0);
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
     ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, overwritten, NOW),
@@ -839,7 +857,7 @@ TEST(PinnedItems, ResolveHandlesYieldsToAnUnreadableRecordAtTheCurrentHandle)
     const std::string currentKey = PinnedItems::encodeKey(makeHandle(0xCCull));
     const std::string driftedKey = PinnedItems::encodeKey(makeHandle(0xAAull));
     string_map records = recordsOf({{0xAAull, 100}});
-    records[currentKey] = newerValue(200, 1);
+    records[currentKey] = unreadableValue(200, 1);
     const std::string unreadable = records[currentKey];
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
@@ -945,7 +963,7 @@ TEST(PinnedItems, ReplaceHandleKeepsUnreadableRecords)
 {
     const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
     string_map records = recordsOf({{0xAAull, 100}});
-    records[futureKey] = newerValue(500, 0);
+    records[futureKey] = unreadableValue(500, 0);
 
     ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, replacedBy(0xAAull)), API_OK);
     EXPECT_EQ(records.count(futureKey), 1u) << "records this version cannot read must survive";
@@ -994,7 +1012,7 @@ TEST(PinnedItems, ReplaceHandleDoesNotOverwriteAnUnreadableRecordAtTheNewHandle)
 {
     const std::string newKey = PinnedItems::encodeKey(makeHandle(0xCCull));
     string_map records = recordsOf({{0xAAull, 100}});
-    records[newKey] = newerValue(200, 1);
+    records[newKey] = unreadableValue(200, 1);
     const string_map before = records;
 
     ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, replacedBy(0xAAull)), API_OK);
@@ -1027,7 +1045,7 @@ TEST(PinnedItems, PinAndUnpinOtherItemsKeepUnreadableRecords)
 {
     // A record written by a newer client. Its key is readable, its value is not.
     const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
-    const std::string futureValue = newerValue(500, 0);
+    const std::string futureValue = unreadableValue(500, 0);
 
     string_map records = recordsOf({{0xAAull, 100}});
     records[futureKey] = futureValue;

@@ -60,25 +60,32 @@ public:
     // How many nodes may be pinned. A product-side default, capped at 256 by the position field.
     static constexpr size_t MAX_PIN_ITEMS = 10;
 
-    // Version written into the "v" field of every record value. A record carrying a higher
-    // version comes from a newer client and is skipped rather than misparsed.
+    // Version written into the "v" field of every record value. encodeValue always stamps the
+    // writer's own, so "v" says which version last rewrote the record, not which fields it holds
+    // -- the inner TLV already answers that by key.
+    // The three rules below must be followed when adding a field. They bind every client that
+    // writes this attribute, not just this one:
     //
-    // A new field independent of the existing ones the current SDK writes needs no version
-    // bump: a build that predates the field rewrites only those and preserves the rest untouched
-    // (see encodeValue), so it stays correct. A field that depends on one of them does not survive
-    // that blind preservation -- it goes stale as soon as such a build reorders the items. Bump
-    // for it, and older builds refuse the whole record, dropping the item from the list they show;
-    // keep the version instead only if the newer build can recompute the field when it disagrees
-    // with the one it derives from.
+    // 1. Any published field is frozen. Its key, its width and its meaning must never change, so
+    //    a record written by any version still reads correctly here.
+    // 2. Adding a new field that does not depend on any existing field needs no version bump. A
+    //    build that predates it rewrites only the fields it owns and preserves the rest untouched.
+    // 3. A new field whose value depends on an existing one needs a version bump. Two cases:
+    //    3.1 a replacement for a field, which is how its meaning changes -- for example to store
+    //        the pin time in another format, add a field for it and go on writing "t" as it is;
+    //    3.2 a field derived from an existing one -- for example a field computed from "p".
+    //    Either way an older build rewrites what the new field depends on and preserves the new
+    //    field untouched, so it goes stale. The newer build must therefore recompute the new
+    //    field from the one it depends on whenever "v" shows an older build wrote it last. see
+    //    PinnedItems::decodeValue().
     static constexpr uint8_t VALUE_VERSION = 1;
 
-    // Field keys of the inner (per-record) TLV. Accessibility is not a persisted field but computed
-    // when the items are read.
+    // Field keys and widths of the inner (per-record) TLV for version 1.0
     static constexpr char TAG_TIMESTAMP[] = "t";
     static constexpr char TAG_POSITION[] = "p";
     static constexpr char TAG_VERSION[] = "v";
 
-    // Widths of those fields. Changing them would need a bump of VALUE_VERSION.
+    // Widths of those fields. Frozen once published -- see rule 1 at VALUE_VERSION.
     static constexpr size_t TIMESTAMP_WIDTH = 8;
     static constexpr size_t POSITION_WIDTH = 1;
     static constexpr size_t VERSION_WIDTH = 1;
