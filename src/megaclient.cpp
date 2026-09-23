@@ -2657,11 +2657,30 @@ void MegaClient::exec()
             {
                 fc = cit->second;
 
+                const auto failChannel = [this, fc]()
+                {
+                    LOG_warn << "Error getting file attr";
+                    app->notify_network_activity(NetworkActivityChannel::CS,
+                                                 NetworkActivityType::REQUEST_ERROR,
+                                                 API_EFAILED);
+
+                    fc->failed();
+                    fc->timeout.reset();
+                    fc->bt.backoff();
+                    fc->urltime = 0;
+                    fc->req.disconnect();
+                    fc->req.status = REQ_PREPARED;
+                };
+
                 // is this request currently in flight?
                 switch (static_cast<reqstatus_t>(fc->req.status))
                 {
                     case REQ_SUCCESS:
-                        fc->parse(cit->first, true);
+                        if (!fc->parse(cit->first, true))
+                        {
+                            failChannel();
+                            break;
+                        }
 
                         // notify app in case some attributes were not returned, then redispatch
                         fc->failed();
@@ -2680,8 +2699,14 @@ void MegaClient::exec()
                         if (fc->inbytes != fc->req.in.size())
                         {
                             httpio->lock();
-                            fc->parse(cit->first, false);
+                            const bool parsed = fc->parse(cit->first, false);
                             httpio->unlock();
+
+                            if (!parsed)
+                            {
+                                failChannel();
+                                break;
+                            }
 
                             fc->timeout.backoff(100);
 
@@ -2694,17 +2719,8 @@ void MegaClient::exec()
                         // timeout!
                         // fall through
                     case REQ_FAILURE:
-                        LOG_warn << "Error getting file attr";
-                        app->notify_network_activity(NetworkActivityChannel::CS,
-                                                     NetworkActivityType::REQUEST_ERROR,
-                                                     API_EFAILED);
-
-                        fc->failed();
-                        fc->timeout.reset();
-                        fc->bt.backoff();
-                        fc->urltime = 0;
-                        fc->req.disconnect();
-                        fc->req.status = REQ_PREPARED;
+                        failChannel();
+                        break;
                     default:
                         ;
                 }

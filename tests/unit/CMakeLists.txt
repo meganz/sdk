@@ -26,6 +26,7 @@ target_sources(test_unit
     cxx20_features_test.cpp
     ExecTimers_test.cpp
     FeatureToggle_test.cpp
+    FileAttributeFetch_test.cpp
     FileFingerprint_test.cpp
     FileFingerprint_CRC_test.cpp
     File_test.cpp
