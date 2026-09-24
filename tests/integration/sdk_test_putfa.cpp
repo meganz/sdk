@@ -31,6 +31,9 @@ namespace
  *
  * A retry after the timeout shows up as the very same request (same id) being posted again, as
  * MegaClient::exec disconnects it and moves it back to queuedfa; that second post goes through.
+ * Both posts are stamped with Waiter::ds, the clock the timeout is checked against, so that how
+ * long the request was left in flight can be read off exactly instead of being raced against a
+ * timer on the test thread.
  */
 class StuckFileAttributeUpload
 {
@@ -52,7 +55,19 @@ public:
     bool retried() const
     {
         std::lock_guard<std::mutex> g{mMutex};
-        return mRetried;
+        return mRetriedDs.has_value();
+    }
+
+    // how long the stuck request was left in flight before being retried, in the clock the
+    // stale-data timeout is checked against; empty until retried
+    std::optional<dstime> stuckFor() const
+    {
+        std::lock_guard<std::mutex> g{mMutex};
+        if (!mRetriedDs)
+        {
+            return std::nullopt;
+        }
+        return *mRetriedDs - mStuckDs;
     }
 
 private:
@@ -68,11 +83,12 @@ private:
         if (!mStuckId)
         {
             mStuckId = req->getId();
+            mStuckDs = Waiter::ds;
 
             // post() has already prepared the request: stand in for httpio->post() and leave it
             // in flight for ever, with its last data movement `age` deciseconds in the past
             req->status = REQ_INFLIGHT;
-            req->lastdata = Waiter::ds - mAge;
+            req->lastdata = mStuckDs - mAge;
             LOG_info << "SIMULATING STUCK FILE ATTRIBUTE UPLOAD (Req#" << *mStuckId << ")";
             return true;
         }
@@ -80,7 +96,7 @@ private:
         if (req->getId() == *mStuckId)
         {
             LOG_info << "STUCK FILE ATTRIBUTE UPLOAD RETRIED (Req#" << *mStuckId << ")";
-            mRetried = true;
+            mRetriedDs = Waiter::ds;
         }
         return false;
     }
@@ -88,7 +104,8 @@ private:
     const dstime mAge;
     mutable std::mutex mMutex;
     std::optional<uint32_t> mStuckId;
-    bool mRetried = false;
+    dstime mStuckDs = 0;
+    std::optional<dstime> mRetriedDs;
     sdk_test::ScopedHttpReqPostHook mHook;
 };
 
@@ -287,9 +304,12 @@ private:
  * ever: once no data has moved for MegaClient::PUTFATIMEOUT it must be disconnected, requeued and
  * retried, so that the attribute still gets attached. Before that, it must be left alone.
  *
- * The stuck request is aged so that it hits the timeout 15s after being posted: no retry may be
- * observed during the first half of that window, the retry must follow, and setThumbnail must
- * then succeed.
+ * The stuck request is aged so that it hits the timeout 15s after being posted. The retry must
+ * follow, and no earlier than that in Waiter::ds, the clock the timeout is checked against, which
+ * the hook stamps on both posts; setThumbnail must then succeed. Measuring the interval on the
+ * SDK thread, rather than racing it against a timer on the test thread, keeps the "not before"
+ * check exact on a slow machine, where a timer's nominal duration is only a lower bound of the
+ * real one.
  */
 TEST_F(SdkTest, StuckFileAttributeUploadTimesOutAndIsRetried)
 {
@@ -341,15 +361,6 @@ TEST_F(SdkTest, StuckFileAttributeUploadTimesOutAndIsRetried)
         defaultTimeoutMs))
         << "no file attribute upload was observed - the test is vacuous";
 
-    // not stale enough yet: the request must be left in flight
-    ASSERT_FALSE(WaitFor(
-        [&]()
-        {
-            return stuck.retried();
-        },
-        static_cast<unsigned>(remaining / 2 * 100)))
-        << "the file attribute upload was retried before it was stale for PUTFATIMEOUT";
-
     // stale for PUTFATIMEOUT: the request must be disconnected, requeued and retried
     ASSERT_TRUE(WaitFor(
         [&]()
@@ -358,6 +369,10 @@ TEST_F(SdkTest, StuckFileAttributeUploadTimesOutAndIsRetried)
         },
         defaultTimeoutMs))
         << "the stuck file attribute upload was not retried after PUTFATIMEOUT";
+
+    // ... but not before: while not stale enough, it must have been left in flight
+    EXPECT_GE(stuck.stuckFor().value(), remaining)
+        << "the file attribute upload was retried before it was stale for PUTFATIMEOUT";
 
     // ... and the retry must complete the operation
     ASSERT_EQ(API_OK, tracker.waitForResult())
