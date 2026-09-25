@@ -15,6 +15,17 @@ void Request::reply(T&& responder)
 {
     // Sanity.
     assert(mRequest);
+    assert(mReplied);
+
+    // We've already replied to this request.
+    //
+    // Guards check replied() before they reply so getting here means
+    // that a handler tried to reply twice.
+    if (mReplied->exchange(true))
+    {
+        FUSEWarningF("Ignoring a second response for request: %p", mRequest);
+        return;
+    }
 
     // libfuse releases the request whether or not the reply could be sent,
     // so a reply must never be attempted twice: a second attempt would use
@@ -31,7 +42,8 @@ void Request::reply(T&& responder)
 }
 
 Request::Request(fuse_req_t request):
-    mRequest(request)
+    mRequest(request),
+    mReplied(std::make_shared<std::atomic<bool>>(false))
 {}
 
 fuse_req_t Request::get() const
@@ -52,6 +64,14 @@ uid_t Request::owner() const
 pid_t Request::process() const
 {
     return fuse_req_ctx(mRequest)->pid;
+}
+
+bool Request::replied() const
+{
+    // Sanity.
+    assert(mReplied);
+
+    return *mReplied;
 }
 
 void Request::replyAttributes(const struct statvfs& attributes)
