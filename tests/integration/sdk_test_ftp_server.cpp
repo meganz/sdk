@@ -12,10 +12,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -176,9 +178,13 @@ public:
     }
 
     // The same, for commands that have to share one connection, such as a PASV that
-    // sets up a transfer and the command that then asks for it.
-    static FtpExchange rawControlCommands(const std::string& baseUrl,
-                                          const std::vector<std::string>& commands)
+    // sets up a transfer and the command that then asks for it. afterCommand, when given, runs
+    // once each command has been answered, so a test can change the server state in the middle of
+    // a sequence that has to stay on one connection.
+    static FtpExchange
+        rawControlCommands(const std::string& baseUrl,
+                           const std::vector<std::string>& commands,
+                           const std::function<void(size_t commandIndex)>& afterCommand = {})
     {
         FtpExchange exchange;
         sdk_test::EasyCurl easyCurl;
@@ -196,8 +202,10 @@ public:
             return exchange;
         }
 
-        for (const auto& command: commands)
+        for (size_t commandIndex = 0; commandIndex < commands.size(); commandIndex++)
         {
+            const auto& command = commands[commandIndex];
+
             // A socket takes what it takes, so keep offering the rest of the command.
             for (size_t offset = 0, attempt = 0; offset < command.size(); attempt++)
             {
@@ -267,6 +275,11 @@ public:
             if (exchange.curlCode != CURLE_OK)
             {
                 return exchange;
+            }
+
+            if (afterCommand)
+            {
+                afterCommand(commandIndex);
             }
         }
 
@@ -3132,12 +3145,367 @@ TEST_F(SdkFtpServerTest, LocalLinkTokenRequiredForBareNameWrites)
 }
 
 /**
+ * A pending rename belongs to the session that started it, and RNTO has to be authorized again
+ * when it arrives.
+ *
+ * A rename is two commands. RNFR names the node and the server remembers it, then RNTO completes
+ * the rename starting from that remembered handle, so it never routes through getNodeByFtpPath(),
+ * which is what authorizes every path a command carries. Two things follow. The pending node has
+ * to be kept per session, or a session that presented no token finishes a rename that another
+ * session started. And the authorization has to be checked again when RNTO arrives, because the
+ * link can be revoked between the two commands.
+ */
+TEST_F(SdkFtpServerTest, RenameNeedsAnAuthorizedSessionAtBothCommands)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> servedFolder = createFolder(0, "served_rename");
+    ASSERT_NE(servedFolder, nullptr);
+    const MegaHandle servedHandle = servedFolder->getHandle();
+
+    const std::string crossSessionName = "cross_session.txt";
+    const std::string allowedName = "allowed.txt";
+    const std::string revokedName = "revoked.txt";
+
+    std::unique_ptr<MegaNode> crossSessionNode =
+        uploadFile(0, crossSessionName, "cross session payload", servedFolder.get());
+    ASSERT_NE(crossSessionNode, nullptr);
+    std::unique_ptr<MegaNode> allowedNode =
+        uploadFile(0, allowedName, "allowed payload", servedFolder.get());
+    ASSERT_NE(allowedNode, nullptr);
+    std::unique_ptr<MegaNode> revokedNode =
+        uploadFile(0, revokedName, "revoked payload", servedFolder.get());
+    ASSERT_NE(revokedNode, nullptr);
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(servedFolder.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string baseUrl = ftpBaseUrl(link.get());
+    ASSERT_FALSE(baseUrl.empty());
+    const std::string servedPath = "/" + linkToken(link.get()) + "/" +
+                                   base64Handle(servedFolder.get()) + "/" +
+                                   std::string{servedFolder->getName()};
+
+    const auto nameOf = [api](const MegaHandle nodeHandle)
+    {
+        auto node = makeUniqueFrom(api->getNodeByHandle(nodeHandle));
+        const char* name = node ? node->getName() : nullptr;
+        return name ? std::string{name} : std::string{};
+    };
+
+    // A second connection shares nothing with the first one but the server itself, so the node the
+    // first one named must be out of its reach.
+    {
+        const FtpExchange rnfr = FtpTestClient::rawControlCommands(
+            baseUrl,
+            {"CWD " + servedPath + "\r\n", "RNFR " + crossSessionName + "\r\n"});
+        ASSERT_EQ(CURLE_OK, rnfr.curlCode)
+            << "RNFR failed: " << curl_easy_strerror(rnfr.curlCode) << "\n"
+            << rnfr.controlLog;
+        ASSERT_NE(rnfr.controlLog.find("350"), std::string::npos)
+            << "RNFR through the tokenised link was rejected. Control log:\n"
+            << rnfr.controlLog;
+
+        // The connection above is closed by now, and this one presents no token at all.
+        const FtpExchange rnto = FtpTestClient::rawControlCommand(baseUrl, "RNTO stolen.txt\r\n");
+        ASSERT_EQ(CURLE_OK, rnto.curlCode)
+            << "RNTO failed: " << curl_easy_strerror(rnto.curlCode) << "\n"
+            << rnto.controlLog;
+        EXPECT_NE(rnto.controlLog.find("503"), std::string::npos)
+            << "RNTO finished a rename another session had started. Control log:\n"
+            << rnto.controlLog;
+        EXPECT_EQ(crossSessionName, nameOf(crossSessionNode->getHandle()))
+            << "An unauthorized session renamed the node";
+    }
+
+    // Positive control: both commands on one authorized connection still rename, so what the
+    // checks here refuse is the missing authorization and not the rename itself.
+    const std::string renamedName = "renamed.txt";
+    {
+        const FtpExchange rename =
+            FtpTestClient::rawControlCommands(baseUrl,
+                                              {"CWD " + servedPath + "\r\n",
+                                               "RNFR " + allowedName + "\r\n",
+                                               "RNTO " + renamedName + "\r\n"});
+        ASSERT_EQ(CURLE_OK, rename.curlCode)
+            << "Rename failed: " << curl_easy_strerror(rename.curlCode) << "\n"
+            << rename.controlLog;
+        EXPECT_NE(rename.controlLog.find("250"), std::string::npos)
+            << "An authorized rename was rejected. Control log:\n"
+            << rename.controlLog;
+        EXPECT_EQ(renamedName, nameOf(allowedNode->getHandle()))
+            << "An authorized rename changed no name";
+    }
+
+    // Revoking the link between the two commands leaves the session holding a token the server no
+    // longer honours, so the rename it already started must not go through.
+    {
+        const FtpExchange rename =
+            FtpTestClient::rawControlCommands(baseUrl,
+                                              {"CWD " + servedPath + "\r\n",
+                                               "RNFR " + revokedName + "\r\n",
+                                               "RNTO revoked_rename.txt\r\n"},
+                                              [api, servedHandle](const size_t commandIndex)
+                                              {
+                                                  constexpr size_t rnfrIndex = 1;
+                                                  if (commandIndex == rnfrIndex)
+                                                  {
+                                                      api->ftpServerRemoveAllowedNode(servedHandle);
+                                                  }
+                                              });
+        ASSERT_EQ(CURLE_OK, rename.curlCode)
+            << "Rename failed: " << curl_easy_strerror(rename.curlCode) << "\n"
+            << rename.controlLog;
+        EXPECT_NE(rename.controlLog.find("553"), std::string::npos)
+            << "RNTO renamed a node whose link had been revoked. Control log:\n"
+            << rename.controlLog;
+        EXPECT_EQ(revokedName, nameOf(revokedNode->getHandle()))
+            << "A revoked session renamed the node";
+    }
+}
+
+/**
+ * An RNTO that fails still consumes the node RNFR left pending.
+ *
+ * RNTO answers for itself whatever the outcome, and the pending node goes with the answer. Leaving
+ * it behind lets the next RNTO rename that node with no RNFR of its own, so a command acts on a
+ * node it never named and the client gets a rename it did not ask for.
+ */
+TEST_F(SdkFtpServerTest, FailedRenameConsumesThePendingNode)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> servedFolder = createFolder(0, "served_pending_rename");
+    ASSERT_NE(servedFolder, nullptr);
+
+    const std::string originalName = "pending.txt";
+    std::unique_ptr<MegaNode> fileNode =
+        uploadFile(0, originalName, "pending payload", servedFolder.get());
+    ASSERT_NE(fileNode, nullptr);
+    const MegaHandle fileHandle = fileNode->getHandle();
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(servedFolder.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string baseUrl = ftpBaseUrl(link.get());
+    ASSERT_FALSE(baseUrl.empty());
+    const std::string servedPath = "/" + linkToken(link.get()) + "/" +
+                                   base64Handle(servedFolder.get()) + "/" +
+                                   std::string{servedFolder->getName()};
+
+    // A destination of "/x" puts the new parent at the virtual root, which is refused. The RNTO
+    // that follows carries a name the server would otherwise accept, so it renames the node unless
+    // the refusal above took the pending node with it.
+    const std::string orphanedName = "orphaned_rename.txt";
+    const FtpExchange exchange =
+        FtpTestClient::rawControlCommands(baseUrl,
+                                          {"CWD " + servedPath + "\r\n",
+                                           "RNFR " + originalName + "\r\n",
+                                           "RNTO /x\r\n",
+                                           "RNTO " + orphanedName + "\r\n"});
+    ASSERT_EQ(CURLE_OK, exchange.curlCode)
+        << "Rename sequence failed: " << curl_easy_strerror(exchange.curlCode) << "\n"
+        << exchange.controlLog;
+    ASSERT_NE(exchange.controlLog.find("350"), std::string::npos)
+        << "RNFR through the tokenised link was rejected. Control log:\n"
+        << exchange.controlLog;
+    EXPECT_NE(exchange.controlLog.find("553"), std::string::npos)
+        << "RNTO to an invalid destination was accepted. Control log:\n"
+        << exchange.controlLog;
+    EXPECT_NE(exchange.controlLog.find("503"), std::string::npos)
+        << "The second RNTO reused the node the failed one had left pending. Control log:\n"
+        << exchange.controlLog;
+
+    auto node = makeUniqueFrom(api->getNodeByHandle(fileHandle));
+    ASSERT_TRUE(node);
+    ASSERT_NE(node->getName(), nullptr);
+    EXPECT_EQ(originalName, std::string{node->getName()})
+        << "An RNTO with no RNFR of its own renamed the node";
+}
+
+/**
+ * Renaming a file to the name it already has keeps the file.
+ *
+ * RNTO deletes a node that already sits at the destination once the rename succeeds, so the
+ * rename replaces it. When the destination is the renamed node itself there is nothing to replace,
+ * and deleting it would remove the file the client only renamed.
+ */
+TEST_F(SdkFtpServerTest, RenameToTheSameNameKeepsTheNode)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> servedFolder = createFolder(0, "served_self_rename");
+    ASSERT_NE(servedFolder, nullptr);
+
+    const std::string fileName = "self.txt";
+    std::unique_ptr<MegaNode> fileNode =
+        uploadFile(0, fileName, "self rename payload", servedFolder.get());
+    ASSERT_NE(fileNode, nullptr);
+    const MegaHandle fileHandle = fileNode->getHandle();
+
+    const std::string replacedName = "replaced.txt";
+    std::unique_ptr<MegaNode> replacedNode =
+        uploadFile(0, replacedName, "replaced payload", servedFolder.get());
+    ASSERT_NE(replacedNode, nullptr);
+    const MegaHandle replacedHandle = replacedNode->getHandle();
+
+    const std::string folderName = "self_folder";
+    std::unique_ptr<MegaNode> folderNode = createFolder(0, folderName, servedFolder.get());
+    ASSERT_NE(folderNode, nullptr);
+    ASSERT_NE(uploadFile(0, "child.txt", "child payload", folderNode.get()), nullptr);
+
+    // A node per spelling of the destination, so a case that deletes its node leaves the others
+    // to show what they do.
+    const std::string dotName = "self_dot.txt";
+    std::unique_ptr<MegaNode> dotNode = uploadFile(0, dotName, "dot payload", servedFolder.get());
+    ASSERT_NE(dotNode, nullptr);
+    const std::string absoluteName = "self_absolute.txt";
+    std::unique_ptr<MegaNode> absoluteNode =
+        uploadFile(0, absoluteName, "absolute payload", servedFolder.get());
+    ASSERT_NE(absoluteNode, nullptr);
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(servedFolder.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string baseUrl = ftpBaseUrl(link.get());
+    ASSERT_FALSE(baseUrl.empty());
+    const std::string servedPath = "/" + linkToken(link.get()) + "/" +
+                                   base64Handle(servedFolder.get()) + "/" +
+                                   std::string{servedFolder->getName()};
+
+    const auto rename = [&](const std::string& from, const std::string& to)
+    {
+        return FtpTestClient::rawControlCommands(
+            baseUrl,
+            {"CWD " + servedPath + "\r\n", "RNFR " + from + "\r\n", "RNTO " + to + "\r\n"});
+    };
+
+    // The destination is the node itself: a file named plainly, through a relative path and
+    // through an absolute path with the token, and a folder, which would take its subtree along.
+    const std::vector<std::tuple<std::string, std::string, MegaHandle>> selfRenames{
+        {fileName, fileName, fileHandle},
+        {dotName, "./" + dotName, dotNode->getHandle()},
+        {absoluteName, servedPath + "/" + absoluteName, absoluteNode->getHandle()},
+        {folderName, folderName, folderNode->getHandle()},
+    };
+    for (const auto& [name, destination, handle]: selfRenames)
+    {
+        SCOPED_TRACE("RNTO " + destination);
+        const FtpExchange exchange = rename(name, destination);
+        EXPECT_EQ(CURLE_OK, exchange.curlCode) << exchange.controlLog;
+        if (exchange.replies.size() != 3u)
+        {
+            ADD_FAILURE() << exchange.controlLog;
+            continue;
+        }
+        EXPECT_EQ(0u, exchange.replies[1].rfind("350", 0)) << exchange.controlLog;
+        EXPECT_EQ(0u, exchange.replies[2].rfind("250", 0)) << exchange.controlLog;
+
+        auto node = makeUniqueFrom(api->getNodeByHandle(handle));
+        if (!node)
+        {
+            ADD_FAILURE() << "Renaming " << name << " to " << destination << " deleted it";
+            continue;
+        }
+        EXPECT_EQ(servedFolder->getHandle(), node->getParentHandle());
+        EXPECT_EQ(name, std::string{node->getName() ? node->getName() : ""});
+    }
+    std::unique_ptr<MegaNodeList> children(api->getChildren(folderNode.get()));
+    ASSERT_NE(children, nullptr);
+    EXPECT_EQ(1, children->size()) << "The folder renamed to its own name lost its children";
+
+    // Positive control: a rename onto another file still replaces that file.
+    const FtpExchange replace = rename(fileName, replacedName);
+    ASSERT_EQ(CURLE_OK, replace.curlCode) << replace.controlLog;
+    ASSERT_EQ(3u, replace.replies.size()) << replace.controlLog;
+    EXPECT_EQ(0u, replace.replies[1].rfind("350", 0)) << replace.controlLog;
+    EXPECT_EQ(0u, replace.replies[2].rfind("250", 0)) << replace.controlLog;
+    auto renamed = makeUniqueFrom(api->getNodeByHandle(fileHandle));
+    ASSERT_TRUE(renamed);
+    ASSERT_NE(renamed->getName(), nullptr);
+    EXPECT_EQ(replacedName, std::string{renamed->getName()});
+    auto replaced = makeUniqueFrom(api->getNodeByHandle(replacedHandle));
+    EXPECT_FALSE(replaced) << "A rename onto an existing file no longer replaces it";
+}
+
+/**
+ * A rename or move that fails forgets the node at its destination.
+ *
+ * RNTO keeps the node it found at the destination, to delete it once the rename succeeds. A
+ * rename that fails must not leave it behind, or the next rename on the connection that succeeds
+ * deletes it, a node that this rename never named.
+ */
+TEST_F(SdkFtpServerTest, FailedRenameDoesNotDeleteItsDestinationLater)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> servedFolder = createFolder(0, "served_failed_destination");
+    ASSERT_NE(servedFolder, nullptr);
+    std::unique_ptr<MegaNode> subFolder = createFolder(0, "sub", servedFolder.get());
+    ASSERT_NE(subFolder, nullptr);
+    std::unique_ptr<MegaNode> innerNode =
+        uploadFile(0, "inner.txt", "inner payload", subFolder.get());
+    ASSERT_NE(innerNode, nullptr);
+    std::unique_ptr<MegaNode> fileNode = uploadFile(0, "a.txt", "a payload", servedFolder.get());
+    ASSERT_NE(fileNode, nullptr);
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(servedFolder.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string baseUrl = ftpBaseUrl(link.get());
+    ASSERT_FALSE(baseUrl.empty());
+    const std::string servedPath = "/" + linkToken(link.get()) + "/" +
+                                   base64Handle(servedFolder.get()) + "/" +
+                                   std::string{servedFolder->getName()};
+
+    // Moving a folder into itself fails, after RNTO found sub/inner.txt at the destination. The
+    // rename that follows succeeds.
+    const FtpExchange exchange = FtpTestClient::rawControlCommands(baseUrl,
+                                                                   {"CWD " + servedPath + "\r\n",
+                                                                    "RNFR sub\r\n",
+                                                                    "RNTO sub/inner.txt\r\n",
+                                                                    "RNFR a.txt\r\n",
+                                                                    "RNTO b.txt\r\n"});
+    ASSERT_EQ(CURLE_OK, exchange.curlCode) << exchange.controlLog;
+    ASSERT_EQ(5u, exchange.replies.size()) << exchange.controlLog;
+    EXPECT_EQ(0u, exchange.replies[1].rfind("350", 0)) << exchange.controlLog;
+    EXPECT_NE(0u, exchange.replies[2].rfind("250", 0))
+        << "Moving a folder into itself succeeded. Control log:\n"
+        << exchange.controlLog;
+    EXPECT_EQ(0u, exchange.replies[4].rfind("250", 0)) << exchange.controlLog;
+
+    auto renamed = makeUniqueFrom(api->getNodeByHandle(fileNode->getHandle()));
+    ASSERT_TRUE(renamed);
+    EXPECT_EQ("b.txt", std::string{renamed->getName() ? renamed->getName() : ""});
+    auto inner = makeUniqueFrom(api->getNodeByHandle(innerNode->getHandle()));
+    EXPECT_TRUE(inner) << "A later rename deleted the destination of a rename that failed";
+}
+
+/**
  * One control connection can use a second local link without losing the link it works in.
  *
  * A command whose path carries the token of another link is authorized by that token for that
  * command only. If the token replaced the one of the session, every later command relative to the
  * working directory, which sits under the first link, would be refused. A client that named a node
- * of a second link once could then no longer reach the folder it is in.
+ * of a second link once could then no longer reach the folder it is in. A rename that starts with
+ * a path under the second link still has to complete, because RNTO checks the node against the
+ * token RNFR was authorized with.
  */
 TEST_F(SdkFtpServerTest, SecondLinkOnOneConnectionKeepsTheWorkingLink)
 {
@@ -3157,7 +3525,8 @@ TEST_F(SdkFtpServerTest, SecondLinkOnOneConnectionKeepsTheWorkingLink)
     // A different size than the working file, so each SIZE reply shows which file it measured.
     const std::string otherName = "other.txt";
     const std::string otherContent = "payload of the other link, longer";
-    ASSERT_NE(uploadFile(0, otherName, otherContent, otherFolder.get()), nullptr);
+    std::unique_ptr<MegaNode> otherNode = uploadFile(0, otherName, otherContent, otherFolder.get());
+    ASSERT_NE(otherNode, nullptr);
 
     auto server = scopedFtpServer(api);
     ASSERT_TRUE(server);
@@ -3178,16 +3547,20 @@ TEST_F(SdkFtpServerTest, SecondLinkOnOneConnectionKeepsTheWorkingLink)
                                   std::string{otherFolder->getName()};
 
     const std::string newFolderName = "made_in_working_link";
+    const std::string renamedName = "other_renamed.txt";
     const FtpExchange exchange =
         FtpTestClient::rawControlCommands(baseUrl,
                                           {"CWD " + workingPath + "\r\n",
                                            "SIZE " + otherPath + "/" + otherName + "\r\n",
                                            "SIZE " + workingName + "\r\n",
-                                           "MKD " + newFolderName + "\r\n"});
+                                           "MKD " + newFolderName + "\r\n",
+                                           "RNFR " + otherPath + "/" + otherName + "\r\n",
+                                           "RNTO " + renamedName + "\r\n",
+                                           "SIZE " + workingName + "\r\n"});
     ASSERT_EQ(CURLE_OK, exchange.curlCode)
         << "Control sequence failed: " << curl_easy_strerror(exchange.curlCode) << "\n"
         << exchange.controlLog;
-    ASSERT_EQ(exchange.replies.size(), 4u) << exchange.controlLog;
+    ASSERT_EQ(exchange.replies.size(), 7u) << exchange.controlLog;
 
     const auto startsWith = [](const std::string& reply, const std::string& prefix)
     {
@@ -3208,10 +3581,28 @@ TEST_F(SdkFtpServerTest, SecondLinkOnOneConnectionKeepsTheWorkingLink)
     EXPECT_TRUE(startsWith(exchange.replies[3], "257"))
         << "MKD in the working directory was refused after the other link was used. Control log:\n"
         << exchange.controlLog;
+    EXPECT_TRUE(startsWith(exchange.replies[4], "350"))
+        << "RNFR through the other link was refused. Control log:\n"
+        << exchange.controlLog;
+    EXPECT_TRUE(startsWith(exchange.replies[5], "250"))
+        << "RNTO of a node named through the other link was refused. Control log:\n"
+        << exchange.controlLog;
+    EXPECT_TRUE(startsWith(exchange.replies[6], workingSize))
+        << "The rename through the other link moved the session away from the working link. "
+           "Control log:\n"
+        << exchange.controlLog;
 
     std::unique_ptr<MegaNode> newFolder{
         api->getChildNode(workingFolder.get(), newFolderName.c_str())};
     EXPECT_NE(newFolder, nullptr) << "MKD did not create the folder in the working directory";
+
+    std::unique_ptr<MegaNode> renamedNode{api->getNodeByHandle(otherNode->getHandle())};
+    ASSERT_NE(renamedNode, nullptr);
+    ASSERT_NE(renamedNode->getName(), nullptr);
+    EXPECT_EQ(renamedName, std::string{renamedNode->getName()})
+        << "The node named through the other link was not renamed";
+    EXPECT_EQ(otherFolder->getHandle(), renamedNode->getParentHandle())
+        << "The rename moved the node out of its folder";
 }
 
 /**

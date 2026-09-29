@@ -41882,7 +41882,6 @@ void MegaFTPServer::getPermissionsString(int permissions, char *permsString)
 MegaFTPServer::MegaFTPServer(MegaApiImpl *megaApi, string basePath, int dataportBegin, int dataPortEnd, bool useTLS, string certificatepath, string keypath)
 : MegaTCPServer(megaApi, basePath, useTLS, certificatepath, keypath)
 {
-    nodeHandleToRename = UNDEF;
     this->pport = dataportBegin;
     this->dataportBegin = dataportBegin;
     this->dataPortEnd = dataPortEnd;
@@ -43498,10 +43497,12 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
         }
         case FTP_CMD_RNFR:
         {
-            MegaNode *nodetoRename = getNodeByFtpPath(ftpctx, ftpctx->arg1);
+            string nodeToken;
+            MegaNode* nodetoRename = getNodeByFtpPath(ftpctx, ftpctx->arg1, &nodeToken);
             if (nodetoRename)
             {
-                this->nodeHandleToRename = nodetoRename->getHandle();
+                ftpctx->nodeHandleToRename = nodetoRename->getHandle();
+                ftpctx->linkTokenToRename = nodeToken;
                 response = "350 Pending RNTO";
                 delete nodetoRename;
             }
@@ -43537,19 +43538,43 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
         }
         case FTP_CMD_RNTO:
         {
-            if (this->nodeHandleToRename == UNDEF)
+            // RNTO consumes what RNFR left pending, whatever the outcome. Take it now and clear
+            // the session, so that no exit from here leaves a node pending. A pending node that
+            // outlives its RNTO is one a later RNTO acts on without an RNFR of its own.
+            const MegaHandle handleToRename = ftpctx->nodeHandleToRename;
+            const string tokenToRename = ftpctx->linkTokenToRename;
+            ftpctx->nodeHandleToRename = UNDEF;
+            ftpctx->linkTokenToRename.clear();
+
+            if (handleToRename == UNDEF)
             {
                 response = "503 Bad sequence of commands, required RNFR first";
             }
             else
             {
-                MegaNode *nodeToRename = ftpctx->megaApi->getNodeByHandle(this->nodeHandleToRename);
+                MegaNode* nodeToRename = ftpctx->megaApi->getNodeByHandle(handleToRename);
+                // RNFR resolved the node through getNodeByFtpPath(), which authorized it. RNTO
+                // arrives as a separate command and starts from a stored handle, so it never goes
+                // through that path. The authorization can be gone by now, the link may have been
+                // revoked or may have expired in between, so check it again here, against the
+                // token RNFR was authorized with.
+                if (nodeToRename && !isFtpTokenAuthorizedForHandle(tokenToRename, handleToRename))
+                {
+                    LOG_warn << "Ftp client trying to rename a node it is not authorized for";
+                    delete nodeToRename;
+                    nodeToRename = NULL;
+                }
+
                 if (nodeToRename)
                 {
+                    // A node already at the destination is deleted once the rename succeeds, so
+                    // the renamed node replaces it. A destination that resolves to the renamed
+                    // node itself has nothing to replace.
                     MegaNode *n = getNodeByFtpPath(ftpctx, ftpctx->arg1);
-                    if (n)
+                    if (n && n->getHandle() == handleToRename)
                     {
-                        ftpctx->nodeToDeleteAfterMove = n;
+                        delete n;
+                        n = NULL;
                     }
 
                     MegaNode *newParentNode = NULL;
@@ -43562,7 +43587,6 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                         {
                             response = "553 Requested action not taken: Invalid destiny";
                             delete n;
-                            ftpctx->nodeToDeleteAfterMove = NULL;
                             delete nodeToRename;
                             break;
                         }
@@ -43581,9 +43605,12 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
 
                     if (newName.size())
                     {
+                        // Handed over only now, right before the request that takes it on
+                        // completion, so no other exit from here shares it with that callback.
+                        ftpctx->nodeToDeleteAfterMove = n;
                         if (newParentNode && newParentNode->getHandle() != nodeToRename->getParentHandle())
                         {
-                            newNameAfterMove = newName;
+                            ftpctx->newNameAfterMove = newName;
                             ftpctx->megaApi->moveNode(nodeToRename, newParentNode, ftpctx);
                             delayresponse = true;
                         }
@@ -43597,7 +43624,6 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                     {
                         response = "553 Requested action not taken. Invalid destiny";
                         delete n;
-                        ftpctx->nodeToDeleteAfterMove = NULL;
                     }
                     delete newParentNode;
                     delete nodeToRename;
@@ -43606,8 +43632,6 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                 {
                     response = "553 Requested action not taken. Origin not found: no longer available";
                 }
-
-                nodeHandleToRename = UNDEF;
             }
             break;
         }
@@ -43885,6 +43909,7 @@ MegaFTPContext::MegaFTPContext()
     pasiveport = -1;
     ftpDataServer = NULL;
     nodeToDeleteAfterMove = NULL;
+    nodeHandleToRename = UNDEF;
     uv_mutex_init(&mutex_responses);
     uv_mutex_init(&mutex_nodeToDownload);
 }
@@ -43902,8 +43927,16 @@ MegaFTPContext::~MegaFTPContext()
         server->fsAccess->unlinklocal(localPath);
         tmpFileName = "";
     }
+    delete nodeToDeleteAfterMove;
     uv_mutex_destroy(&mutex_responses);
     uv_mutex_destroy(&mutex_nodeToDownload);
+}
+
+std::unique_ptr<MegaNode> MegaFTPContext::takeNodeToDeleteAfterMove()
+{
+    std::unique_ptr<MegaNode> node{nodeToDeleteAfterMove};
+    nodeToDeleteAfterMove = NULL;
+    return node;
 }
 
 void MegaFTPContext::onTransferStart(MegaApi*, MegaTransfer*) {}
@@ -43998,13 +44031,12 @@ void MegaFTPContext::onRequestFinish(MegaApi *, MegaRequest *request, MegaError 
     }
     else if (request->getType() == MegaRequest::TYPE_RENAME)
     {
+        std::unique_ptr<MegaNode> replacedNode = takeNodeToDeleteAfterMove();
         if (e->getErrorCode() == MegaError::API_OK )
         {
-            if (nodeToDeleteAfterMove)
+            if (replacedNode)
             {
-                this->megaApi->remove(nodeToDeleteAfterMove, false, this);
-                nodeToDeleteAfterMove = NULL;
-                delete nodeToDeleteAfterMove;
+                this->megaApi->remove(replacedNode.get(), false, this);
             }
             else
             {
@@ -44020,20 +44052,19 @@ void MegaFTPContext::onRequestFinish(MegaApi *, MegaRequest *request, MegaError 
     {
         if (e->getErrorCode() == MegaError::API_OK)
         {
-            if (ftpserver->newNameAfterMove.size())
+            if (newNameAfterMove.size())
             {
                 MegaNode *nodetoRename = this->megaApi->getNodeByHandle(request->getNodeHandle());
                 if (!nodetoRename)
                 {
+                    takeNodeToDeleteAfterMove();
                     MegaFTPServer::returnFtpCodeAsync(this, 550, "Moved node not found");
                 }
-                else if (!strcmp(nodetoRename->getName(), ftpserver->newNameAfterMove.c_str()))
+                else if (!strcmp(nodetoRename->getName(), newNameAfterMove.c_str()))
                 {
-                    if (nodeToDeleteAfterMove)
+                    if (std::unique_ptr<MegaNode> replacedNode = takeNodeToDeleteAfterMove())
                     {
-                        this->megaApi->remove(nodeToDeleteAfterMove, false, this);
-                        nodeToDeleteAfterMove = NULL;
-                        delete nodeToDeleteAfterMove;
+                        this->megaApi->remove(replacedNode.get(), false, this);
                     }
                     else
                     {
@@ -44042,17 +44073,16 @@ void MegaFTPContext::onRequestFinish(MegaApi *, MegaRequest *request, MegaError 
                 }
                 else
                 {
-                    this->megaApi->renameNode(nodetoRename, ftpserver->newNameAfterMove.c_str(), this);
+                    // The rename that completes the move takes the node to delete.
+                    this->megaApi->renameNode(nodetoRename, newNameAfterMove.c_str(), this);
                 }
                 delete nodetoRename;
             }
             else
             {
-                if (nodeToDeleteAfterMove)
+                if (std::unique_ptr<MegaNode> replacedNode = takeNodeToDeleteAfterMove())
                 {
-                    this->megaApi->remove(nodeToDeleteAfterMove, false, this);
-                    nodeToDeleteAfterMove = NULL;
-                    delete nodeToDeleteAfterMove;
+                    this->megaApi->remove(replacedNode.get(), false, this);
                 }
                 else
                 {
@@ -44062,6 +44092,7 @@ void MegaFTPContext::onRequestFinish(MegaApi *, MegaRequest *request, MegaError 
         }
         else
         {
+            takeNodeToDeleteAfterMove();
             MegaFTPServer::returnFtpCodeAsyncBasedOnRequestError(this, e);
         }
     }

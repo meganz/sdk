@@ -7282,7 +7282,26 @@ public:
     // when the request completes, by which time arg1 may hold the next command.
     std::string folderPathToCreate;
 
+    // Node that RNTO found at the destination. Deleting it once the rename or move succeeds makes
+    // the renamed node replace it. RNTO sets it right before starting that rename or move, and
+    // every completion of it takes the node, see takeNodeToDeleteAfterMove().
     MegaNode *nodeToDeleteAfterMove;
+    std::unique_ptr<MegaNode> takeNodeToDeleteAfterMove();
+
+    // Node RNFR named and RNTO is going to rename. A rename is one sequence of two commands on a
+    // single control connection, so the pending node belongs to the session. Keeping it on the
+    // server let a session finish a rename that another session had started, with the target
+    // authorized by the other session only. See MegaFTPServer::isFtpSessionAuthorizedForHandle().
+    MegaHandle nodeHandleToRename;
+
+    // Token that authorized the node RNFR named. RNFR may name the node through a path that carries
+    // a token of its own, which does not become the session token, so RNTO checks the node again
+    // against this one.
+    std::string linkTokenToRename;
+
+    // Name the node has to end up with once the move RNTO started completes. Per session for the
+    // same reason as nodeHandleToRename, two moves at once would otherwise share one name.
+    std::string newNameAfterMove;
 
     uv_mutex_t mutex_responses;
     std::list<std::string> responses;
@@ -7362,8 +7381,6 @@ protected:
 
     std::string crlfout;
 
-    MegaHandle nodeHandleToRename;
-
     int pport;
     int dataportBegin;
     int dataPortEnd;
@@ -7398,9 +7415,6 @@ protected:
     virtual void processOnExitHandleClose(MegaTCPServer* tcpServer);
 
 public:
-
-    std::string newNameAfterMove;
-
     MegaFTPServer(MegaApiImpl *megaApi, string basePath, int dataportBegin, int dataPortEnd, bool useTLS = false, std::string certificatepath = std::string(), std::string keypath = std::string());
     virtual ~MegaFTPServer();
 
