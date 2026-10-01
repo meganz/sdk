@@ -11975,10 +11975,10 @@ MegaStringList *MegaApiImpl::httpServerGetWebDavLinks()
     for (std::set<handle>::iterator it = handles.begin(); it != handles.end(); ++it)
     {
         handle h = *it;
-        MegaNode *n = getNodeByHandle(h);
+        auto n = makeUniqueFrom(getNodeByHandle(h));
         if (n)
         {
-            unique_ptr<char[]> link(httpServer->getWebDavLink(n));
+            unique_ptr<char[]> link(httpServer->getWebDavLink(n.get()));
             listoflinks.push_back(link.get());
         }
     }
@@ -12346,10 +12346,10 @@ MegaStringList *MegaApiImpl::ftpServerGetLinks()
     for (std::set<handle>::iterator it = handles.begin(); it != handles.end(); ++it)
     {
         handle h = *it;
-        MegaNode *n = getNodeByHandle(h);
+        auto n = makeUniqueFrom(getNodeByHandle(h));
         if (n)
         {
-            unique_ptr<char[]> link(ftpServer->getLink(n, "ftp"));
+            unique_ptr<char[]> link(ftpServer->getLink(n.get(), "ftp"));
             listoflinks.push_back(link.get());
         }
     }
