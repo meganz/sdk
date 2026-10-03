@@ -1472,3 +1472,69 @@ TEST_F(SdkTestFolderBatchController, SingleFileBatchFailingBeforeItsTransferRepo
     fs::remove(blockedDest, ignoredEc);
     EXPECT_EQ(MegaError::API_OK, doDeleteNode(0, fileNode.get()));
 }
+
+TEST_F(SdkTestFolderBatchController, RubbishRootAfterFileItemKeepsItsDestination)
+{
+    static const std::string logPre{getLogPrefix()};
+    static const std::string kFileItemAppData{"fileItemAppData"};
+    static const std::string kRubbishItemAppData{"rubbishItemAppData"};
+
+    LOG_info << logPre << "starting";
+
+    std::unique_ptr<MegaNode> rubbish{megaApi[0]->getRubbishNode()};
+    ASSERT_TRUE(rubbish);
+
+    const std::string looseName = getFilePrefix() + "looseFile";
+    std::unique_ptr<MegaNode> looseNode = uploadLooseFile(looseName);
+    ASSERT_TRUE(looseNode);
+
+    const std::string trashedName = getFilePrefix() + "trashedFile";
+    std::unique_ptr<MegaNode> trashedNode = uploadLooseFile(trashedName);
+    ASSERT_TRUE(trashedNode);
+    ASSERT_EQ(MegaError::API_OK, doMoveNode(0, nullptr, trashedNode.get(), rubbish.get()));
+
+    std::error_code ignoredEc;
+    const fs::path dest = fs::current_path() / (getFilePrefix() + "mixedRootDest");
+    fs::remove_all(dest, ignoredEc);
+    ASSERT_TRUE(fs::create_directories(dest));
+
+    BatchObserver obs;
+    NiceMock<MockTransferListener> subTransferListener{megaApi[0].get()};
+    observeSubTransfers(subTransferListener, obs);
+
+    BatchListener listener{megaApi[0].get()};
+    const std::string destParent = path_u8string(dest / "");
+    std::unique_ptr<MegaDownloadItemList> items{MegaDownloadItemList::createInstance()};
+    items->add(looseNode.get(), destParent.c_str(), nullptr, kFileItemAppData.c_str());
+    items->add(rubbish.get(), destParent.c_str(), nullptr, kRubbishItemAppData.c_str());
+
+    LOG_info << logPre << "downloading the batch";
+    megaApi[0]->startDownloadBatch(items.get(),
+                                   nullptr,
+                                   MegaTransfer::COLLISION_CHECK_FINGERPRINT,
+                                   MegaTransfer::COLLISION_RESOLUTION_OVERWRITE,
+                                   &listener);
+    ASSERT_TRUE(listener.waitForFinish(std::chrono::minutes{3})) << "Batch download never finished";
+    {
+        std::lock_guard<std::mutex> g{listener.mMutex};
+        EXPECT_EQ(MegaError::API_OK, listener.mError) << "The batch should have succeeded";
+    }
+
+    EXPECT_TRUE(fs::is_regular_file(dest / looseName)) << "Missing the file item";
+    EXPECT_TRUE(fs::is_regular_file(dest / rubbish->getName() / trashedName))
+        << "The Rubbish Bin's direct file should land under its own local folder";
+    EXPECT_FALSE(fs::exists(dest / trashedName))
+        << "The Rubbish Bin's direct file must not land in the file item's folder";
+
+    {
+        std::lock_guard<std::mutex> g{obs.mutex};
+        EXPECT_EQ(0, obs.subTransfersFailed);
+        EXPECT_EQ(kFileItemAppData, obs.subTransferAppData[looseName]);
+        EXPECT_EQ(kRubbishItemAppData, obs.subTransferAppData[trashedName])
+            << "The Rubbish Bin's direct file should carry the Rubbish item's own appData";
+    }
+
+    EXPECT_EQ(MegaError::API_OK, doDeleteNode(0, looseNode.get()));
+    EXPECT_EQ(MegaError::API_OK, doDeleteNode(0, trashedNode.get()));
+    fs::remove_all(dest, ignoredEc);
+}

@@ -35481,6 +35481,12 @@ int MegaFolderDownloadBatchController::resolvedState(const Error& e, bool cancel
     return MegaRecursiveOperation::resolvedState(e, cancelledByUser);
 }
 
+static bool isFolderDownloadContainer(int type)
+{
+    return type == MegaNode::TYPE_FOLDER || type == MegaNode::TYPE_ROOT ||
+           type == MegaNode::TYPE_VAULT || type == MegaNode::TYPE_RUBBISH;
+}
+
 MegaFolderDownloadBatchController::scanFolder_result
     MegaFolderDownloadBatchController::scanItems(unsigned& fileAddedCount, Error& e)
 {
@@ -35588,6 +35594,14 @@ MegaFolderDownloadBatchController::scanFolder_result
             continue;
         }
 
+        if (!isFolderDownloadContainer(item->getType()))
+        {
+            LOG_warn << "Batch download: item " << i << " has unexpected node type "
+                     << item->getType() << ", skipping";
+
+            continue;
+        }
+
         // Only a file can be undeleted
         if (undelete)
         {
@@ -35691,14 +35705,16 @@ MegaFolderDownloadController::scanFolder_result MegaFolderDownloadController::sc
         return scanFolder_cancelled;
     }
 
-    recursive++;
-    size_t index = 0;
-    if (node->getType() == FOLDERNODE || node->getType() == ROOTNODE)
+    if (!isFolderDownloadContainer(node->getType()))
     {
-       // If node is a folder or root node, store it's localPath, along with a vector with it's children file nodes
-       mLocalTree.emplace_back(LocalTree(localpath, fsType));
-       index = mLocalTree.size() - 1;
+        LOG_err << "Folder download: unexpected node type " << node->getType() << ": " << localpath;
+        return scanFolder_failed;
     }
+
+    recursive++;
+
+    mLocalTree.emplace_back(LocalTree(localpath, fsType));
+    const size_t index = mLocalTree.size() - 1;
 
     // Total file count is reported during the collision checking, keep 0 here so the scan phase
     // only advances the folder count.
