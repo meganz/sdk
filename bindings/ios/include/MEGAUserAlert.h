@@ -47,6 +47,10 @@ typedef NS_ENUM(NSInteger, MEGAUserAlertType) {
     MEGAUserAlertTypeScheduledMeetingNew,
     MEGAUserAlertTypeScheduledMeetingDeleted,
     MEGAUserAlertTypeScheduledMeetingUpdated,
+    MEGAUserAlertTypeSetTakedown,
+    MEGAUserAlertTypeSetTakedownReinstated,
+    MEGAUserAlertTypeLinkActivity,
+    MEGAUserAlertTypePublicUpload,
     MEGAUserAlertTypeTotal
 };
 
@@ -116,6 +120,9 @@ NS_ASSUME_NONNULL_BEGIN
  *
  * This value is valid for user related alerts.
  *
+ * MEGAUserAlertTypePublicUpload never has an uploader. The upload is anonymous, so
+ * this value is UNDEF. MEGAUserAlertTypeLinkActivity also has no related user.
+ *
  * @return the associated user's handle, otherwise UNDEF
  */
 @property (readonly, nonatomic) uint64_t userHandle;
@@ -124,6 +131,10 @@ NS_ASSUME_NONNULL_BEGIN
  * @brief The handle of a node related to the alert
  *
  * This value is valid for alerts that relate to a single node.
+ * MEGAUserAlertTypeLinkActivity is the handle of the node of the public link.
+ * It is UNDEF if the node with this link is not found.
+ * MEGAUserAlertTypePublicUpload is the handle of the folder with the uploaded nodes.
+ * It is UNDEF if the folder is not known.
  *
  * This value is also valid for the following alerts:
  * MEGAUserAlertTypeScheduledMeetingNew (chatid),
@@ -155,6 +166,9 @@ NS_ASSUME_NONNULL_BEGIN
  * This value is valid for alerts that relate to another user, provided the
  * user could be looked up at the time the alert arrived. If it was not available,
  * this function will return false and the client can request it via the userHandle.
+ *
+ * MEGAUserAlertTypePublicUpload never has an uploader. The upload is anonymous, so
+ * this value is nil. MEGAUserAlertTypeLinkActivity also has no related user.
  */
 @property (nonatomic, readonly, nullable) NSString *email;
 
@@ -164,6 +178,8 @@ NS_ASSUME_NONNULL_BEGIN
  * This value is valid for those alerts that relate to a single path, provided
  * it could be looked up from the cached nodes at the time the alert arrived.
  * Otherwise, it may be obtainable via the nodeHandle.
+ * MEGAUserAlertTypeLinkActivity and MEGAUserAlertTypePublicUpload can also have
+ * a path, if the node was found in the cache.
  */
 @property (nonatomic, readonly, nullable) NSString *path;
 
@@ -173,6 +189,8 @@ NS_ASSUME_NONNULL_BEGIN
  * This value is valid for those alerts that relate to a single name, provided
  * it could be looked up from the cached nodes at the time the alert arrived.
  * Otherwise, it may be obtainable via the nodeHandle.
+ * MEGAUserAlertTypeLinkActivity and MEGAUserAlertTypePublicUpload can also have
+ * a name, if the node was found in the cache.
  */
 @property (nonatomic, readonly, nullable) NSString *name;
 
@@ -256,6 +274,8 @@ NS_ASSUME_NONNULL_BEGIN
  * This value is valid for these alerts:
  * MEGAUserAlertTypeNewShareNodes (0: folder count 1: file count )
  * MEGAUserAlertTypeRemovedSharesNodes (0: item count )
+ * MEGAUserAlertTypeLinkActivity (0: total number of views. 1: total number of downloads)
+ * MEGAUserAlertTypePublicUpload (0: folder count. 1: file count)
  *
  * @return Number related to this request, or -1 if the index is invalid
  */
@@ -266,10 +286,23 @@ NS_ASSUME_NONNULL_BEGIN
  *
  * This value is valid for index 0 for all requests, indicating when the alert occurred.
  * Additionally MEGAUserAlertTypePaymentReminder index 1 is the timestamp of the expiry of the period.
+ * Additionally MEGAUserAlertTypeLinkActivity index 1 is the timestamp of the first access to the link.
  *
  * @return Timestamp related to this request, or -1 if the index is invalid
  */
 - (int64_t)timestampAtIndex:(NSUInteger)index;
+
+/**
+ * @brief Returns a handle related to this alert
+ *
+ * This value is valid for these alerts:
+ * MEGAUserAlertTypeNewShareNodes (folders and files)
+ * MEGAUserAlertTypePublicUpload (folders and files, in the same order as MEGAUserAlertTypeNewShareNodes)
+ * MEGAUserAlertTypeLinkActivity (0: public handle of the link, see MEGANode::publicHandle)
+ *
+ * @return Handle related to this alert, or INVALID_HANDLE if the index is invalid
+ */
+- (uint64_t)handleAtIndex:(NSUInteger)index;
 
 /**
  * @brief Returns an additional string, related to the alert

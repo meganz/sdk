@@ -47,6 +47,7 @@ void TreeFilters::start(JSONSplitter::FiltersChain& filtersChain, std::function<
     if (!mClient.loggedIntoFolder())
     {
         mClient.useralerts.beginNotingSharedNodes();
+        mClient.useralerts.beginNotingOwnNodes();
     }
 }
 
@@ -57,6 +58,7 @@ void TreeFilters::end(JSONSplitter::FiltersChain& filtersChain)
     if (!mClient.loggedIntoFolder())
     {
         mClient.useralerts.convertNotedSharedNodes(true, mOriginatingUser);
+        mClient.useralerts.convertNotedOwnNodes();
     }
 
     clear(filtersChain);
@@ -157,6 +159,15 @@ void TreeFilters::initFilters()
                      {
                          execPreActionOnce();
                          mOriginatingUser = json->gethandle(MegaClient::USERHANDLE);
+                         return JSONSplitter::CallbackResult::SUCCESS;
+                     });
+
+    mFilters.emplace("{[a{\"puf",
+                     [this](JSON* json)
+                     {
+                         execPreActionOnce();
+                         mClient.useralerts.notePublicUploadFolder(
+                             json->gethandle(MegaClient::NODEHANDLE));
                          return JSONSplitter::CallbackResult::SUCCESS;
                      });
 }

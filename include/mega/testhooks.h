@@ -705,6 +705,9 @@ namespace mega {
         // introduced.
         std::function<void(std::unique_ptr<HttpReq>&)> interceptSCRequest;
         std::function<void(std::unique_ptr<HttpReq>&)> interceptSCChunk;
+        // Per-client, read on the client thread before a successful sc50 (user alerts) response
+        // is parsed. It can change the response body.
+        std::function<void(std::string&)> interceptSCUserAlertsResponse;
         // Called when an HTTP 1xx (e.g. the 103 heartbeat) is received, with the status code and
         // the receiving request's id. Used to observe server heartbeats from tests (the id lets a
         // test tell heartbeats on one request from another).
@@ -957,6 +960,7 @@ namespace mega {
             onDownloadFailed = std::move(other.onDownloadFailed);
             interceptSCRequest = std::move(other.interceptSCRequest);
             interceptSCChunk = std::move(other.interceptSCChunk);
+            interceptSCUserAlertsResponse = std::move(other.interceptSCUserAlertsResponse);
             onLimitMaxReqSize = std::move(other.onLimitMaxReqSize);
             onHookNumberOfConnections = std::move(other.onHookNumberOfConnections);
             onHookDownloadRequestSingleUrl = std::move(other.onHookDownloadRequestSingleUrl);

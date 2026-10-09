@@ -138,6 +138,10 @@ using namespace mega;
     return self.megaUserAlert ? self.megaUserAlert->getTimestamp((unsigned int) index) : -1;
 }
 
+- (uint64_t)handleAtIndex:(NSUInteger)index {
+    return self.megaUserAlert ? self.megaUserAlert->getHandle((unsigned int) index) : ::mega::INVALID_HANDLE;
+}
+
 - (nullable NSString *)stringAtIndex:(NSUInteger)index {
     if (!self.megaUserAlert) return nil;
     

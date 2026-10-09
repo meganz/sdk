@@ -788,55 +788,80 @@ UserAlert::NewSharedNodes::NewSharedNodes(handle uh,
     assert(!ISUNDEF(uh));
 }
 
+// Get wording for the number of files and folders added
+static string nodeCountText(size_t folderCount, size_t fileCount)
+{
+    ostringstream notificationText;
+    if ((folderCount > 1) && (fileCount > 1))
+    {
+        notificationText << folderCount << " folders and " << fileCount << " files";
+    }
+    else if ((folderCount > 1) && (fileCount == 1))
+    {
+        notificationText << folderCount << " folders and 1 file";
+    }
+    else if ((folderCount == 1) && (fileCount > 1))
+    {
+        notificationText << "1 folder and " << fileCount << " files";
+    }
+    else if ((folderCount == 1) && (fileCount == 1))
+    {
+        notificationText << "1 folder and 1 file";
+    }
+    else if (folderCount > 1)
+    {
+        notificationText << folderCount << " folders";
+    }
+    else if (fileCount > 1)
+    {
+        notificationText << fileCount << " files";
+    }
+    else if (folderCount == 1)
+    {
+        notificationText << "1 folder";
+    }
+    else if (fileCount == 1)
+    {
+        notificationText << "1 file";
+    }
+    else
+    {
+        notificationText << "nothing";
+    }
+    return notificationText.str();
+}
+
 void UserAlert::NewSharedNodes::text(string& header, string& title, MegaClient* mc)
 {
     updateEmail(mc);
-    ostringstream notificationText;
 
-    // Get wording for the number of files and folders added
     const auto folderCount = folderNodeHandles.size();
     const auto fileCount = fileNodeHandles.size();
-    if ((folderCount > 1) && (fileCount > 1)) {
-        notificationText << folderCount << " folders and " << fileCount << " files";
-    }
-    else if ((folderCount > 1) && (fileCount == 1)) {
-        notificationText << folderCount << " folders and 1 file";
-    }
-    else if ((folderCount == 1) && (fileCount > 1)) {
-        notificationText << "1 folder and " << fileCount << " files";
-    }
-    else if ((folderCount == 1) && (fileCount == 1)) {
-        notificationText << "1 folder and 1 file";
-    }
-    else if (folderCount > 1) {
-        notificationText << folderCount << " folders";
-    }
-    else if (fileCount > 1) {
-        notificationText << fileCount << " files";
-    }
-    else if (folderCount == 1) {
-        notificationText << "1 folder";
-    }
-    else if (fileCount == 1) {
-        notificationText << "1 file";
-    }
-    else {
-        notificationText << "nothing";
-    }
+    const string notificationText = nodeCountText(folderCount, fileCount);
 
     // Set wording of the title
     if (!email().empty())
     {
-        title = email() + " added " + notificationText.str();
+        title = email() + " added " + notificationText;
     }
     else if ((fileCount + folderCount) > 1)
     {
-        title = notificationText.str() + " have been added";
+        title = notificationText + " have been added";
     }
-    else {
-        title = notificationText.str() + " has been added";
+    else
+    {
+        title = notificationText + " has been added";
     }
     header = email();
+}
+
+static void serializeHandles(CacheableWriter& w, const vector<handle>& handles)
+{
+    w.serializecompressedu64(handles.size());
+    for (handle h: handles)
+    {
+        w.serializehandle(h);
+    }
 }
 
 bool UserAlert::NewSharedNodes::serialize(string* d) const
@@ -844,20 +869,34 @@ bool UserAlert::NewSharedNodes::serialize(string* d) const
     Base::serialize(d);
     CacheableWriter w(*d);
     w.serializehandle(parentHandle);
-
-    w.serializecompressedu64(fileNodeHandles.size());
-    for (auto& h : fileNodeHandles)
-    {
-        w.serializehandle(h);
-    }
-
-    w.serializecompressedu64(folderNodeHandles.size());
-    for (auto& h : folderNodeHandles)
-    {
-        w.serializehandle(h);
-    }
-
+    serializeHandles(w, fileNodeHandles);
+    serializeHandles(w, folderNodeHandles);
     w.serializeexpansionflags();
+    return true;
+}
+
+static bool unserializeHandles(CacheableReader& r, vector<handle>& handles)
+{
+    uint64_t n = 0;
+    if (!r.unserializecompressedu64(n))
+    {
+        return false;
+    }
+
+    // The count comes from the cache, so a damaged record must not make a huge allocation
+    if (n > static_cast<uint64_t>(r.end - r.ptr) / sizeof(handle))
+    {
+        return false;
+    }
+
+    handles.assign(static_cast<size_t>(n), UNDEF);
+    for (auto& h: handles)
+    {
+        if (!r.unserializehandle(h))
+        {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -870,52 +909,23 @@ UserAlert::NewSharedNodes* UserAlert::NewSharedNodes::unserialize(string* d, uns
     }
 
     handle ph = 0;
+    vector<handle> fileHandles;
+    vector<handle> folderHandles;
+    unsigned char expF[8];
 
     CacheableReader r(*d);
-    if (r.unserializehandle(ph))
+    if (r.unserializehandle(ph) && unserializeHandles(r, fileHandles) &&
+        unserializeHandles(r, folderHandles) && r.unserializeexpansionflags(expF, 0))
     {
-        uint64_t n = 0;
-        if (r.unserializecompressedu64(n))
-        {
-            vector<handle> vh1(static_cast<size_t>(n), 0);
-            if (n)
-            {
-                for (auto& h1 : vh1)
-                {
-                    if (!r.unserializehandle(h1))
-                    {
-                        return nullptr;
-                    }
-                }
-            }
-
-            n = 0;
-            if (r.unserializecompressedu64(n))
-            {
-                vector<handle> vh2(static_cast<size_t>(n), 0);
-                if (n)
-                {
-                    for (auto& h2 : vh2)
-                    {
-                        if (!r.unserializehandle(h2))
-                        {
-                            return nullptr;
-                        }
-                    }
-                }
-
-                unsigned char expF[8];
-                if (!r.unserializeexpansionflags(expF, 0))
-                {
-                    return nullptr;
-                }
-
-                auto* nsn = new NewSharedNodes(p->userHandle, ph, p->timestamp, id, std::move(vh1), std::move(vh2));
-                nsn->setRelevant(p->relevant);
-                nsn->setSeen(p->seen);
-                return nsn;
-            }
-        }
+        auto* nsn = new NewSharedNodes(p->userHandle,
+                                       ph,
+                                       p->timestamp,
+                                       id,
+                                       std::move(fileHandles),
+                                       std::move(folderHandles));
+        nsn->setRelevant(p->relevant);
+        nsn->setSeen(p->seen);
+        return nsn;
     }
 
     return nullptr;
@@ -1468,6 +1478,235 @@ UserAlert::SetTakedown* UserAlert::SetTakedown::unserialize(string* d, unsigned 
         td->setRelevant(p->relevant);
         td->setSeen(p->seen);
         return td;
+    }
+
+    return nullptr;
+}
+
+// For example "1 view" or "2 views"
+static string countText(int64_t count, const char* noun)
+{
+    return std::to_string(count) + " " + noun + (count == 1 ? "" : "s");
+}
+
+UserAlert::LinkActivityStats::LinkActivityStats(UserAlertRaw& un, unsigned int id):
+    Base(un, id)
+{
+    publicHandle = un.gethandle(name_id::ph, MegaClient::NODEHANDLE, UNDEF);
+    views = un.getint64('v', 0);
+    downloads = un.getint64('d', 0);
+    firstAccessTime = un.getint64(makeNameid("ts"), 0);
+    pst.relevant = !ISUNDEF(publicHandle);
+}
+
+UserAlert::LinkActivityStats::LinkActivityStats(handle ph,
+                                                handle nh,
+                                                int64_t viewCount,
+                                                int64_t downloadCount,
+                                                m_time_t firstAccess,
+                                                m_time_t timestamp,
+                                                unsigned int id):
+    Base(name_id::ls, UNDEF, "", timestamp, id),
+    publicHandle{ph},
+    nodeHandle{nh},
+    views{viewCount},
+    downloads{downloadCount},
+    firstAccessTime{firstAccess}
+{
+    pst.relevant = !ISUNDEF(publicHandle);
+}
+
+void UserAlert::LinkActivityStats::updateEmail(MegaClient* mc)
+{
+    if (!ISUNDEF(nodeHandle) || ISUNDEF(publicHandle))
+    {
+        return;
+    }
+
+    nodeHandle = mc->useralerts.nodeHandleForPublicLink(publicHandle);
+}
+
+void UserAlert::LinkActivityStats::text(string& header, string& title, MegaClient* mc)
+{
+    std::shared_ptr<Node> node;
+    if (!ISUNDEF(nodeHandle))
+    {
+        node = mc->nodebyhandle(nodeHandle);
+    }
+
+    ostringstream s;
+    if (node)
+    {
+        s << "New activity on link " << node->displayname();
+    }
+    else
+    {
+        s << "New activity on your shared link";
+    }
+    s << " (" << countText(views, "view") << ", " << countText(downloads, "download") << ")";
+
+    header = "Link activity";
+    title = s.str();
+}
+
+bool UserAlert::LinkActivityStats::serialize(string* d) const
+{
+    Base::serialize(d);
+    CacheableWriter w(*d);
+    w.serializehandle(publicHandle);
+    w.serializehandle(nodeHandle);
+    w.serializecompressedi64(views);
+    w.serializecompressedi64(downloads);
+    w.serializecompressedi64(firstAccessTime);
+    w.serializeexpansionflags();
+
+    return true;
+}
+
+UserAlert::LinkActivityStats* UserAlert::LinkActivityStats::unserialize(string* d, unsigned id)
+{
+    auto p = Base::unserialize(d);
+    if (!p)
+    {
+        return nullptr;
+    }
+
+    handle ph = UNDEF;
+    handle nh = UNDEF;
+    int64_t viewCount = 0;
+    int64_t downloadCount = 0;
+    int64_t firstAccess = 0;
+    unsigned char expF[8];
+
+    CacheableReader r(*d);
+    if (r.unserializehandle(ph) && r.unserializehandle(nh) &&
+        r.unserializecompressedi64(viewCount) && r.unserializecompressedi64(downloadCount) &&
+        r.unserializecompressedi64(firstAccess) && r.unserializeexpansionflags(expF, 0))
+    {
+        auto* ls =
+            new LinkActivityStats(ph, nh, viewCount, downloadCount, firstAccess, p->timestamp, id);
+        ls->setRelevant(p->relevant);
+        ls->setSeen(p->seen);
+        return ls;
+    }
+
+    return nullptr;
+}
+
+UserAlert::PublicUpload::PublicUpload(UserAlertRaw& un, unsigned int id):
+    Base(un, id)
+{
+    // The sc50 entry has only one uploaded node. updateEmail() finds out if it is a folder.
+    handle h = un.gethandle('h', MegaClient::NODEHANDLE, UNDEF);
+    if (!ISUNDEF(h))
+    {
+        fileNodeHandles.push_back(h);
+    }
+    pst.relevant = !ISUNDEF(h);
+}
+
+UserAlert::PublicUpload::PublicUpload(handle ph,
+                                      m_time_t timestamp,
+                                      unsigned int id,
+                                      vector<handle>&& fileHandles,
+                                      vector<handle>&& folderHandles):
+    Base(name_id::puu, UNDEF, "", timestamp, id),
+    parentHandle{ph},
+    fileNodeHandles(std::move(fileHandles)),
+    folderNodeHandles(std::move(folderHandles))
+{}
+
+void UserAlert::PublicUpload::updateEmail(MegaClient* mc)
+{
+    if (!ISUNDEF(parentHandle))
+    {
+        return;
+    }
+
+    // A "puu" entry from sc50 has no node type, so its node was noted as a file
+    for (auto it = fileNodeHandles.begin(); it != fileNodeHandles.end();)
+    {
+        std::shared_ptr<Node> node = mc->nodebyhandle(*it);
+        if (node && node->type == FOLDERNODE)
+        {
+            folderNodeHandles.push_back(*it);
+            it = fileNodeHandles.erase(it);
+        }
+        else
+        {
+            it++;
+        }
+    }
+
+    for (const auto* handles: {&fileNodeHandles, &folderNodeHandles})
+    {
+        for (handle h: *handles)
+        {
+            if (std::shared_ptr<Node> node = mc->nodebyhandle(h))
+            {
+                parentHandle = node->parenthandle;
+                return;
+            }
+        }
+    }
+}
+
+void UserAlert::PublicUpload::text(string& header, string& title, MegaClient* mc)
+{
+    std::shared_ptr<Node> folder;
+    if (!ISUNDEF(parentHandle))
+    {
+        folder = mc->nodebyhandle(parentHandle);
+    }
+
+    if (folder)
+    {
+        title = nodeCountText(folderNodeHandles.size(), fileNodeHandles.size()) + " added to " +
+                folder->displayname();
+    }
+    else
+    {
+        title = "New files uploaded to file request";
+    }
+    header = "File request";
+}
+
+bool UserAlert::PublicUpload::serialize(string* d) const
+{
+    Base::serialize(d);
+    CacheableWriter w(*d);
+    w.serializehandle(parentHandle);
+    serializeHandles(w, fileNodeHandles);
+    serializeHandles(w, folderNodeHandles);
+    w.serializeexpansionflags();
+    return true;
+}
+
+UserAlert::PublicUpload* UserAlert::PublicUpload::unserialize(string* d, unsigned id)
+{
+    auto p = Base::unserialize(d);
+    if (!p)
+    {
+        return nullptr;
+    }
+
+    handle ph = UNDEF;
+    vector<handle> fileHandles;
+    vector<handle> folderHandles;
+    unsigned char expF[8];
+
+    CacheableReader r(*d);
+    if (r.unserializehandle(ph) && unserializeHandles(r, fileHandles) &&
+        unserializeHandles(r, folderHandles) && r.unserializeexpansionflags(expF, 0))
+    {
+        auto* pu = new PublicUpload(ph,
+                                    p->timestamp,
+                                    id,
+                                    std::move(fileHandles),
+                                    std::move(folderHandles));
+        pu->setRelevant(p->relevant);
+        pu->setSeen(p->seen);
+        return pu;
     }
 
     return nullptr;
@@ -2051,6 +2290,12 @@ void UserAlerts::add(UserAlertRaw& un)
     case name_id::ass:
         unb = new SetTakedown(un, nextId());
         break;
+    case name_id::ls:
+        unb = new LinkActivityStats(un, nextId());
+        break;
+    case name_id::puu:
+        unb = new PublicUpload(un, nextId());
+        break;
 #ifdef ENABLE_CHAT
     case name_id::mcsmp:
     {
@@ -2074,6 +2319,8 @@ void UserAlerts::add(UserAlertRaw& un)
 
     if (unb)
     {
+        // add() needs the seen state to decide if the alert can be combined with the previous one
+        unb->setSeen(unb->ts() + lastTimeDelta < m_time());
         add(unb);
     }
 }
@@ -2087,6 +2334,22 @@ UserAlert::Base* UserAlerts::findAlertToCombineWith(const UserAlert::Base* a, na
     }
 
     return nullptr;
+}
+
+template<typename NodesAlert>
+void UserAlerts::combineNodeAlerts(NodesAlert* previous, NodesAlert* added)
+{
+    previous->fileNodeHandles.insert(end(previous->fileNodeHandles),
+                                     begin(added->fileNodeHandles),
+                                     end(added->fileNodeHandles));
+    previous->folderNodeHandles.insert(end(previous->folderNodeHandles),
+                                       begin(added->folderNodeHandles),
+                                       end(added->folderNodeHandles));
+    LOG_debug << "Merged user alert, type " << added->type << " ts " << added->ts();
+
+    notifyAlert(previous, false, 0);
+
+    delete added;
 }
 
 void UserAlerts::add(UserAlert::Base* unb)
@@ -2143,14 +2406,28 @@ void UserAlerts::add(UserAlert::Base* unb)
             if (np->user() == op->user() && np->ts() - op->ts() < 300 &&
                 np->parentHandle == op->parentHandle && !ISUNDEF(np->parentHandle))
             {
-                op->fileNodeHandles.insert(end(op->fileNodeHandles), begin(np->fileNodeHandles), end(np->fileNodeHandles));
-                op->folderNodeHandles.insert(end(op->folderNodeHandles),
-                                             begin(np->folderNodeHandles), end(np->folderNodeHandles));
-                LOG_debug << "Merged user alert, type " << np->type << " ts " << np->ts();
+                combineNodeAlerts(op, np);
+                return;
+            }
+        }
+    }
 
-                notifyAlert(op, false, 0);
-
-                delete unb;
+    // attempt to combine with previous PublicUpload
+    cmb = findAlertToCombineWith(unb, name_id::puu);
+    if (cmb)
+    {
+        // Uploads to the same folder within 5 mins are combined, if the user saw both or none of
+        // them. A new upload must not be hidden in an alert that the user already saw.
+        UserAlert::PublicUpload* np = dynamic_cast<UserAlert::PublicUpload*>(unb);
+        UserAlert::PublicUpload* op = dynamic_cast<UserAlert::PublicUpload*>(cmb);
+        if (np && op && np->seen() == op->seen())
+        {
+            // the parent of an upload from sc50 is known only from its node
+            np->updateEmail(&mc);
+            if (np->ts() - op->ts() < 300 && np->parentHandle == op->parentHandle &&
+                !ISUNDEF(np->parentHandle))
+            {
+                combineNodeAlerts(op, np);
                 return;
             }
         }
@@ -2288,6 +2565,98 @@ void UserAlerts::beginNotingSharedNodes()
 {
     notingSharedNodes = true;
     notedSharedNodes.clear();
+}
+
+void UserAlerts::beginNotingOwnNodes()
+{
+    notingOwnNodes = true;
+    notedOwnNodes.clear();
+    notedPublicUploadFolder = UNDEF;
+}
+
+void UserAlerts::notePublicUploadFolder(handle publicHandle)
+{
+    notedPublicUploadFolder = publicHandle;
+}
+
+void UserAlerts::noteOwnNode(int type, m_time_t ts, Node* n)
+{
+    if (!catchupdone || !notingOwnNodes || !n || (type != FILENODE && type != FOLDERNODE))
+    {
+        return;
+    }
+
+    // older versions of a file are not new uploads
+    if (n->parent && n->parent->type == FILENODE)
+    {
+        return;
+    }
+
+    notedOwnNodes.push_back({n->nodehandle, n->parenthandle, ts, type == FOLDERNODE});
+}
+
+void UserAlerts::addPublicUploadAlerts()
+{
+    map<handle, ff> nodesByParent;
+    std::set<handle> newFolders;
+    for (const NotedOwnNode& noted: notedOwnNodes)
+    {
+        ff& f = nodesByParent[noted.parentHandle];
+        if (noted.isFolder)
+        {
+            f.alertTypePerFolderNode[noted.nodeHandle] = name_id::puu;
+            newFolders.insert(noted.nodeHandle);
+        }
+        else
+        {
+            f.alertTypePerFileNode[noted.nodeHandle] = name_id::puu;
+        }
+
+        if (!f.timestamp || (noted.timestamp && noted.timestamp < f.timestamp))
+        {
+            f.timestamp = noted.timestamp;
+        }
+    }
+
+    for (auto& [parentHandle, f]: nodesByParent)
+    {
+        // An uploaded folder is counted in the folder it was uploaded to, not its content
+        if (newFolders.count(parentHandle))
+        {
+            continue;
+        }
+
+        add(new UserAlert::PublicUpload(parentHandle,
+                                        f.timestamp,
+                                        nextId(),
+                                        f.fileHandles(),
+                                        f.folderHandles()));
+    }
+}
+
+void UserAlerts::clearNotedOwnMembers()
+{
+    // Keep the memory of a usual packet for the next one, but not the memory of a large tree
+    constexpr size_t maxKeptNotedOwnNodes = 1024;
+    if (notedOwnNodes.capacity() > maxKeptNotedOwnNodes)
+    {
+        vector<NotedOwnNode>().swap(notedOwnNodes);
+    }
+    else
+    {
+        notedOwnNodes.clear();
+    }
+    notedPublicUploadFolder = UNDEF;
+    notingOwnNodes = false;
+}
+
+void UserAlerts::convertNotedOwnNodes()
+{
+    if (catchupdone && notingOwnNodes && !ISUNDEF(notedPublicUploadFolder))
+    {
+        addPublicUploadAlerts();
+    }
+    clearNotedOwnMembers();
 }
 
 void UserAlerts::noteSharedNode(handle user, int type, m_time_t ts, Node* n, nameid alertType)
@@ -2701,9 +3070,66 @@ void UserAlerts::stashDeletedNotedSharedNodes(handle originatingUser)
     LOG_verbose << "Removal-alert noted-nodes alert notifications stashed";
 }
 
+handle UserAlerts::nodeHandleForPublicLink(handle publicHandle)
+{
+    if (ISUNDEF(publicHandle))
+    {
+        return UNDEF;
+    }
+
+    if (!mNodeHandleByPublicHandle)
+    {
+        const auto nodes = mc.mNodeManager.getNodesWithLinks();
+        // Session resume reads alerts before it loads nodes. Do not remember that empty result.
+        if (nodes.empty() && mc.mNodeManager.getNodeCount() == 0)
+        {
+            return UNDEF;
+        }
+
+        std::unordered_map<handle, handle> byPublicHandle;
+        byPublicHandle.reserve(nodes.size());
+        for (const std::shared_ptr<Node>& node: nodes)
+        {
+            if (!node || !node->plink || ISUNDEF(node->plink->ph))
+            {
+                continue;
+            }
+            byPublicHandle.emplace(node->plink->ph, node->nodehandle);
+        }
+        LOG_debug << "Loaded " << byPublicHandle.size() << " public links for link activity";
+        mNodeHandleByPublicHandle = std::move(byPublicHandle);
+    }
+
+    const auto found = mNodeHandleByPublicHandle->find(publicHandle);
+    if (found == mNodeHandleByPublicHandle->end())
+    {
+        return UNDEF;
+    }
+    return found->second;
+}
+
 // process server-client notifications
 bool UserAlerts::procsc_useralert(JSON& jsonsc)
 {
+    // Drop a map from an earlier load. This catchup fills it again on the first link activity.
+    mNodeHandleByPublicHandle.reset();
+    const auto dropPublicLinkNodes = makeScopedDestructor(
+        [this]()
+        {
+            mNodeHandleByPublicHandle.reset();
+        });
+
+    // "ltd" comes after "c", so the alerts are added only when the whole response is read
+    vector<UserAlertRaw> rawAlerts;
+    auto addRawAlerts = [this, &rawAlerts]()
+    {
+        for (auto& un: rawAlerts)
+        {
+            add(un);
+        }
+        rawAlerts.clear();
+    };
+
     for (;;)
     {
         switch (jsonsc.getnameid())
@@ -2780,11 +3206,11 @@ bool UserAlerts::procsc_useralert(JSON& jsonsc)
             break;
 
         case EOO:
+            addRawAlerts();
+
             for (Alerts::iterator i = alerts.begin(); i != alerts.end(); ++i)
             {
                 UserAlert::Base* b = *i;
-                b->setSeen(b->ts() + lastTimeDelta < m_time());
-
                 if (b->email().empty() && b->user() != UNDEF)
                 {
                     map<handle, UserAlertPendingContact>::iterator itContact =
@@ -2837,7 +3263,7 @@ bool UserAlerts::procsc_useralert(JSON& jsonsc)
 
                         if (!isUnwantedAlert(un.t, un.getint(name_id::c, -1)))
                         {
-                            add(un);
+                            rawAlerts.push_back(std::move(un));
                         }
                         jsonsc.leaveobject();
                     }
@@ -2856,6 +3282,8 @@ bool UserAlerts::procsc_useralert(JSON& jsonsc)
             if (!jsonsc.storeobject())
             {
                 LOG_err << "Error parsing sc user alerts";
+                // keep the alerts read before the error
+                addRawAlerts();
                 begincatchup = false;
                 catchupdone = true;  // if we fail to get useralerts, continue anyway
                 return true;
@@ -2904,6 +3332,7 @@ void UserAlerts::discardAll()
 
     alerts.clear();
     notedSharedNodes.clear();
+    notedOwnNodes.clear();
 
     // deletedSharedNodesStash is kept so a d/t pair split by the toggle still matches
 
@@ -2931,6 +3360,7 @@ void UserAlerts::clear()
     fsn = UNDEF;
     lastTimeDelta = 0;
     nextid = 0;
+    mNodeHandleByPublicHandle.reset();
 }
 
 UserAlerts::~UserAlerts()
@@ -3003,6 +3433,14 @@ bool UserAlerts::unserializeAlert(string* d, uint32_t dbid)
 
     case name_id::ass:
         a = UserAlert::SetTakedown::unserialize(d, nextId());
+        break;
+
+    case name_id::ls:
+        a = UserAlert::LinkActivityStats::unserialize(d, nextId());
+        break;
+
+    case name_id::puu:
+        a = UserAlert::PublicUpload::unserialize(d, nextId());
         break;
 
 #ifdef ENABLE_CHAT

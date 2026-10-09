@@ -2850,6 +2850,12 @@ public:
         TYPE_SCHEDULEDMEETING_UPDATED,
         TYPE_SET_TAKEDOWN,
         TYPE_SET_TAKEDOWN_REINSTATED,
+        // Views and downloads of a public link owned by the user. The values are the totals
+        // when the alerts were loaded from MEGA at login. They are not updated later.
+        TYPE_LINK_ACTIVITY,
+        // Files or folders uploaded to a file request of the user by somebody without a
+        // MEGA session
+        TYPE_PUBLIC_UPLOAD,
 
         TOTAL_OF_ALERT_TYPES
     };
@@ -2925,24 +2931,27 @@ public:
     virtual const char *getTypeString() const;
 
     /**
-    * @brief Returns the handle of a user related to the alert
-    *
-    * This value is valid for user related alerts:
-    *  TYPE_UPDATEDPENDINGCONTACTINCOMING_IGNORED, TYPE_UPDATEDPENDINGCONTACTOUTGOING_ACCEPTED,
-    *  TYPE_UPDATEDPENDINGCONTACTOUTGOING_DENIED,
-    *  TYPE_CONTACTCHANGE_CONTACTESTABLISHED, TYPE_CONTACTCHANGE_ACCOUNTDELETED,
-    *  TYPE_CONTACTCHANGE_BLOCKEDYOU, TYPE_CONTACTCHANGE_DELETEDYOU,
-    *  TYPE_NEWSHARE, TYPE_DELETEDSHARE, TYPE_NEWSHAREDNODES, TYPE_REMOVEDSHAREDNODES,
-    *  TYPE_SCHEDULEDMEETING_NEW, TYPE_SCHEDULEDMEETING_UPDATED, TYPE_SCHEDULEDMEETING_DELETED
-    *
-    * @warning This value is still valid for user related alerts:
-    *  TYPE_INCOMINGPENDINGCONTACT_CANCELLED, TYPE_INCOMINGPENDINGCONTACT_REMINDER,
-    *  TYPE_INCOMINGPENDINGCONTACT_REQUEST
-    * However, the returned value is the handle of the Pending Contact Request. There is no
-    * user's handle associated to these type of alerts. Use MegaUserAlert::getPcrHandle.
-    *
-    * @return the associated user's handle, otherwise UNDEF
-    */
+     * @brief Returns the handle of a user related to the alert
+     *
+     * This value is valid for user related alerts:
+     *  TYPE_UPDATEDPENDINGCONTACTINCOMING_IGNORED, TYPE_UPDATEDPENDINGCONTACTOUTGOING_ACCEPTED,
+     *  TYPE_UPDATEDPENDINGCONTACTOUTGOING_DENIED,
+     *  TYPE_CONTACTCHANGE_CONTACTESTABLISHED, TYPE_CONTACTCHANGE_ACCOUNTDELETED,
+     *  TYPE_CONTACTCHANGE_BLOCKEDYOU, TYPE_CONTACTCHANGE_DELETEDYOU,
+     *  TYPE_NEWSHARE, TYPE_DELETEDSHARE, TYPE_NEWSHAREDNODES, TYPE_REMOVEDSHAREDNODES,
+     *  TYPE_SCHEDULEDMEETING_NEW, TYPE_SCHEDULEDMEETING_UPDATED, TYPE_SCHEDULEDMEETING_DELETED
+     *
+     * @warning This value is still valid for user related alerts:
+     *  TYPE_INCOMINGPENDINGCONTACT_CANCELLED, TYPE_INCOMINGPENDINGCONTACT_REMINDER,
+     *  TYPE_INCOMINGPENDINGCONTACT_REQUEST
+     * However, the returned value is the handle of the Pending Contact Request. There is no
+     * user's handle associated to these type of alerts. Use MegaUserAlert::getPcrHandle.
+     *
+     * TYPE_PUBLIC_UPLOAD never has an uploader. The upload is anonymous, so this function
+     * returns UNDEF. TYPE_LINK_ACTIVITY also has no related user, so it returns UNDEF.
+     *
+     * @return the associated user's handle, otherwise UNDEF
+     */
     virtual MegaHandle getUserHandle() const;
 
     /**
@@ -2950,7 +2959,10 @@ public:
      *
      * This value is valid for alerts that relate to a single node.
      *  TYPE_NEWSHARE (folder handle), TYPE_DELETEDSHARE (folder handle), TYPE_NEWSHAREDNODES
-     * (parent handle), TYPE_TAKEDOWN (node handle), TYPE_TAKEDOWN_REINSTATED (node handle)
+     * (parent handle), TYPE_TAKEDOWN (node handle), TYPE_TAKEDOWN_REINSTATED (node handle),
+     * TYPE_LINK_ACTIVITY (handle of the node of the public link, UNDEF if the node with this
+     * link is not found), TYPE_PUBLIC_UPLOAD (handle of the folder with the uploaded nodes,
+     * UNDEF if it is not known)
      *
      * This value is also valid for the following alerts:
      * TYPE_SCHEDULEDMEETING_NEW (chatid), TYPE_SCHEDULEDMEETING_DELETED (chatid),
@@ -2977,41 +2989,45 @@ public:
     virtual MegaHandle getPcrHandle() const;
 
     /**
-    * @brief Returns an email related to the alert
-    *
-    * This value is valid for alerts that relate to another user, provided the
-    * user could be looked up at the time the alert arrived. If it was not available,
-    * this function will return false and the client can request it via the userHandle.
-    *
-    * The SDK retains the ownership of the returned value. It will be valid until
-    * the MegaUserAlert object is deleted.
-    *   TYPE_CONTACTCHANGE_ACCOUNTDELETED,TYPE_CONTACTCHANGE_BLOCKEDYOU,
-    *   TYPE_CONTACTCHANGE_CONTACTESTABLISHED, TYPE_CONTACTCHANGE_DELETEDYOU,
-    *   TYPE_DELETEDSHARE,
-    *   TYPE_INCOMINGPENDINGCONTACT_CANCELLED, TYPE_INCOMINGPENDINGCONTACT_REMINDER,
-    *   TYPE_INCOMINGPENDINGCONTACT_REQUEST,
-    *   TYPE_NEWSHARE, TYPE_NEWSHAREDNODES, TYPE_REMOVEDSHAREDNODES
-    *   TYPE_UPDATEDPENDINGCONTACTINCOMING_IGNORED, TYPE_UPDATEDPENDINGCONTACTOUTGOING_ACCEPTED,
-    *   TYPE_UPDATEDPENDINGCONTACTOUTGOING_DENIED,
-    *   TYPE_SCHEDULEDMEETING_NEW, TYPE_SCHEDULEDMEETING_UPDATED, TYPE_SCHEDULEDMEETING_DELETED
-    *
-    * @return email string of the relevant user, or NULL if not available
-    */
+     * @brief Returns an email related to the alert
+     *
+     * This value is valid for alerts that relate to another user, provided the
+     * user could be looked up at the time the alert arrived. If it was not available,
+     * this function will return false and the client can request it via the userHandle.
+     *
+     * The SDK retains the ownership of the returned value. It will be valid until
+     * the MegaUserAlert object is deleted.
+     *   TYPE_CONTACTCHANGE_ACCOUNTDELETED,TYPE_CONTACTCHANGE_BLOCKEDYOU,
+     *   TYPE_CONTACTCHANGE_CONTACTESTABLISHED, TYPE_CONTACTCHANGE_DELETEDYOU,
+     *   TYPE_DELETEDSHARE,
+     *   TYPE_INCOMINGPENDINGCONTACT_CANCELLED, TYPE_INCOMINGPENDINGCONTACT_REMINDER,
+     *   TYPE_INCOMINGPENDINGCONTACT_REQUEST,
+     *   TYPE_NEWSHARE, TYPE_NEWSHAREDNODES, TYPE_REMOVEDSHAREDNODES
+     *   TYPE_UPDATEDPENDINGCONTACTINCOMING_IGNORED, TYPE_UPDATEDPENDINGCONTACTOUTGOING_ACCEPTED,
+     *   TYPE_UPDATEDPENDINGCONTACTOUTGOING_DENIED,
+     *   TYPE_SCHEDULEDMEETING_NEW, TYPE_SCHEDULEDMEETING_UPDATED, TYPE_SCHEDULEDMEETING_DELETED
+     *
+     * TYPE_PUBLIC_UPLOAD never has an uploader. The upload is anonymous, so this function
+     * returns NULL. TYPE_LINK_ACTIVITY also has no related user, so it returns NULL.
+     *
+     * @return email string of the relevant user, or NULL if not available
+     */
     virtual const char* getEmail() const;
 
     /**
-    * @brief Returns the path of a file, folder, or node related to the alert
-    *
-    * The SDK retains the ownership of the returned value. It will be valid until
-    * the MegaUserAlert object is deleted.
-    *
-    * This value is valid for those alerts that relate to a single path, provided
-    * it could be looked up from the cached nodes at the time the alert arrived.
-    * Otherwise, it may be obtainable via the nodeHandle.
-    *   TYPE_DELETEDSHARE, TYPE_NEWSHARE?, TYPE_TAKEDOWN?, TYPE_TAKEDOWN_REINSTATED?
-    *
-    * @return the path string if relevant and available, otherwise NULL
-    */
+     * @brief Returns the path of a file, folder, or node related to the alert
+     *
+     * The SDK retains the ownership of the returned value. It will be valid until
+     * the MegaUserAlert object is deleted.
+     *
+     * This value is valid for those alerts that relate to a single path, provided
+     * it could be looked up from the cached nodes at the time the alert arrived.
+     * Otherwise, it may be obtainable via the nodeHandle.
+     *   TYPE_DELETEDSHARE, TYPE_NEWSHARE?, TYPE_TAKEDOWN?, TYPE_TAKEDOWN_REINSTATED?,
+     *   TYPE_LINK_ACTIVITY?, TYPE_PUBLIC_UPLOAD?
+     *
+     * @return the path string if relevant and available, otherwise NULL
+     */
     virtual const char* getPath() const;
 
     /**
@@ -3024,7 +3040,8 @@ public:
      * it could be looked up from the cached nodes at the time the alert arrived.
      * Otherwise, it may be obtainable via the nodeHandle.
      *   TYPE_DELETEDSHARE, TYPE_NEWSHARE?, TYPE_TAKEDOWN?, TYPE_TAKEDOWN_REINSTATED?,
-     *   TYPE_SET_TAKEDOWN?, TYPE_SET_TAKEDOWN_REINSTATED?
+     *   TYPE_SET_TAKEDOWN?, TYPE_SET_TAKEDOWN_REINSTATED?, TYPE_LINK_ACTIVITY?,
+     *   TYPE_PUBLIC_UPLOAD?
      *
      * @return the name string if relevant and available, otherwise NULL
      */
@@ -3057,43 +3074,52 @@ public:
     virtual const char* getTitle() const;
 
     /**
-    * @brief Returns a number related to this alert
-    *
-    * This value is valid for these alerts:
-    *   TYPE_DELETEDSHARE (index 0: value 1 if access for this user was removed by the share owner, otherwise
-    *                               value 0 if someone left the folder)
-    *   TYPE_NEWSHAREDNODES     (index 0: folder count 1: file count)
-    *   TYPE_REMOVEDSHAREDNODES (index 0: item count)
-    *   TYPE_UPDATEDSHAREDNODES (index 0: item count)
-    *
-    * This value is also valid for the following alerts:
-    *   TYPE_SCHEDULEDMEETING_NEW (index 0: value MEGA_INVALID_TIMESTAMP if there's no original startDateTime available for this user alert, otherwise
-    *                                     returns a value greater than MEGA_INVALID_TIMESTAMP)
-    *
-    *   TYPE_SCHEDULEDMEETING_UPDATED (index 0: value MEGA_INVALID_TIMESTAMP if there's no original startDateTime available for this user alert, otherwise
-    *                                     returns a value greater than MEGA_INVALID_TIMESTAMP)
-    *
-    * @return Number related to this user alert, or -1 if the index is invalid
-    */
+     * @brief Returns a number related to this alert
+     *
+     * This value is valid for these alerts:
+     *   TYPE_DELETEDSHARE (index 0: value 1 if access for this user was removed by the share
+     *                               owner, otherwise value 0 if someone left the folder)
+     *   TYPE_NEWSHAREDNODES     (index 0: folder count 1: file count)
+     *   TYPE_REMOVEDSHAREDNODES (index 0: item count)
+     *   TYPE_UPDATEDSHAREDNODES (index 0: item count)
+     *   TYPE_LINK_ACTIVITY      (index 0: total number of views 1: total number of downloads)
+     *   TYPE_PUBLIC_UPLOAD      (index 0: folder count 1: file count)
+     *
+     * This value is also valid for the following alerts:
+     *   TYPE_SCHEDULEDMEETING_NEW (index 0: value MEGA_INVALID_TIMESTAMP if there's no original
+     *                                       startDateTime available for this user alert,
+     *                                       otherwise returns a value greater than
+     *                                       MEGA_INVALID_TIMESTAMP)
+     *
+     *   TYPE_SCHEDULEDMEETING_UPDATED (index 0: value MEGA_INVALID_TIMESTAMP if there's
+     *                                           no original startDateTime available
+     *                                           for this user alert, otherwise returns a value
+     *                                           greater than MEGA_INVALID_TIMESTAMP)
+     *
+     * @return Number related to this user alert, or -1 if the index is invalid
+     */
     virtual int64_t getNumber(unsigned index) const;
 
     /**
-    * @brief Returns a timestamp related to this alert
-    *
-    * This value is valid for index 0 for all requests, indicating when the alert occurred.
-    * Additionally TYPE_PAYMENTREMINDER index 1 is the timestamp of the expiry of the period.
-    *
-    * @return Timestamp related to this request, or -1 if the index is invalid
-    */
+     * @brief Returns a timestamp related to this alert
+     *
+     * This value is valid for index 0 for all requests, indicating when the alert occurred.
+     * Additionally TYPE_PAYMENTREMINDER index 1 is the timestamp of the expiry of the period.
+     * Additionally TYPE_LINK_ACTIVITY index 1 is the timestamp of the first access to the link.
+     *
+     * @return Timestamp related to this request, or -1 if the index is invalid
+     */
     virtual int64_t getTimestamp(unsigned index) const;
 
     /**
-    * @brief Returns a handle related to this alert
-    *
-    * TYPE_NEWSHAREDNODES (folder and files)
-    *
-    * @return MegaHandle related to this request, or INVALID_HANDLE if the index is invalid
-    */
+     * @brief Returns a handle related to this alert
+     *
+     * TYPE_NEWSHAREDNODES (folder and files)
+     * TYPE_PUBLIC_UPLOAD (folders and files, in the same order as TYPE_NEWSHAREDNODES)
+     * TYPE_LINK_ACTIVITY (index 0: public handle of the link, see MegaNode::getPublicHandle)
+     *
+     * @return MegaHandle related to this request, or INVALID_HANDLE if the index is invalid
+     */
     virtual MegaHandle getHandle(unsigned index) const;
 
     /**
