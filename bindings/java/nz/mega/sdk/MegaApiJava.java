@@ -9818,8 +9818,9 @@ public class MegaApiJava {
      * Valid data in the MegaRequest object received in onRequestFinish when the error code is
      * MegaError.API_OK:
      * <ul>
-     * <li>MegaRequest.getMegaPinnedItemList() - The pinned items. The request owns it, so call
-     * MegaPinnedItemList.copy() to keep it past the callback.</li>
+     * <li>MegaRequest.getMegaPinnedItemList() - The pinned items. The list belongs to the
+     * MegaRequest, so hold on to the request while reading it, or pass the list to
+     * MegaApiJava.pinnedItemListToArray to copy the items out of it.</li>
      * </ul>
      *
      * @param listener MegaRequestListener to track this request
@@ -11174,6 +11175,28 @@ public class MegaApiJava {
         ArrayList<MegaUserAlert> result = new ArrayList<>(userAlertList.size());
         for (int i = 0; i < userAlertList.size(); i++) {
             result.add(userAlertList.get(i).copy());
+        }
+
+        return result;
+    }
+
+    /**
+     * Takes the items out of a MegaPinnedItemList, each one independent of the list.
+     * <p>
+     * MegaRequest.getMegaPinnedItemList() borrows from the MegaRequest, so the list it returns
+     * lasts only as long as the request does. Use this to keep the items for longer.
+     *
+     * @param pinnedItemList List received in MegaRequestListenerInterface.onRequestFinish.
+     * @return The pinned items, or null when the list is null.
+     */
+    static public ArrayList<MegaPinnedItem> pinnedItemListToArray(MegaPinnedItemList pinnedItemList) {
+        if (pinnedItemList == null) {
+            return null;
+        }
+
+        ArrayList<MegaPinnedItem> result = new ArrayList<>((int) pinnedItemList.size());
+        for (long i = 0; i < pinnedItemList.size(); i++) {
+            result.add(pinnedItemList.get(i).copy());
         }
 
         return result;
