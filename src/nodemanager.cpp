@@ -62,13 +62,16 @@ bool NodeSearchFilter::isValidCategory(const MimeType_t category, const nodetype
 {
     if (nodeType != FILENODE)
         return false;
-    if (mMimeCategory == MIME_TYPE_ALL_DOCS && isDocType(category))
+    return categoryMatches(mMimeCategory, category);
+}
+
+bool NodeSearchFilter::categoryMatches(const MimeType_t category, const MimeType_t t)
+{
+    if (category == MIME_TYPE_ALL_DOCS && isDocType(t))
         return true;
-    if (mMimeCategory == MIME_TYPE_ALL_VISUAL_MEDIA && isVisualMediaType(category))
-    {
+    if (category == MIME_TYPE_ALL_VISUAL_MEDIA && isVisualMediaType(t))
         return true;
-    }
-    return category == mMimeCategory;
+    return t == category;
 }
 
 bool NodeSearchFilter::isValidName(const uint8_t* testName) const
@@ -1593,6 +1596,22 @@ size_t NodeManager::getNumberOfChildrenByType_internal(NodeHandle parentHandle, 
     assert(nodeType == FILENODE || nodeType == FOLDERNODE);
 
     return static_cast<size_t>(mTable->getNumberOfChildrenByType(parentHandle, nodeType));
+}
+
+bool NodeManager::getDirectChildCounts(NodeHandle parentHandle,
+                                       bool excludeSensitive,
+                                       bool queryMimeTypeNum,
+                                       DirectChildCounts& counts)
+{
+    LockGuard g(mMutex);
+    if (!mTable || mNodes.empty())
+    {
+        assert(false);
+        counts = DirectChildCounts{};
+        return false;
+    }
+
+    return mTable->getDirectChildCounts(parentHandle, excludeSensitive, queryMimeTypeNum, counts);
 }
 
 bool NodeManager::isAncestor(NodeHandle nodehandle, NodeHandle ancestor, CancelToken cancelFlag)

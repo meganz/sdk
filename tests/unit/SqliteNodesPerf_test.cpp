@@ -15,6 +15,8 @@
  *   Total ≈ 3 + 10 + 100 + 9 800 = 9 913 nodes
  */
 
+#include "mega/attrmap.h"
+#include "mega/types.h"
 #include "utils.h"
 
 #include <gtest/gtest.h>
@@ -24,6 +26,7 @@
 #include <mega/nodemanager.h>
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <mega.h>
 #include <optional>
@@ -443,6 +446,140 @@ TEST_F(DISABLED_SqliteNodesPerfTest, PerfGetNumberOfChildrenByType)
     GTEST_LOG_(INFO) << "getNumberOfChildrenByType(FILENODE) [" << fileCount
                      << " children]: " << SIMPLE_ITERS << " iters, total " << us << " us, avg "
                      << us / SIMPLE_ITERS << " us/iter";
+}
+
+// One folder with LARGE_FOLDER_CHILDREN children; production indexes exist before the writes
+TEST_F(DISABLED_SqliteNodesPerfTest, PerfLargeFolderDirectChildCounts)
+{
+    constexpr int LARGE_FOLDER_CHILDREN = 2'000'000;
+    constexpr int LARGE_FOLDER_ITERS = 10;
+    auto* table = nodesTable();
+    ASSERT_NE(table, nullptr);
+
+    auto root = mClient->mNodeManager.getNodeByHandle(mRootHandle);
+    ASSERT_TRUE(root);
+
+    // SetUp's puts leave a write transaction open; begin() below asserts there is none
+    mClient->sctable->commit();
+
+    static const nameid nameId = AttrMap::string2nameid("n");
+    static const nameid senId = AttrMap::string2nameid("sen");
+    static const char* const exts[] =
+        {".jpg", ".png", ".mp4", ".mov", ".txt", ".pdf", ".zip", ".bin"};
+
+    // children go straight to the DB to keep memory flat
+    const NodeHandle parent = addNode(FOLDERNODE, root, "BigFolder")->nodeHandle();
+    uint64_t expectedFolders = 0;
+    uint64_t expectedNotSensitive = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    mClient->sctable->begin();
+    for (int k = 0; k < LARGE_FOLDER_CHILDREN; ++k)
+    {
+        const nodetype_t type = (k % 1000 == 0) ? FOLDERNODE : FILENODE;
+        auto node = std::make_shared<Node>(*mClient,
+                                           NodeHandle().set6byte(mNextHandle++),
+                                           parent,
+                                           type,
+                                           -1,
+                                           UNDEF,
+                                           nullptr,
+                                           0);
+        node->setkey(reinterpret_cast<const byte*>(
+            std::string(type == FILENODE ? FILENODEKEYLENGTH : FOLDERNODEKEYLENGTH, 'X').c_str()));
+        node->attrs.map[nameId] =
+            "child_" + std::to_string(k) + (type == FILENODE ? exts[k % 8] : "");
+
+        const bool sensitive = k % 10 == 3;
+        if (sensitive)
+            node->attrs.map[senId] = "1";
+
+        expectedFolders += type == FOLDERNODE;
+        expectedNotSensitive += !sensitive;
+
+        if (!table->put(node.get()))
+        {
+            mClient->sctable->abort();
+            FAIL() << "put failed at child " << k;
+        }
+    }
+    mClient->sctable->commit();
+    GTEST_LOG_(INFO) << "populate " << LARGE_FOLDER_CHILDREN << " children: "
+                     << std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count()
+                     << " ms";
+
+    const auto report = [](const char* what, long long us)
+    {
+        GTEST_LOG_(INFO) << what << ": " << LARGE_FOLDER_ITERS << " iters, avg "
+                         << us / LARGE_FOLDER_ITERS << " us/iter";
+    };
+
+    uint64_t n = 0;
+    report("getNumberOfChildren (count only)",
+           measureUs(LARGE_FOLDER_ITERS,
+                     [&]
+                     {
+                         n = table->getNumberOfChildren(parent);
+                     }));
+    EXPECT_EQ(n, static_cast<uint64_t>(LARGE_FOLDER_CHILDREN));
+
+    DirectChildCounts counts;
+    const auto total = [&counts]
+    {
+        uint64_t t = counts.folders;
+        for (const auto c: counts.filesByMimetype)
+            t += c;
+        return t;
+    };
+
+    report("getDirectChildCounts (excludeSensitive=false, by mimetype)",
+           measureUs(LARGE_FOLDER_ITERS,
+                     [&]
+                     {
+                         EXPECT_TRUE(table->getDirectChildCounts(parent, false, true, counts));
+                     }));
+    EXPECT_EQ(total(), static_cast<uint64_t>(LARGE_FOLDER_CHILDREN));
+    EXPECT_EQ(counts.folders, expectedFolders);
+
+    report("getDirectChildCounts (excludeSensitive=true, by mimetype)",
+           measureUs(LARGE_FOLDER_ITERS,
+                     [&]
+                     {
+                         EXPECT_TRUE(table->getDirectChildCounts(parent, true, true, counts));
+                     }));
+    EXPECT_EQ(total(), expectedNotSensitive);
+    EXPECT_EQ(counts.folders, expectedFolders);
+
+    report("getDirectChildCounts (excludeSensitive=false, by type)",
+           measureUs(LARGE_FOLDER_ITERS,
+                     [&]
+                     {
+                         EXPECT_TRUE(table->getDirectChildCounts(parent, false, false, counts));
+                     }));
+    EXPECT_EQ(counts.folders + counts.files, static_cast<uint64_t>(LARGE_FOLDER_CHILDREN));
+    EXPECT_EQ(counts.folders, expectedFolders);
+
+    uint64_t folders = 0;
+    uint64_t files = 0;
+    report("getNumberOfChildrenByType (FOLDERNODE + FILENODE)",
+           measureUs(LARGE_FOLDER_ITERS,
+                     [&]
+                     {
+                         folders = table->getNumberOfChildrenByType(parent, FOLDERNODE);
+                         files = table->getNumberOfChildrenByType(parent, FILENODE);
+                     }));
+    EXPECT_EQ(folders + files, static_cast<uint64_t>(LARGE_FOLDER_CHILDREN));
+    EXPECT_EQ(folders, expectedFolders);
+
+    report("getDirectChildCounts (excludeSensitive=true, by type)",
+           measureUs(LARGE_FOLDER_ITERS,
+                     [&]
+                     {
+                         EXPECT_TRUE(table->getDirectChildCounts(parent, true, false, counts));
+                     }));
+    EXPECT_EQ(counts.folders + counts.files, expectedNotSensitive);
+    EXPECT_EQ(counts.folders, expectedFolders);
 }
 
 // ─── 5. childNodeByNameType ─────────────────────────────────────────────────

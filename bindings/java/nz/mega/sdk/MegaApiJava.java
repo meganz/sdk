@@ -8159,6 +8159,8 @@ public class MegaApiJava {
      * this function returns 0
      * <p>
      * This function doesn't search recursively, only returns the direct child nodes.
+     * <p>
+     * For more detailed counts, use MegaApiJava::getFolderDirectChildInfo.
      *
      * @param parent Parent node
      * @return Number of child nodes
@@ -8174,6 +8176,8 @@ public class MegaApiJava {
      * this function returns 0
      * <p>
      * This function doesn't search recursively, only returns the direct child files.
+     * <p>
+     * For more detailed counts, use MegaApiJava::getFolderDirectChildInfo.
      *
      * @param parent Parent node
      * @return Number of child files
@@ -8189,12 +8193,36 @@ public class MegaApiJava {
      * this function returns 0
      * <p>
      * This function doesn't search recursively, only returns the direct child folders.
+     * <p>
+     * For more detailed counts, use MegaApiJava::getFolderDirectChildInfo.
      *
      * @param parent Parent node
      * @return Number of child folders
      */
     public int getNumChildFolders(MegaNode parent) {
         return megaApi.getNumChildFolders(parent);
+    }
+
+    /**
+     * Get the number of direct child files and folders of a folder
+     * <p>
+     * Counts are read from the local node database; this function doesn't search recursively.
+     * Check MegaFolderChildInfo::getError before using the counts.
+     * <p>
+     * This call is synchronous and blocks other MegaApi calls while it runs.
+     * <p>
+     * You take the ownership of the returned value
+     *
+     * @param parent            Parent folder
+     * @param excludeSensitives True to skip sensitive children; if the parent inherits
+     *                          sensitivity, all counts are 0
+     * @param queryMimeTypeNum  True to also count files per mimetype, see
+     *                          MegaFolderChildInfo::getNumByMimeType
+     * @return Child counts of the folder. Never null.
+     */
+    public MegaFolderChildInfo getFolderDirectChildInfo(MegaNode parent, boolean excludeSensitives,
+                                                        boolean queryMimeTypeNum) {
+        return megaApi.getFolderDirectChildInfo(parent, excludeSensitives, queryMimeTypeNum);
     }
 
     /**

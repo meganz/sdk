@@ -4908,6 +4908,13 @@ int MegaApi::getNumChildFolders(MegaNode* parent)
 	return pImpl->getNumChildFolders(parent);
 }
 
+MegaFolderChildInfo* MegaApi::getFolderDirectChildInfo(MegaNode* parent,
+                                                       bool excludeSensitives,
+                                                       bool queryMimeTypeNum)
+{
+    return pImpl->getFolderDirectChildInfo(parent, excludeSensitives, queryMimeTypeNum);
+}
+
 MegaNodeList *MegaApi::getChildren(const MegaSearchFilter* filter, int order, MegaCancelToken* cancelToken, const MegaSearchPage* searchPage)
 {
     return pImpl->getChildren(filter, order, convertToCancelToken(cancelToken), searchPage);
@@ -8536,6 +8543,38 @@ long long MegaFolderInfo::getCurrentSize() const
 long long MegaFolderInfo::getVersionsSize() const
 {
     return 0;
+}
+
+MegaFolderChildInfo::~MegaFolderChildInfo() {}
+
+MegaFolderChildInfo* MegaFolderChildInfo::copy() const
+{
+    return NULL;
+}
+
+int MegaFolderChildInfo::getTotalNum() const
+{
+    return 0;
+}
+
+int MegaFolderChildInfo::getNumFolders() const
+{
+    return 0;
+}
+
+int MegaFolderChildInfo::getNumFiles() const
+{
+    return 0;
+}
+
+int MegaFolderChildInfo::getNumByMimeType(int) const
+{
+    return -1;
+}
+
+int MegaFolderChildInfo::getError() const
+{
+    return MegaError::API_OK;
 }
 
 MegaTimeZoneDetails::~MegaTimeZoneDetails()

@@ -2106,6 +2106,29 @@ protected:
     long long versionsSize;
 };
 
+class MegaFolderChildInfoPrivate: public MegaFolderChildInfo
+{
+public:
+    MegaFolderChildInfoPrivate(const DirectChildCounts& counts, bool queryMimeTypeNum, int error);
+
+    MegaFolderChildInfo* copy() const override;
+
+    int getTotalNum() const override;
+
+    int getNumFolders() const override;
+
+    int getNumFiles() const override;
+
+    int getNumByMimeType(int mimeType) const override;
+
+    int getError() const override;
+
+private:
+    DirectChildCounts mCounts;
+    bool mQueryMimeTypeNum = false;
+    int mError = API_OK;
+};
+
 class MegaTimeZoneDetailsPrivate : public MegaTimeZoneDetails
 {
 public:
@@ -4995,6 +5018,9 @@ class MegaApiImpl : public MegaApp
 		int getNumChildren(MegaNode* parent);
 		int getNumChildFiles(MegaNode* parent);
         int getNumChildFolders(MegaNode* parent);
+        MegaFolderChildInfo* getFolderDirectChildInfo(MegaNode* parent,
+                                                      bool excludeSensitives,
+                                                      bool queryMimeTypeNum);
         MegaNodeList* getChildren(const MegaSearchFilter* filter, int order, CancelToken cancelToken, const MegaSearchPage* searchPage);
         MegaNodeList* listChildNodesLexicographically(
             const handle parenthandle,

@@ -15761,6 +15761,163 @@ TEST_F(SdkTest, SearchNodesByNodeType)
     deleteFile(fileName);
 }
 
+/**
+ * @brief TEST_F SdkGetFolderDirectChildInfo
+ *
+ * MegaApi::getFolderDirectChildInfo on real nodes: direct child files, folders and files per
+ * mimetype are counted, grandchildren aren't, sensitive children are left out on request, and the
+ * error cases report their error with zero counts.
+ */
+TEST_F(SdkTest, SdkGetFolderDirectChildInfo)
+{
+    LOG_info << "___TEST SdkGetFolderDirectChildInfo___";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    std::unique_ptr<MegaNode> root(api->getRootNode());
+    ASSERT_NE(root, nullptr);
+
+    const auto newFolder = [this, api](const char* name, MegaNode* parent)
+    {
+        const MegaHandle handle = createFolder(0, name, parent);
+        return std::unique_ptr<MegaNode>(handle == INVALID_HANDLE ? nullptr :
+                                                                    api->getNodeByHandle(handle));
+    };
+
+    // the mimetype comes from the extension, so the contents don't matter
+    const auto newFile = [api](const std::string& name, MegaNode* parent)
+    {
+        return sdk_test::uploadFile(api, sdk_test::LocalTempFile(name, name), parent);
+    };
+
+    std::unique_ptr<MegaNode> parent = newFolder("childInfoParent", root.get());
+    ASSERT_NE(parent, nullptr);
+
+    // named like a photo: a folder's name doesn't make it a file of that mimetype
+    std::unique_ptr<MegaNode> subfolder = newFolder("abc.jpg", parent.get());
+    ASSERT_NE(subfolder, nullptr);
+    std::unique_ptr<MegaNode> sensitiveFolder = newFolder("sensitiveFolder", parent.get());
+    ASSERT_NE(sensitiveFolder, nullptr);
+
+    std::unique_ptr<MegaNode> photo = newFile("photo.jpg", parent.get());
+    ASSERT_NE(photo, nullptr);
+    std::unique_ptr<MegaNode> sensitivePhoto = newFile("sensitivePhoto.jpg", parent.get());
+    ASSERT_NE(sensitivePhoto, nullptr);
+    for (const char* name: {"video.mp4", "song.mp3", "report.pdf", "notes.txt", "sheet.xlsx"})
+    {
+        ASSERT_NE(newFile(name, parent.get()), nullptr) << name;
+    }
+
+    // a grandchild, which isn't a direct child of parent
+    ASSERT_NE(newFile("nested.jpg", subfolder.get()), nullptr);
+
+    const auto childInfo = [api](MegaNode* node, bool excludeSensitives, bool queryMimeTypeNum)
+    {
+        return std::unique_ptr<MegaFolderChildInfo>(
+            api->getFolderDirectChildInfo(node, excludeSensitives, queryMimeTypeNum));
+    };
+
+    // everything, per mimetype too
+    {
+        const auto info = childInfo(parent.get(), false, true);
+        ASSERT_NE(info, nullptr);
+        ASSERT_EQ(API_OK, info->getError());
+        EXPECT_EQ(2, info->getNumFolders());
+        EXPECT_EQ(7, info->getNumFiles());
+        EXPECT_EQ(9, info->getTotalNum());
+        EXPECT_EQ(2, info->getNumByMimeType(MegaApi::FILE_TYPE_PHOTO));
+        EXPECT_EQ(1, info->getNumByMimeType(MegaApi::FILE_TYPE_VIDEO));
+        EXPECT_EQ(1, info->getNumByMimeType(MegaApi::FILE_TYPE_AUDIO));
+        EXPECT_EQ(1, info->getNumByMimeType(MegaApi::FILE_TYPE_PDF));
+        EXPECT_EQ(1, info->getNumByMimeType(MegaApi::FILE_TYPE_DOCUMENT));
+        EXPECT_EQ(1, info->getNumByMimeType(MegaApi::FILE_TYPE_SPREADSHEET));
+        EXPECT_EQ(0, info->getNumByMimeType(MegaApi::FILE_TYPE_ARCHIVE));
+        // DOCUMENT + PDF + SPREADSHEET
+        EXPECT_EQ(3, info->getNumByMimeType(MegaApi::FILE_TYPE_ALL_DOCS));
+        // PHOTO + VIDEO
+        EXPECT_EQ(3, info->getNumByMimeType(MegaApi::FILE_TYPE_ALL_VISUAL_MEDIA));
+    }
+
+    // without the mimetype counts, the totals are the same
+    {
+        const auto info = childInfo(parent.get(), false, false);
+        ASSERT_EQ(API_OK, info->getError());
+        EXPECT_EQ(2, info->getNumFolders());
+        EXPECT_EQ(7, info->getNumFiles());
+        EXPECT_EQ(-1, info->getNumByMimeType(MegaApi::FILE_TYPE_PHOTO));
+        EXPECT_EQ(-1, info->getNumByMimeType(MegaApi::FILE_TYPE_ALL_DOCS));
+    }
+
+    // sensitive children are only left out on request
+    ASSERT_EQ(API_OK, synchronousSetNodeSensitive(0, sensitiveFolder.get(), true));
+    ASSERT_EQ(API_OK, synchronousSetNodeSensitive(0, sensitivePhoto.get(), true));
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            const auto info = childInfo(parent.get(), true, true);
+            return info->getError() == API_OK && info->getNumFolders() == 1 &&
+                   info->getNumFiles() == 6;
+        },
+        60 * 1000))
+        << "sensitive children are still counted";
+    {
+        const auto info = childInfo(parent.get(), true, true);
+        EXPECT_EQ(7, info->getTotalNum());
+        EXPECT_EQ(1, info->getNumByMimeType(MegaApi::FILE_TYPE_PHOTO));
+        EXPECT_EQ(2, info->getNumByMimeType(MegaApi::FILE_TYPE_ALL_VISUAL_MEDIA));
+
+        const auto all = childInfo(parent.get(), false, true);
+        EXPECT_EQ(2, all->getNumFolders());
+        EXPECT_EQ(7, all->getNumFiles());
+    }
+
+    // a folder that inherits sensitivity has no counted children when excluding sensitives
+    ASSERT_EQ(API_OK, synchronousSetNodeSensitive(0, parent.get(), true));
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return childInfo(subfolder.get(), true, true)->getTotalNum() == 0;
+        },
+        60 * 1000))
+        << "children of a folder inheriting sensitivity are still counted";
+    {
+        const auto info = childInfo(subfolder.get(), true, true);
+        EXPECT_EQ(API_OK, info->getError());
+        EXPECT_EQ(0, info->getNumByMimeType(MegaApi::FILE_TYPE_PHOTO));
+
+        const auto all = childInfo(subfolder.get(), false, true);
+        EXPECT_EQ(1, all->getNumFiles());
+        EXPECT_EQ(1, all->getNumByMimeType(MegaApi::FILE_TYPE_PHOTO));
+    }
+
+    // errors: no parent, a file as parent, and a parent no longer in the account
+    {
+        const auto info = childInfo(nullptr, false, true);
+        EXPECT_EQ(API_EARGS, info->getError());
+        EXPECT_EQ(0, info->getTotalNum());
+    }
+    {
+        const auto info = childInfo(photo.get(), false, true);
+        EXPECT_EQ(API_EARGS, info->getError());
+        EXPECT_EQ(0, info->getTotalNum());
+    }
+    {
+        std::unique_ptr<MegaNode> removed = newFolder("removedFolder", root.get());
+        ASSERT_NE(removed, nullptr);
+        ASSERT_EQ(API_OK, synchronousRemove(0, removed.get()));
+        ASSERT_TRUE(WaitFor(
+            [&]()
+            {
+                return std::unique_ptr<MegaNode>(api->getNodeByHandle(removed->getHandle())) ==
+                       nullptr;
+            },
+            60 * 1000));
+
+        const auto info = childInfo(removed.get(), false, true);
+        EXPECT_EQ(API_ENOENT, info->getError());
+        EXPECT_EQ(0, info->getTotalNum());
+    }
+}
 
 /**
  * ___SdkNodesOnDemand___
