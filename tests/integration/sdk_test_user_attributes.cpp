@@ -2131,6 +2131,183 @@ TEST_F(SdkTestUserAttribute, PinnedItemsCrossSession)
     }
 }
 
+/**
+ * @brief SdkTestUserAttribute.PinnedItemsOverwriteWhileTheValueIsUnknown
+ *
+ * A pinned file overwritten with versioning off while this session does not hold the pinned
+ * items. The replaced node is deleted outright, so nothing in the node tree leads from the
+ * stored handle to the node that took its place; only the client that performed the overwrite
+ * holds both handles. Reading "not known" as "not pinned" there drops the record for good, so
+ * the repair is queued whenever the session cannot say the file is unpinned, and decided after
+ * the attribute has been read.
+ */
+TEST_F(SdkTestUserAttribute, PinnedItemsOverwriteWhileTheValueIsUnknown)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    ASSERT_NO_FATAL_FAILURE(loginSameAccountsForTest(0)); // megaApi[1]: same account, 2nd session
+    ASSERT_GE(megaApi.size(), 2u);
+
+    MegaApi* const api = megaApi[0].get();
+    MegaApi* const other = megaApi[1].get();
+
+    ASSERT_EQ(clearPinnedItems(api), API_OK) << "Failed to clear the pinned items to begin with";
+    const auto cleanup = makeScopedDestructor(
+        [api]()
+        {
+            clearPinnedItems(api);
+        });
+
+    const std::unique_ptr<MegaNode> cloud{api->getRootNode()};
+    ASSERT_THAT(cloud, testing::NotNull());
+    const MegaHandle rootHandle = createFolder(0, "pinned_unknown_overwrite_test", cloud.get());
+    ASSERT_NE(rootHandle, UNDEF);
+    const auto removeFolder = makeScopedDestructor(
+        [this, api, rootHandle]()
+        {
+            doDeleteNode(0, std::unique_ptr<MegaNode>{api->getNodeByHandle(rootHandle)}.get());
+        });
+    const std::unique_ptr<MegaNode> root{api->getNodeByHandle(rootHandle)};
+    ASSERT_THAT(root, testing::NotNull());
+
+    const std::string filename = "pinned_unknown_overwrite.txt";
+    ASSERT_TRUE(createFile(filename, false)) << "Cannot create " << filename;
+    const auto removeLocalFile = makeScopedDestructor(
+        [this, &filename]()
+        {
+            deleteFile(filename);
+        });
+
+    MegaHandle original = UNDEF;
+    ASSERT_EQ(doStartUpload(0,
+                            &original,
+                            filename.c_str(),
+                            root.get(),
+                            nullptr,
+                            MegaApi::INVALID_CUSTOM_MOD_TIME,
+                            nullptr,
+                            false,
+                            false,
+                            nullptr),
+              API_OK);
+    ASSERT_NE(original, UNDEF);
+
+    const MegaHandle byOther = createFolder(0, "pinned_unknown_by_other", root.get());
+    ASSERT_NE(byOther, UNDEF);
+
+    ASSERT_EQ(pinNode(api, original), API_OK);
+
+    // Both sessions must hold the same version before the write below makes this one stale.
+    ASSERT_TRUE(WaitFor(
+        [other, original]()
+        {
+            return pinnedItemHandles(other) == std::vector<MegaHandle>{original};
+        },
+        maxTimeout * 1000))
+        << "the second session never caught up, so there is no shared version to go stale from";
+
+    // A stored handle is reported whether or not the node is known, so the wait above says
+    // nothing about the node tree. Pinning byOther below needs the node itself.
+    ASSERT_TRUE(WaitFor(
+        [other, byOther]()
+        {
+            return std::unique_ptr<MegaNode>{other->getNodeByHandle(byOther)} != nullptr;
+        },
+        maxTimeout * 1000))
+        << "the second session never received the folder it is about to pin";
+
+    // Versioning off is what deletes the replaced node outright.
+    RequestTracker versioning{api};
+    api->getFileVersionsOption(&versioning);
+    const int read = versioning.waitForResult();
+    ASSERT_TRUE(read == API_OK || read == API_ENOENT) << "cannot read the versioning option";
+    const bool versionsWereDisabled = read == API_OK && versioning.request->getFlag();
+    ASSERT_EQ(doSetFileVersionsOption(0, true), API_OK) << "true = versioning disabled";
+    const auto restoreVersioning = makeScopedDestructor(
+        [this, versionsWereDisabled]()
+        {
+            doSetFileVersionsOption(0, versionsWereDisabled);
+        });
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // Fail only the refetch that the other session's write triggers here, so the attribute is
+    // still expired when the overwrite below asks whether the file is pinned. Every later read
+    // goes through, which is what lets the repair this test is about complete.
+    std::atomic_int refetchesToFail{1};
+    const sdk_test::ScopedApiErrorInjector firstRefetchFails{
+        API_EACCESS,
+        [&refetchesToFail](const std::string& command)
+        {
+            if (sdk_test::commandStringArg(command, "a") != "uga" ||
+                sdk_test::commandStringArg(command, "ua") != "*!pin")
+            {
+                return false;
+            }
+            int remaining = 1;
+            return refetchesToFail.compare_exchange_strong(remaining, 0);
+        }};
+#endif
+
+    // Makes this session's copy stale, so that it expires the attribute when the change reaches
+    // it. With the hooks the refetch that follows is failed, so the value is still unknown when
+    // the overwrite below runs. Without them the refetch races the overwrite and the state is
+    // not forced either way; the assertions below hold for both.
+    ASSERT_EQ(pinNode(other, byOther), API_OK) << "the other session could not change the value";
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    ASSERT_TRUE(WaitFor(
+        [&firstRefetchFails]()
+        {
+            return firstRefetchFails.fired();
+        },
+        maxTimeout * 1000))
+        << "the refetch that learning of the change issues was never sent";
+#endif
+
+    {
+        std::ofstream f(filename);
+        f << "overwritten while the pinned items were unknown";
+    }
+    MegaHandle replacement = UNDEF;
+    ASSERT_EQ(doStartUpload(0,
+                            &replacement,
+                            filename.c_str(),
+                            root.get(),
+                            nullptr,
+                            MegaApi::INVALID_CUSTOM_MOD_TIME,
+                            nullptr,
+                            false,
+                            false,
+                            nullptr),
+              API_OK);
+    ASSERT_NE(replacement, UNDEF);
+    ASSERT_NE(replacement, original) << "an overwrite must produce a new node";
+
+    ASSERT_TRUE(WaitFor(
+        [api, original]()
+        {
+            return std::unique_ptr<MegaNode>{api->getNodeByHandle(original)} == nullptr;
+        },
+        60 * 1000))
+        << "the node that was overwritten was not replaced";
+
+    ASSERT_TRUE(WaitFor(
+        [api, replacement]()
+        {
+            const std::unique_ptr<MegaPinnedItemList> moved{getPinnedItemsNow(api)};
+            return moved && findPinnedItem(*moved, replacement) != nullptr;
+        },
+        60 * 1000))
+        << "the record was not moved to the node that replaced the pinned one";
+
+    const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
+    ASSERT_THAT(items, testing::NotNull());
+    const MegaPinnedItem* const item = findPinnedItem(*items, replacement);
+    ASSERT_THAT(item, testing::NotNull());
+    EXPECT_TRUE(item->isAccessible()) << "the pin must survive an overwrite that keeps no version";
+    EXPECT_THAT(pinnedItemHandles(*items), testing::UnorderedElementsAre(replacement, byOther))
+        << "the value the repair wrote must also hold what the other session pinned";
+}
+
 #ifdef ENABLE_SYNC
 
 /**

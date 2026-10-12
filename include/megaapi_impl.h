@@ -5075,9 +5075,6 @@ class MegaApiImpl : public MegaApp
         // answer with yet, leaving the request untouched.
         bool completePinnedItemsRead(MegaRequestPrivate* request);
 
-        // Whether a pin record names this node, as far as this client knows.
-        bool isPinnedHandle(NodeHandle h) const;
-
         // Ask for the record naming `gone` to name `took` instead.
         void queuePinnedItemsReplaceHandle(NodeHandle gone, NodeHandle took);
 

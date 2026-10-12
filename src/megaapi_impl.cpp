@@ -28811,25 +28811,6 @@ void MegaApiImpl::getPinnedItems(MegaRequestListener* listener)
     waiter->notify();
 }
 
-bool MegaApiImpl::isPinnedHandle(NodeHandle h) const
-{
-    const PinnedItems* const pinnedItems = client->pinnedItems();
-    if (!pinnedItems)
-    {
-        // Not known here. Reading the attribute would take a request of its own, and neither an
-        // upload nor a removal is reason to spend one.
-        return false;
-    }
-
-    const std::vector<PinnedItem>& items = pinnedItems->items();
-    return std::any_of(items.begin(),
-                       items.end(),
-                       [h](const PinnedItem& item)
-                       {
-                           return item.handle == h;
-                       });
-}
-
 void MegaApiImpl::queuePinnedItemsReplaceHandle(NodeHandle gone, NodeHandle took)
 {
     const std::unique_ptr<MegaHandleList> handles{MegaHandleList::createInstance()};
@@ -28840,17 +28821,27 @@ void MegaApiImpl::queuePinnedItemsReplaceHandle(NodeHandle gone, NodeHandle took
 
 void MegaApiImpl::updatePinnedItemsForReplacedNodes(const vector<NewNode>& nn)
 {
+    const PinnedItems* const pinnedItems = client->pinnedItems();
+
     for (const NewNode& newNode: nn)
     {
         // With versioning off nothing in the node tree leads from the replaced node to the one
         // that took its place, and with versioning on this gets there before the next read does.
-        if (newNode.ovhandle.isUndef() || newNode.mAddedHandle == UNDEF ||
-            !isPinnedHandle(newNode.ovhandle))
+        if (newNode.ovhandle.isUndef() || newNode.mAddedHandle == UNDEF)
         {
             continue;
         }
 
-        LOG_debug << "Pinned items: a pinned file was replaced, moving its record to "
+        // A null list means the pinned items are not known here, which is not the same as none
+        // being pinned. It cannot say whether the file is pinned, so the repair is queued rather
+        // than skipped: the request reads the attribute before it decides, while skipping would
+        // lose the record for good once the replaced node is deleted.
+        if (pinnedItems && !pinnedItems->contains(newNode.ovhandle))
+        {
+            continue;
+        }
+
+        LOG_debug << "Pinned items: queueing a handle replacement for an overwritten file, to "
                   << toHandle(newNode.mAddedHandle);
         queuePinnedItemsReplaceHandle(newNode.ovhandle,
                                       NodeHandle().set6byte(newNode.mAddedHandle));

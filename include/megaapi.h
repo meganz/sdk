@@ -22288,9 +22288,9 @@ class MegaApi
          * reachable, so that a list holding an inaccessible item can be reordered without losing
          * it. Any other handle must refer to a node that exists.
          *
-         * Records written by a newer SDK, which this one cannot read, are not reported by
-         * MegaApi::getPinnedItems but still take up room. Pinning preserves them. Unpinning removes
-         * any that identify the requested file; resetting discards all of them.
+         * A record this SDK cannot read is not reported by MegaApi::getPinnedItems but still
+         * takes up room. Pinning preserves it. Unpinning removes any that identify the requested
+         * file; resetting discards all of them.
          *
          * On the onRequestFinish error, the error code associated to the MegaError can be:
          * - MegaError::API_EARGS - @p orderedHandles is null, or contains an invalid handle, or a
@@ -22333,8 +22333,8 @@ class MegaApi
          * This reports the list as it stands when the request runs, not later changes to it, so
          * read it again on each of the updates above.
          *
-         * An empty list means that this SDK has no pinned items it can report. Records stored in
-         * an unsupported format may still exist and count toward the pinned-items limit.
+         * An empty list means that this SDK has no pinned items it can report. Records this SDK
+         * cannot read may still exist and count toward the pinned-items limit.
          *
          * When a stored handle names an older version of its file, the SDK may asynchronously
          * update the attribute with the current handle. This does not affect the list reported

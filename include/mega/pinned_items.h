@@ -155,6 +155,9 @@ public:
         return mItems;
     }
 
+    // Whether a decoded item has this exact handle.
+    bool contains(NodeHandle h) const;
+
     // Record key <-> node handle. TLV keys are stored raw, hence the Base64 encoding here.
     // Only the canonical encoding of a handle is accepted, so that one node means one record.
     static std::string encodeKey(NodeHandle h);

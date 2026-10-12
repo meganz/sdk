@@ -215,6 +215,16 @@ void PinnedItems::clearFrom(const std::string& version)
     mAttributeVersion = version;
 }
 
+bool PinnedItems::contains(const NodeHandle h) const
+{
+    return std::any_of(mItems.begin(),
+                       mItems.end(),
+                       [h](const PinnedItem& item)
+                       {
+                           return item.handle == h;
+                       });
+}
+
 error validatePinnedItemsHandles(const PinnedItemsOp op, const std::vector<NodeHandle>& handles)
 {
     switch (op)

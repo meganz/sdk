@@ -17173,12 +17173,11 @@ const PinnedItems* MegaClient::pinnedItems()
     if (!records)
     {
         // This value cannot be decoded. Every path that caches a value from the API validates
-        // it first, so it can only have come from the state cache on disk. Expiring it is enough:
-        // the next read finds nothing in memory and fetches a replacement itself, which is what
-        // repairs the damaged entry.
+        // it first, so it can only have come from the state cache on disk. Expiring it is what
+        // lets a later read, or a write queued behind one, fetch a replacement; the value that
+        // arrives takes the damaged one's place and raises the change itself.
         LOG_err << "Cannot extract TLV records for " << User::attr2string(ATTR_PINNED_ITEMS);
         u->setAttributeExpired(ATTR_PINNED_ITEMS);
-        notifyuser(u); // setAttributeExpired set the changed flag, deliver it now
         mPinnedItems.clear();
         return nullptr;
     }
