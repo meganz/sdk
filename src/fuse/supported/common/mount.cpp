@@ -282,6 +282,13 @@ void Mount::unpin(InodeRef inode, std::uint64_t num)
     }
 }
 
+bool Mount::integrityMode() const
+{
+    std::lock_guard<std::mutex> guard(mLock);
+
+    return mFlags.mIntegrityMode;
+}
+
 bool Mount::writable() const
 {
     std::lock_guard<std::mutex> guard(mLock);

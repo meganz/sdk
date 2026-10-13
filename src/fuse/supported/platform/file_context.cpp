@@ -1,10 +1,13 @@
 #include <mega/common/utility.h>
 #include <mega/file_service/application_data.h>
+#include <mega/file_service/file_append_flags.h>
 #include <mega/file_service/file_id.h>
 #include <mega/file_service/file_info.h>
+#include <mega/file_service/file_read_flags.h>
 #include <mega/file_service/file_read_result.h>
 #include <mega/file_service/file_result.h>
 #include <mega/file_service/file_result_or.h>
+#include <mega/file_service/file_touch_flags.h>
 #include <mega/file_service/file_truncate_result.h>
 #include <mega/file_service/file_write_result.h>
 #include <mega/file_service/source.h>
@@ -13,6 +16,7 @@
 #include <mega/fuse/common/file_open_flag.h>
 #include <mega/fuse/common/logging.h>
 #include <mega/fuse/common/mount.h>
+#include <mega/fuse/common/utility.h>
 #include <mega/fuse/platform/file_context.h>
 #include <mega/fuse/platform/mount.h>
 #include <mega/fuse/platform/mount_db.h>
@@ -39,6 +43,9 @@ class ReadContext
 
     // The file we're reading data from.
     file_service::File mFile;
+
+    // Flags controlling how we read.
+    FileReadFlags mFlags;
 
     // Called when we've received file data.
     void data(std::shared_ptr<ReadContext>& context,
@@ -98,10 +105,13 @@ class ReadContext
     }
 
 public:
-    ReadContext(std::function<void(ErrorOr<std::string>)> callback, file_service::File file):
+    ReadContext(std::function<void(ErrorOr<std::string>)> callback,
+                file_service::File file,
+                FileReadFlags flags):
         mBuffer(),
         mCallback(std::move(callback)),
-        mFile(std::move(file))
+        mFile(std::move(file)),
+        mFlags(flags)
     {}
 
     // Try and read data from our file.
@@ -117,6 +127,7 @@ public:
                              offset,
                              length,
                              std::placeholders::_1),
+                   mFlags,
                    offset,
                    length,
                    NormalReadTag{});
@@ -130,9 +141,16 @@ FileContext::FileContext(fuse::Mount& mount,
     Context(mount),
     mFile(std::move(file)),
     mFlags(flags),
-    mInode(std::move(inode))
+    mInode(std::move(inode)),
+    mVerifiedByName(isExecutableName(mInode->name()))
 {
     FUSEDebugF("File Context %s created", toString(mFile.info().id()).c_str());
+}
+
+bool FileContext::requiresVerification() const
+{
+    // Executables are always verified, other files only in integrity mode.
+    return mVerifiedByName || mount().integrityMode();
 }
 
 FileContext::~FileContext()
@@ -173,6 +191,13 @@ void FileContext::append(std::function<void(common::ErrorOr<std::size_t>)> callb
         callback(static_cast<std::size_t>(result->mLength));
     }; // appended
 
+    // Assume the append requires no special flags.
+    FileAppendFlags flags = 0;
+
+    // The file's content must be verified before it's modified.
+    if (requiresVerification())
+        flags |= FILE_APPEND_FLAG_VERIFY;
+
     // Try and append data to the end of our file.
     mFile.append({mount().id(), ApplicationID::generate<FUSETag>()},
                  data,
@@ -181,6 +206,7 @@ void FileContext::append(std::function<void(common::ErrorOr<std::size_t>)> callb
                            mInode->id(),
                            std::ref(mount()),
                            std::placeholders::_1),
+                 flags,
                  static_cast<std::uint64_t>(length));
 }
 
@@ -251,8 +277,15 @@ void FileContext::read(std::function<void(ErrorOr<std::string>)> callback,
     // Sanity: callback should always have a target.
     assert(callback);
 
+    // Assume the read requires no special flags.
+    FileReadFlags flags = 0;
+
+    // The file's content must be verified before it's read.
+    if (requiresVerification())
+        flags |= FILE_READ_FLAG_VERIFY;
+
     // Instantiate a context to manage our read.
-    auto context = std::make_shared<ReadContext>(std::move(callback), mFile);
+    auto context = std::make_shared<ReadContext>(std::move(callback), mFile, flags);
 
     // Try and read data from our file.
     context->read(context, static_cast<std::uint64_t>(offset), size);
@@ -297,6 +330,13 @@ void FileContext::touch(std::function<void(Error)> callback, m_time_t modified)
         callback(API_OK);
     }; // touched
 
+    // Assume the touch requires no special flags.
+    FileTouchFlags flags = 0;
+
+    // The file's content must be verified before it's modified.
+    if (requiresVerification())
+        flags |= FILE_TOUCH_FLAG_VERIFY;
+
     // Try and touch the file.
     mFile.touch({mount().id(), ApplicationID::generate<FUSETag>()},
                 std::bind(touched,
@@ -304,6 +344,7 @@ void FileContext::touch(std::function<void(Error)> callback, m_time_t modified)
                           mInode->id(),
                           std::ref(mount()),
                           std::placeholders::_1),
+                flags,
                 modified);
 }
 
@@ -364,6 +405,21 @@ void FileContext::truncate(std::function<void(Error)> callback, m_off_t size, bo
     // Caller doesn't want the file's size to grow.
     if (noGrow)
         flags |= FILE_TRUNCATE_FLAG_NO_GROW;
+
+    // Convenience.
+    const auto currentSize = mFile.info().size();
+    const auto newSize = static_cast<std::uint64_t>(size);
+
+    // Does the truncate alter the file's existing content?
+    //
+    // Truncating to zero replaces the content entirely so nothing needs to
+    // be verified beforehand. A truncate that leaves the size unchanged
+    // alters nothing either.
+    const auto alters = newSize && (newSize < currentSize || (newSize > currentSize && !noGrow));
+
+    // The file's content must be verified before it's modified.
+    if (alters && requiresVerification())
+        flags |= FILE_TRUNCATE_FLAG_VERIFY;
 
     // Try and truncate the file.
     mFile.truncate({mount().id(), ApplicationID::generate<FUSETag>()},
@@ -442,6 +498,10 @@ void FileContext::write(std::function<void(ErrorOr<std::size_t>)> callback,
     // Caller doesn't want the file's size to grow.
     if (noGrow)
         flags |= FILE_WRITE_FLAG_NO_GROW;
+
+    // The file's content must be verified before it's modified.
+    if (requiresVerification())
+        flags |= FILE_WRITE_FLAG_VERIFY;
 
     // Try and write data to our file.
     mFile.write({mount().id(), ApplicationID::generate<FUSETag>()},

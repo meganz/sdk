@@ -120,6 +120,9 @@ target_sources_conditional(test_unit
 # Load File Service test sources.
 include(file_service/file_service.cmake)
 
+# Load FUSE test sources.
+include(fuse/fuse.cmake)
+
 # Link with SDKlib
 target_link_libraries(test_unit PRIVATE
                                 MEGA::CommonHeaderPaths

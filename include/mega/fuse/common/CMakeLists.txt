@@ -37,4 +37,5 @@ target_sources(SDKlib PRIVATE
                       service_flags.h
                       service_flags_forward.h
                       service_forward.h
+                      utility.h
 )

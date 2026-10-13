@@ -1,6 +1,20 @@
 #include <mega/common/error_or.h>
 #include <mega/common/node_info.h>
+#include <mega/common/node_key_data.h>
 #include <mega/common/testing/cloud_path.h>
+#include <mega/common/testing/directory.h>
+#include <mega/common/testing/file.h>
+#include <mega/common/testing/utility.h>
+#include <mega/file_service/file.h>
+#include <mega/file_service/file_id.h>
+#include <mega/file_service/file_info.h>
+#include <mega/file_service/file_range.h>
+#include <mega/file_service/file_service.h>
+#include <mega/file_service/file_service_result.h>
+#include <mega/file_service/file_service_result_or.h>
+#include <mega/file_service/file_verification.h>
+#include <mega/fuse/common/mount_flags.h>
+#include <mega/fuse/common/mount_result.h>
 #include <mega/fuse/common/testing/client.h>
 #include <mega/fuse/common/testing/utility.h>
 #include <mega/fuse/platform/constants.h>
@@ -15,6 +29,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
+#include <filesystem>
 #include <map>
 #include <thread>
 
@@ -24,6 +40,75 @@ namespace fuse
 {
 namespace testing
 {
+
+// Upload a file to the writable mount's directory and wait for it to appear.
+static common::ErrorOr<NodeHandle> uploadToMount(Client& client,
+                                                 const std::string& name,
+                                                 const std::string& content,
+                                                 const common::testing::Path& mountPath)
+{
+    // Stage the content in a directory of our own: Client::upload(content, ...)
+    // would stage it as <temp dir>/<name>, and CI runs several test processes
+    // at once that would stage and delete the same file.
+    common::testing::Directory directory(common::testing::randomName(),
+                                         std::filesystem::temp_directory_path());
+    common::testing::File file(content, name, directory.path());
+
+    // Upload the file to the cloud.
+    auto handle = client.upload(name, "/x/s", file.path());
+
+    // Couldn't upload the file.
+    if (!handle)
+        return handle;
+
+    // Wait for the file to appear in the mount.
+    //
+    // In share tests the file reaches the mount through the sharee's event
+    // stream, which on CI has taken over 30 seconds.
+    auto visible = common::testing::waitFor(
+        [&]()
+        {
+            return std::filesystem::exists(mountPath / name);
+        },
+        std::chrono::minutes(1));
+
+    // File never appeared in the mount.
+    if (!visible)
+        return common::unexpected(API_EINTERNAL);
+
+    // Return the file's handle to our caller.
+    return handle;
+}
+
+// Put the specified mount in integrity mode.
+//
+// In share tests the read-write mount is hosted by the sharee (ClientWS) and
+// is named "Sw"; in standard tests it is hosted by the owner and named "sw".
+static MountResult enableIntegrityMode(Client& client, const std::string& name)
+{
+    // Retrieve the mount's current flags.
+    auto flags = client.mountFlags(name);
+
+    // Couldn't retrieve the mount's flags.
+    if (!flags)
+        return MOUNT_UNKNOWN;
+
+    // Enable integrity mode.
+    flags->mIntegrityMode = true;
+
+    // Update the mount's flags.
+    return client.mountFlags(name, *flags);
+}
+
+// Open a file managed by the File Service so its state can be inspected.
+static file_service::FileServiceResultOr<file_service::File> serviceFile(Client& client,
+                                                                         NodeHandle handle)
+{
+    return client.fileService().open(file_service::FileID::from(handle));
+}
+
+// Size of the files used by the integrity mode scenario chains.
+constexpr std::uint64_t SCENARIO_FILE_SIZE = 512u << 10;
 
 #ifndef HAS_OPEN_PATH
 #define O_PATH O_RDONLY
@@ -833,6 +918,576 @@ TEST_P(FUSEPlatformTests, read_succeeds)
 
     ASSERT_EQ(buffer.size(), 3u);
     ASSERT_EQ(buffer, "sf0");
+}
+
+TEST_P(FUSEPlatformTests, integrity_off_read)
+{
+    // Convenience.
+    using file_service::FileID;
+    using file_service::FileVerification;
+
+    // Upload a file.
+    auto content = randomBytes(2u << 20);
+    auto handle = uploadToMount(*ClientW(), "sfu", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Read a small piece of the file.
+    auto sfu = open(MountPathW() / "sfu", O_RDONLY);
+    ASSERT_TRUE(sfu);
+
+    std::string buffer(4096, '\0');
+
+    ASSERT_EQ(sfu.read(&buffer[0], buffer.size(), 0), buffer.size());
+    ASSERT_EQ(buffer, content.substr(0, buffer.size()));
+
+    // Content read outside integrity mode is never verified.
+    auto file = ClientWS()->fileService().open(FileID::from(*handle));
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+}
+
+TEST_P(FUSEPlatformTests, integrity_off_read_executable_name)
+{
+    // Convenience.
+    using file_service::FileID;
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    // Upload a file whose name suggests it's an executable.
+    auto content = randomBytes(2u << 20);
+    auto handle = uploadToMount(*ClientW(), "tool.exe", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Read a small piece of the file through a mount not in integrity mode.
+    auto tool = open(MountPathW() / "tool.exe", O_RDONLY);
+    ASSERT_TRUE(tool);
+
+    std::string buffer(4096, '\0');
+
+    ASSERT_EQ(tool.read(&buffer[0], buffer.size(), 0), buffer.size());
+    ASSERT_EQ(buffer, content.substr(0, buffer.size()));
+
+    // Executables are always fetched and verified before being read.
+    auto file = ClientWS()->fileService().open(FileID::from(*handle));
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, content.size())));
+    EXPECT_EQ(file->info().verification(), FileVerification::VERIFIED);
+}
+
+TEST_P(FUSEPlatformTests, integrity_clean_unverified_read)
+{
+    // Convenience.
+    using file_service::FileID;
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    // Put the writable mount in integrity mode.
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    // Upload a file large enough that a small read wouldn't otherwise fetch it all.
+    auto content = randomBytes(2u << 20);
+    auto handle = uploadToMount(*ClientW(), "sfv", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Read a small piece of the file.
+    auto sfv = open(MountPathW() / "sfv", O_RDONLY);
+    ASSERT_TRUE(sfv);
+
+    std::string buffer(4096, '\0');
+
+    ASSERT_EQ(sfv.read(&buffer[0], buffer.size(), 0), buffer.size());
+    ASSERT_EQ(buffer, content.substr(0, buffer.size()));
+
+    // The whole file should have been fetched and verified before the read.
+    auto file = ClientWS()->fileService().open(FileID::from(*handle));
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, content.size())));
+    EXPECT_EQ(file->info().verification(), FileVerification::VERIFIED);
+}
+
+TEST_P(FUSEPlatformTests, integrity_clean_unverified_write)
+{
+    // Convenience.
+    using file_service::FileID;
+    using file_service::FileRange;
+
+    // Put the writable mount in integrity mode.
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    // Upload a file.
+    auto content = randomBytes(2u << 20);
+    auto handle = uploadToMount(*ClientW(), "sfw", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Overwrite a single byte at the start of the file.
+    auto sfw = open(MountPathW() / "sfw", O_WRONLY);
+    ASSERT_TRUE(sfw);
+
+    const char byte = static_cast<char>(~content[0]);
+
+    ASSERT_EQ(sfw.write(&byte, 1, 0), 1u);
+
+    // The whole file must have been fetched before the write landed.
+    auto file = ClientWS()->fileService().open(FileID::from(*handle));
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, content.size())));
+    EXPECT_TRUE(file->info().dirty());
+}
+
+TEST_P(FUSEPlatformTests, integrity_clean_unverified_append)
+{
+    using file_service::FileRange;
+
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = uploadToMount(*ClientW(), "sfa", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    // Append a byte to the file.
+    auto sfa = open(MountPathW() / "sfa", O_WRONLY | O_APPEND);
+    ASSERT_TRUE(sfa);
+
+    const char byte = 'x';
+
+    ASSERT_EQ(sfa.write(&byte, 1), 1u);
+
+    // The whole file must have been fetched before the append landed.
+    EXPECT_EQ(file->info().size(), SCENARIO_FILE_SIZE + 1);
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, SCENARIO_FILE_SIZE + 1)));
+    EXPECT_TRUE(file->info().dirty());
+}
+
+TEST_P(FUSEPlatformTests, integrity_clean_unverified_truncate)
+{
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = uploadToMount(*ClientW(), "sfc2", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    auto sfc2 = open(MountPathW() / "sfc2", O_RDWR);
+    ASSERT_TRUE(sfc2);
+
+    // Clean, unverified: a truncate to a non-zero size fetches and verifies
+    // the whole file first, which is why the retained prefix is entirely cached.
+    ASSERT_FALSE(ftruncate(sfc2, static_cast<off_t>(SCENARIO_FILE_SIZE / 2)));
+
+    EXPECT_EQ(file->info().size(), SCENARIO_FILE_SIZE / 2);
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, SCENARIO_FILE_SIZE / 2)));
+    EXPECT_TRUE(file->info().dirty());
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+}
+
+TEST_P(FUSEPlatformTests, integrity_clean_unverified_truncate_to_zero)
+{
+    // Convenience.
+    using file_service::FileID;
+
+    // Put the writable mount in integrity mode.
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    // Upload a file.
+    auto content = randomBytes(2u << 20);
+    auto handle = uploadToMount(*ClientW(), "sft", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Truncate the file to zero by opening it with O_TRUNC.
+    auto sft = open(MountPathW() / "sft", O_WRONLY | O_TRUNC);
+    ASSERT_TRUE(sft);
+
+    // Replacing the content entirely needs nothing fetched beforehand.
+    auto file = ClientWS()->fileService().open(FileID::from(*handle));
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    EXPECT_TRUE(file->ranges().empty());
+    EXPECT_EQ(file->info().size(), 0u);
+    EXPECT_TRUE(file->info().dirty());
+}
+
+TEST_P(FUSEPlatformTests, integrity_clean_unverified_touch)
+{
+    // Convenience.
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    // Put the writable mount in integrity mode.
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    // Upload a file.
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = uploadToMount(*ClientW(), "sfm", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    auto sfm = open(MountPathW() / "sfm", O_RDWR);
+    ASSERT_TRUE(sfm);
+
+    // Clean, unverified: changing the modification time fetches and verifies
+    // the whole file first, so a failed verification surfaces here rather
+    // than going unnoticed when the file is flushed.
+    const auto when = std::time(nullptr) + 300;
+    struct timeval times[] = {{when, 0}, {when, 0}};
+
+    ASSERT_FALSE(futimes(sfm, times));
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, SCENARIO_FILE_SIZE)));
+    EXPECT_EQ(file->info().modified(), when);
+    EXPECT_TRUE(file->info().dirty());
+}
+
+TEST_P(FUSEPlatformTests, integrity_verified_write)
+{
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = uploadToMount(*ClientW(), "sfc1", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    auto sfc1 = open(MountPathW() / "sfc1", O_RDWR);
+    ASSERT_TRUE(sfc1);
+
+    // Clean, unverified: a read fetches and verifies the whole file first.
+    std::string buffer(4096, '\0');
+
+    ASSERT_EQ(sfc1.read(&buffer[0], buffer.size(), 0), buffer.size());
+    ASSERT_EQ(buffer, content.substr(0, buffer.size()));
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, SCENARIO_FILE_SIZE)));
+    EXPECT_EQ(file->info().verification(), FileVerification::VERIFIED);
+    EXPECT_FALSE(file->info().dirty());
+
+    // Verified: a write proceeds directly and invalidates the verification.
+    const char byte = static_cast<char>(~content[0]);
+
+    ASSERT_EQ(sfc1.write(&byte, 1, 0), 1u);
+
+    EXPECT_TRUE(file->info().dirty());
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+    EXPECT_EQ(file->info().size(), SCENARIO_FILE_SIZE);
+}
+
+TEST_P(FUSEPlatformTests, integrity_verified_read_and_truncate)
+{
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = uploadToMount(*ClientW(), "sfc3", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    auto sfc3 = open(MountPathW() / "sfc3", O_RDWR);
+    ASSERT_TRUE(sfc3);
+
+    // Verify the file by reading it.
+    std::string buffer(4096, '\0');
+
+    ASSERT_EQ(sfc3.read(&buffer[0], buffer.size(), 0), buffer.size());
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Verified: a read is served from disk and leaves the state alone.
+    ASSERT_EQ(sfc3.read(&buffer[0], buffer.size(), 4096), buffer.size());
+    ASSERT_EQ(buffer, content.substr(4096, buffer.size()));
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, SCENARIO_FILE_SIZE)));
+    EXPECT_EQ(file->info().verification(), FileVerification::VERIFIED);
+    EXPECT_FALSE(file->info().dirty());
+
+    // Verified: a truncate to a non-zero size proceeds directly and
+    // invalidates the verification.
+    ASSERT_FALSE(ftruncate(sfc3, static_cast<off_t>(SCENARIO_FILE_SIZE / 2)));
+
+    EXPECT_EQ(file->info().size(), SCENARIO_FILE_SIZE / 2);
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, SCENARIO_FILE_SIZE / 2)));
+    EXPECT_TRUE(file->info().dirty());
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+}
+
+TEST_P(FUSEPlatformTests, integrity_verified_truncate_to_zero)
+{
+    using file_service::FileVerification;
+
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = uploadToMount(*ClientW(), "sfc4", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    auto sfc4 = open(MountPathW() / "sfc4", O_RDWR);
+    ASSERT_TRUE(sfc4);
+
+    // Verify the file by reading it.
+    std::string buffer(4096, '\0');
+
+    ASSERT_EQ(sfc4.read(&buffer[0], buffer.size(), 0), buffer.size());
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Verified: a truncate to zero proceeds directly.
+    ASSERT_FALSE(ftruncate(sfc4, 0));
+
+    EXPECT_EQ(file->info().size(), 0u);
+    EXPECT_TRUE(file->ranges().empty());
+    EXPECT_TRUE(file->info().dirty());
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+}
+
+TEST_P(FUSEPlatformTests, integrity_dirty_unverified_is_served_as_is)
+{
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = uploadToMount(*ClientW(), "sfc5", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    auto sfc5 = open(MountPathW() / "sfc5", O_RDWR);
+    ASSERT_TRUE(sfc5);
+
+    // Dirty the file before entering integrity mode: only the written
+    // byte is cached and nothing has been verified.
+    const char byte0 = static_cast<char>(~content[0]);
+
+    ASSERT_EQ(sfc5.write(&byte0, 1, 0), 1u);
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, 1)));
+    EXPECT_TRUE(file->info().dirty());
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    // Dirty, unverified: a write proceeds directly without fetching the file.
+    const char byte10 = static_cast<char>(~content[10]);
+
+    ASSERT_EQ(sfc5.write(&byte10, 1, 10), 1u);
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, 1), FileRange(10, 11)));
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Dirty, unverified: a truncate to a non-zero size proceeds directly.
+    ASSERT_FALSE(ftruncate(sfc5, static_cast<off_t>(SCENARIO_FILE_SIZE / 2)));
+
+    EXPECT_EQ(file->info().size(), SCENARIO_FILE_SIZE / 2);
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, 1), FileRange(10, 11)));
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Dirty, unverified: a read is served as is, the gaps downloaded unverified.
+    std::string buffer(4096, '\0');
+
+    ASSERT_EQ(sfc5.read(&buffer[0], buffer.size(), 0), buffer.size());
+
+    auto expected = content.substr(0, buffer.size());
+
+    expected[0] = byte0;
+    expected[10] = byte10;
+
+    ASSERT_EQ(buffer, expected);
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Dirty, unverified: a truncate to zero proceeds directly.
+    ASSERT_FALSE(ftruncate(sfc5, 0));
+
+    EXPECT_EQ(file->info().size(), 0u);
+    EXPECT_TRUE(file->ranges().empty());
+}
+
+TEST_P(FUSEPlatformTests, integrity_empty_file)
+{
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    // Empty: the kernel answers a read from the file's size and never asks
+    // FUSE for data, so nothing is fetched or verified by a read.
+    auto handle0 = uploadToMount(*ClientW(), "sfe0", std::string(), MountPathW());
+    ASSERT_EQ(handle0.errorOr(API_OK), API_OK);
+
+    auto file0 = serviceFile(*ClientWS(), *handle0);
+    ASSERT_EQ(file0.errorOr(file_service::FILE_SERVICE_SUCCESS),
+              file_service::FILE_SERVICE_SUCCESS);
+
+    auto sfe0 = open(MountPathW() / "sfe0", O_RDWR);
+    ASSERT_TRUE(sfe0);
+
+    char byte = 'x';
+
+    ASSERT_EQ(sfe0.read(&byte, 1, 0), 0u);
+
+    EXPECT_EQ(file0->info().verification(), FileVerification::UNVERIFIED);
+    EXPECT_EQ(file0->info().size(), 0u);
+
+    // Empty: a write verifies trivially (there is no content to hash) and
+    // then proceeds, dirtying the file.
+    ASSERT_EQ(sfe0.write(&byte, 1, 0), 1u);
+
+    EXPECT_EQ(file0->info().size(), 1u);
+    EXPECT_TRUE(file0->info().dirty());
+    EXPECT_EQ(file0->info().verification(), FileVerification::UNVERIFIED);
+
+    // Empty: a truncate to a non-zero size grows the file directly.
+    auto handle1 = uploadToMount(*ClientW(), "sfe1", std::string(), MountPathW());
+    ASSERT_EQ(handle1.errorOr(API_OK), API_OK);
+
+    auto file1 = serviceFile(*ClientWS(), *handle1);
+    ASSERT_EQ(file1.errorOr(file_service::FILE_SERVICE_SUCCESS),
+              file_service::FILE_SERVICE_SUCCESS);
+
+    auto sfe1 = open(MountPathW() / "sfe1", O_RDWR);
+    ASSERT_TRUE(sfe1);
+
+    ASSERT_FALSE(ftruncate(sfe1, 4096));
+
+    EXPECT_EQ(file1->info().size(), 4096u);
+    EXPECT_THAT(file1->ranges(), ::testing::ElementsAre(FileRange(0, 4096)));
+    EXPECT_TRUE(file1->info().dirty());
+
+    // And back to zero.
+    ASSERT_FALSE(ftruncate(sfe1, 0));
+
+    EXPECT_EQ(file1->info().size(), 0u);
+    EXPECT_TRUE(file1->ranges().empty());
+}
+
+TEST_P(FUSEPlatformTests, integrity_mac_mismatch_fails_with_eio)
+{
+    using file_service::FileVerification;
+
+    // Upload the file outside the mounted tree: once a node is visible in a
+    // mount, FUSE holds a cloud-sourced description of it and the service
+    // would no longer take the registration below into account.
+    const auto name = randomName();
+
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = ClientW()->upload(content, name, "/x");
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Retrieve the file's key data.
+    auto keyData = ClientW()->keyData(*handle, false);
+    ASSERT_EQ(keyData.errorOr(API_OK), API_OK);
+
+    // Corrupt the MAC stored in the key without disturbing the key or IV.
+    auto corrupted = *keyData;
+
+    ASSERT_EQ(corrupted.mKeyAndIV.size(), static_cast<std::size_t>(FILENODEKEYLENGTH));
+
+    corrupted.mKeyAndIV[8] ^= 0x01;
+    corrupted.mKeyAndIV[24] ^= 0x01;
+
+    // Register the file with the mount's service using the corrupted key.
+    auto id = ClientWS()->fileService().add(*handle, corrupted, content.size());
+    ASSERT_EQ(id.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    // Now move the file into the mounted tree and wait for it to appear.
+    ASSERT_EQ(ClientW()->move(name, "/x/" + name, "/x/s"), API_OK);
+
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            return std::filesystem::exists(MountPathW() / name);
+        },
+        mDefaultTimeout));
+
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    auto sfm = open(MountPathW() / name, O_RDWR);
+    ASSERT_TRUE(sfm);
+
+    // Verification fails so the file can't be read.
+    std::string buffer(4096, '\0');
+
+    ASSERT_LT(::pread(sfm.get(), &buffer[0], buffer.size(), 0), 0);
+    ASSERT_EQ(errno, EIO);
+
+    // Nor written.
+    const char byte = 'x';
+
+    ASSERT_LT(::pwrite(sfm.get(), &byte, 1, 0), 0);
+    ASSERT_EQ(errno, EIO);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+    EXPECT_FALSE(file->info().dirty());
+
+    // The content that failed verification has been discarded.
+    EXPECT_TRUE(waitFor(
+        [&]()
+        {
+            return file->ranges().empty();
+        },
+        mDefaultTimeout));
+}
+
+TEST_P(FUSEPlatformTests, integrity_toggle_applies_to_open_handle)
+{
+    using file_service::FileRange;
+    using file_service::FileVerification;
+
+    auto content = randomBytes(SCENARIO_FILE_SIZE);
+    auto handle = uploadToMount(*ClientW(), "sft", content, MountPathW());
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = serviceFile(*ClientWS(), *handle);
+    ASSERT_EQ(file.errorOr(file_service::FILE_SERVICE_SUCCESS), file_service::FILE_SERVICE_SUCCESS);
+
+    // Open the file before the mount enters integrity mode.
+    auto sft = open(MountPathW() / "sft", O_RDONLY);
+    ASSERT_TRUE(sft);
+
+    std::string buffer(4096, '\0');
+
+    ASSERT_EQ(sft.read(&buffer[0], buffer.size(), 0), buffer.size());
+    ASSERT_EQ(buffer, content.substr(0, buffer.size()));
+
+    EXPECT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Enter integrity mode while the file is still open.
+    ASSERT_EQ(enableIntegrityMode(*ClientWS(), isShareTest() ? "Sw" : "sw"), MOUNT_SUCCESS);
+
+    // The next read on the same descriptor fetches and verifies the file.
+    //
+    // Read from the far end of the file so the kernel's readahead cache
+    // can't satisfy the read without consulting FUSE.
+    const auto offset = SCENARIO_FILE_SIZE - buffer.size();
+
+    ASSERT_EQ(sft.read(&buffer[0], buffer.size(), static_cast<m_off_t>(offset)), buffer.size());
+    ASSERT_EQ(buffer, content.substr(offset, buffer.size()));
+
+    EXPECT_THAT(file->ranges(), ::testing::ElementsAre(FileRange(0, SCENARIO_FILE_SIZE)));
+    EXPECT_EQ(file->info().verification(), FileVerification::VERIFIED);
 }
 
 TEST_P(FUSEPlatformTests, read_write_succeeds)

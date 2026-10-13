@@ -4676,6 +4676,7 @@ static void exec_fusemountadd(autocomplete::ACState& state)
 
     state.extractflagparam("-name", info.mFlags.mName);
 
+    info.mFlags.mIntegrityMode = state.extractflag("-integrity");
     info.mFlags.mPersistent = state.extractflag("-persistent");
     info.mFlags.mReadOnly = state.extractflag("-read-only");
 
@@ -4829,6 +4830,19 @@ static void exec_fusemountflags(autocomplete::ACState& state)
     flags->mReadOnly |= readOnly;
     flags->mReadOnly &= !writable;
 
+    auto integrity = state.extractflag("-integrity");
+    auto noIntegrity = state.extractflag("-no-integrity");
+
+    if (integrity && noIntegrity)
+    {
+        std::cerr << "A mount is either in integrity mode or not." << std::endl;
+
+        return;
+    }
+
+    flags->mIntegrityMode |= integrity;
+    flags->mIntegrityMode &= !noIntegrity;
+
     auto persistent = state.extractflag("-persistent");
     auto transient  = state.extractflag("-transient");
 
@@ -4854,18 +4868,11 @@ static void exec_fusemountflags(autocomplete::ACState& state)
         return;
     }
 
-    std::cout << "Enabled at startup: "
-              << flags->mEnableAtStartup
-              << "\n"
-              << "Name: "
-              << flags->mName
-              << "\n"
-              << "Persistent: "
-              << flags->mPersistent
-              << "\n"
-              << "Read-Only: "
-              << flags->mReadOnly
-              << std::endl;
+    std::cout << "Enabled at startup: " << flags->mEnableAtStartup << "\n"
+              << "Integrity Mode: " << flags->mIntegrityMode << "\n"
+              << "Name: " << flags->mName << "\n"
+              << "Persistent: " << flags->mPersistent << "\n"
+              << "Read-Only: " << flags->mReadOnly << std::endl;
 }
 
 static void exec_fusemountlist(autocomplete::ACState& state)
@@ -4893,30 +4900,16 @@ static void exec_fusemountlist(autocomplete::ACState& state)
         if (sourceNode)
             sourcePath = sourceNode->displaypath();
 
-        std::cout << "Mount #"
-                  << (i + 1)
-                  << ":\n"
-                  << "  Enabled at Startup: "
-                  << (info.mFlags.mEnableAtStartup ? "Yes" : "No")
+        std::cout << "Mount #" << (i + 1) << ":\n"
+                  << "  Enabled at Startup: " << (info.mFlags.mEnableAtStartup ? "Yes" : "No")
                   << "\n"
-                  << "  Enabled: "
-                  << client->mFuseService.enabled(info.name())
-                  << "\n"
-                  << "  Name: \""
-                  << info.name()
-                  << "\"\n"
-                  << "  Read "
-                  << (info.mFlags.mReadOnly ? "Only" : "Write")
-                  << "\n"
-                  << "  Source Handle: "
-                  << toNodeHandle(info.mHandle)
-                  << "\n"
-                  << "  Source Path: "
-                  << sourcePath
-                  << "\n"
-                  << "  Target Path: "
-                  << info.mPath.toPath(true)
-                  << "\n"
+                  << "  Enabled: " << client->mFuseService.enabled(info.name()) << "\n"
+                  << "  Integrity Mode: " << (info.mFlags.mIntegrityMode ? "Yes" : "No") << "\n"
+                  << "  Name: \"" << info.name() << "\"\n"
+                  << "  Read " << (info.mFlags.mReadOnly ? "Only" : "Write") << "\n"
+                  << "  Source Handle: " << toNodeHandle(info.mHandle) << "\n"
+                  << "  Source Path: " << sourcePath << "\n"
+                  << "  Target Path: " << info.mPath.toPath(true) << "\n"
                   << std::endl;
     }
 
@@ -5352,7 +5345,7 @@ static void exec_fileserviceread(autocomplete::ACState& state)
         // Kick off the read.
         void read()
         {
-            mFile.read(*this, mOffset, mLength - mOffset, mReadTag);
+            mFile.read(*this, 0, mOffset, mLength - mOffset, mReadTag);
         }
     }; // Reader
 
@@ -6011,8 +6004,8 @@ autocomplete::ACN autocompleteSyntax()
            sequence(text("fuse"),
                     text("mount"),
                     text("add"),
-                    repeat(either(sequence(flag("-name"),
-                                           param("name")),
+                    repeat(either(flag("-integrity"),
+                                  sequence(flag("-name"), param("name")),
                                   flag("-persistent"),
                                   flag("-read-only"))),
                     remoteFSFolder(client, &cwd, "source"),
@@ -6039,8 +6032,9 @@ autocomplete::ACN autocompleteSyntax()
                     param("name"),
                     repeat(either(flag("-disabled-at-startup"),
                                   flag("-enabled-at-startup"),
-                                  sequence(flag("-name"),
-                                           param("name")),
+                                  flag("-integrity"),
+                                  sequence(flag("-name"), param("name")),
+                                  flag("-no-integrity"),
                                   flag("-persistent"),
                                   flag("-read-only"),
                                   flag("-transient"),

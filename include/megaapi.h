@@ -29941,6 +29941,17 @@ public:
 
     /**
      * @brief
+     * Query whether the mount is in integrity mode.
+     *
+     * @return
+     * True if the mount is in integrity mode.
+     *
+     * @see setIntegrityMode
+     */
+    virtual bool getIntegrityMode() const = 0;
+
+    /**
+     * @brief
      * Retrives a mount's name.
      *
      * @return
@@ -29979,6 +29990,36 @@ public:
      * a single session.
      */
     virtual void setEnableAtStartup(bool enable) = 0;
+
+    /**
+     * @brief
+     * Specify whether the mount is in integrity mode.
+     *
+     * By default (false), reading a file through a mount downloads only the
+     * ranges being read and returns data as soon as it arrives. Data served
+     * this way is decrypted but its integrity is not verified.
+     *
+     * In integrity mode, a read or write proceeds only once the entire file
+     * is present locally and its content has been verified against the MAC
+     * stored in the file's node key. A file that fails verification cannot
+     * be read or written through the mount and the operation fails with an
+     * I/O error; its cached content is discarded so that the next access
+     * downloads the file again and checks it afresh. Files with local
+     * modifications that haven't been flushed to the cloud yet are exempt:
+     * their content no longer matches the node's and is served as is.
+     *
+     * Files whose names look like executables (for instance .exe, .msi,
+     * .sh, .dmg or .apk) are always accessed in integrity mode regardless
+     * of this flag.
+     *
+     * Changing this flag on an enabled mount takes effect on the next
+     * operation performed on every file, including files that are already
+     * open.
+     *
+     * @param enable
+     * True if the mount should be in integrity mode.
+     */
+    virtual void setIntegrityMode(bool enable) = 0;
 
     /**
      * @brief

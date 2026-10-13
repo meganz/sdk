@@ -7710,6 +7710,8 @@ public:
 
     bool getEnableAtStartup() const override;
 
+    bool getIntegrityMode() const override;
+
     const fuse::MountFlags& getFlags() const;
 
     const char* getName() const override;
@@ -7719,6 +7721,8 @@ public:
     bool getReadOnly() const override;
 
     void setEnableAtStartup(bool enable) override;
+
+    void setIntegrityMode(bool enable) override;
 
     void setName(const char* name) override;
 

@@ -17,7 +17,9 @@ namespace file_service
     expander(READONLY, "The operation has failed because the file is read only") \
     expander(REMOVED, "The operation failed because the file has been removed") \
     expander(SUCCESS, "The file operation has succeeded") \
-    expander(TIMEOUT, "The file operation has timed out")
+    expander(TIMEOUT, "The file operation has timed out") \
+    expander(INTEGRITY_FAILURE, "The file's content failed MAC verification") \
+    expander(UNVERIFIED, "The file's content couldn't be verified before the operation")
 
 enum FileResult : unsigned int
 {

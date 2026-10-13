@@ -87,6 +87,9 @@ public:
     // Retrieve this mount's flags.
     MountFlags flags() const;
 
+    // Is this mount in integrity mode?
+    bool integrityMode() const;
+
     // Which cloud node is this mount mapping to?
     NodeHandle handle() const;
 

@@ -3,14 +3,18 @@
 #include <mega/auto_file_handle.h>
 #include <mega/common/instance_logger.h>
 #include <mega/file_service/application_data_forward.h>
+#include <mega/file_service/file_append_flags.h>
 #include <mega/file_service/file_callbacks.h>
 #include <mega/file_service/file_context_pointer.h>
+#include <mega/file_service/file_fetch_flags.h>
 #include <mega/file_service/file_forward.h>
 #include <mega/file_service/file_info_forward.h>
 #include <mega/file_service/file_range_forward.h>
 #include <mega/file_service/file_range_vector.h>
+#include <mega/file_service/file_read_flags.h>
 #include <mega/file_service/file_service_context_badge_forward.h>
 #include <mega/file_service/file_structure_mutex_forward.h>
+#include <mega/file_service/file_touch_flags.h>
 #include <mega/file_service/file_truncate_flags.h>
 #include <mega/file_service/file_write_flags.h>
 #include <mega/file_service/read_tag.h>
@@ -46,9 +50,12 @@ public:
     File& operator=(File&& rhs);
 
     // Append data to the end of this file.
+    //
+    // See FileAppendFlag for the flags that control the append.
     void append(const ApplicationData& applicationData,
                 const void* buffer,
                 FileAppendCallback callback,
+                FileAppendFlags flags,
                 std::uint64_t length);
 
     // What ranges are currently being downloaded?
@@ -58,7 +65,16 @@ public:
     AutoFileHandle dupFileDescriptor();
 
     // Fetch all of this file's data from the cloud.
-    void fetch(FileFetchCallback callback);
+    //
+    // When flags contains FILE_FETCH_FLAG_VERIFY, the fetch completes with
+    // FILE_SUCCESS only once all of the file's content is present locally
+    // and that content's MAC matches the MAC stored in the file's node key.
+    // A mismatch completes the fetch with FILE_INTEGRITY_FAILURE and discards
+    // the cached content, so that the next fetch downloads the file again.
+    //
+    // Files with unflushed local modifications are never verified as their
+    // content no longer matches the node's: the flag is ignored for them.
+    void fetch(FileFetchCallback callback, FileFetchFlags flags);
 
     // Wait until all fetches in progress have completed.
     void fetchBarrier(FileFetchBarrierCallback callback);
@@ -81,9 +97,15 @@ public:
     // get much less. The information passed to the callback will specify
     // how much data you've received and it's your responsibility to request
     // the rest, if necessary
-    void read(FileReadCallback callback, std::uint64_t offset, std::uint64_t length, ReadTag tag);
+    //
+    // See FileReadFlag for the flags that control the read.
+    void read(FileReadCallback callback,
+              FileReadFlags flags,
+              std::uint64_t offset,
+              std::uint64_t length,
+              ReadTag tag);
 
-    void read(FileReadCallback callback, const FileRange& range, ReadTag tag);
+    void read(FileReadCallback callback, FileReadFlags flags, const FileRange& range, ReadTag tag);
 
     // Reclaim this file's storage.
     void reclaim(FileReclaimCallback callback);
@@ -98,17 +120,24 @@ public:
     void remove(FileRemoveCallback callback, bool serviceOnly);
 
     // Update the file's modification time.
+    //
+    // See FileTouchFlag for the flags that control the touch.
     void touch(const ApplicationData& applicationData,
                FileTouchCallback callback,
+               FileTouchFlags flags,
                std::int64_t modified);
 
     // Truncate this file to a specified size.
+    //
+    // See FileTruncateFlag for the flags that control the truncate.
     void truncate(const ApplicationData& applicationData,
                   FileTruncateCallback callback,
                   FileTruncateFlags flags,
                   std::uint64_t newSize);
 
     // Write data to this file.
+    //
+    // See FileWriteFlag for the flags that control the write.
     void write(const ApplicationData& applicationData,
                const void* buffer,
                FileWriteCallback callback,
