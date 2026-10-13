@@ -13782,6 +13782,15 @@ void MegaClient::getDiscountCodeInformation(
     queueCommand(new CommandDiscountCodeGetInfo(this, code, std::move(completion)));
 }
 
+void MegaClient::getS4TransferUsage(int fromDate,
+                                    int toDate,
+                                    bool overallUsage,
+                                    CommandGetS4TransferUsage::CompletionCallback completion)
+{
+    queueCommand(
+        new CommandGetS4TransferUsage(this, fromDate, toDate, overallUsage, std::move(completion)));
+}
+
 // enumerate Pro account purchase options (not fully implemented)
 void MegaClient::purchase_enumeratequotaitems(const std::optional<std::string>& countryCode)
 {

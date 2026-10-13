@@ -2037,6 +2037,35 @@ extern time_t stringToTimestamp(string stime, date_time_format_t format)
     }
 }
 
+bool isLeapYear(int y)
+{
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+int daysInMonth(int y, int mo)
+{
+    static const int kDays[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (mo < 1 || mo > 12)
+        return 0;
+    if (mo == 2 && isLeapYear(y))
+        return 29;
+    return kDays[mo];
+}
+
+bool isValidYyyymmdd(int date)
+{
+    const int year = date / 10000;
+    const int month = date / 100 % 100;
+    const int day = date % 100;
+    if (year < 1970 || year > 9999)
+    {
+        return false;
+    }
+
+    // daysInMonth returns 0 for an invalid month, so that case fails too
+    return day >= 1 && day <= daysInMonth(year, month);
+}
+
 std::string rfc1123_datetime( time_t time )
 {
     struct tm * timeinfo;

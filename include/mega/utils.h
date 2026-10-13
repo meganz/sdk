@@ -452,6 +452,27 @@ extern m_time_t m_mktime_UTC(const struct tm *src);
  */
 extern time_t stringToTimestamp(string stime, date_time_format_t format);
 
+/**
+ * @brief Returns true if y is a leap year in the Gregorian calendar
+ */
+bool isLeapYear(int y);
+
+/**
+ * @brief Returns the number of days in month mo (1-12) of year y, or 0 if mo is out of range
+ */
+int daysInMonth(int y, int mo);
+
+/**
+ * @brief Checks that a date in YYYYMMDD form is a real calendar date
+ *
+ * Only the format is checked (year 1970-9999, month 1-12, day valid for that month,
+ * leap years included), not whether the date is in the past or future.
+ *
+ * @param date Date as an integer, e.g. 20261019
+ * @return true if the date is valid, e.g. 20240229; false for 20230229, 20261399 or 123
+ */
+bool isValidYyyymmdd(int date);
+
 std::string rfc1123_datetime(time_t time);
 
 /**

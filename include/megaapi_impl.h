@@ -4641,6 +4641,10 @@ class MegaApiImpl : public MegaApp
         void setNodeS4(MegaNode* node, const char* value, MegaRequestListener* listener = NULL);
         bool isS4Enabled();
         MegaHandle getS4Container();
+        void getS4TransferUsage(int fromDate,
+                                int toDate,
+                                bool overallUsage,
+                                MegaRequestListener* listener = NULL);
         void setNodeLabel(MegaNode *node, int label, MegaRequestListener *listener = NULL);
         void setNodeFavourite(MegaNode *node, bool fav, MegaRequestListener *listener = NULL);
         void getFavourites(MegaNode* node, int count, MegaRequestListener* listener = nullptr);

@@ -3087,6 +3087,14 @@ MegaHandle MegaApi::getS4Container()
     return pImpl->getS4Container();
 }
 
+void MegaApi::getS4TransferUsage(int fromDate,
+                                 int toDate,
+                                 bool overallUsage,
+                                 MegaRequestListener* listener)
+{
+    pImpl->getS4TransferUsage(fromDate, toDate, overallUsage, listener);
+}
+
 void MegaApi::setNodeLabel(MegaNode *node, int label, MegaRequestListener *listener)
 {
     pImpl->setNodeLabel(node, label, listener);

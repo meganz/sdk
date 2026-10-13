@@ -5658,7 +5658,8 @@ class MegaRequest
             TYPE_FILE_SERVICE_RECLAIM = 212,
             TYPE_QUERY_PRO_TRANSFER_QUOTA_STATE_LITE = 213,
             TYPE_ESTIMATE_FREE_TRANSFER_QUOTA_STATE = 214,
-            TOTAL_OF_REQUEST_TYPES = 215,
+            TYPE_GET_S4_TRANSFER_USAGE = 215,
+            TOTAL_OF_REQUEST_TYPES = 216,
         };
 
         virtual ~MegaRequest();
@@ -6090,6 +6091,8 @@ class MegaRequest
          * considered
          * - MegaApi::estimateFreeTransferQuotaState - Returns the transfer quota state, as one
          * of the MegaApi::TRANSFER_QUOTA_STATE_* values
+         * - MegaApi::getS4TransferUsage - Returns the S4 transfer bytes used since the start of
+         * the active quota period, or -1 if overallUsage is false
          *
          * @return Number related to this request
          */
@@ -6133,6 +6136,7 @@ class MegaRequest
          * displayed
          * - MegaApi::getRecentActionsAsync - Returns true if exclude sensitives
          * - MegaApi::getRecentActionById - Returns true if exclude sensitives
+         * - MegaApi::getS4TransferUsage - Returns true if the overall usage was requested
          *
          * @return Flag related to the request
          */
@@ -6145,11 +6149,14 @@ class MegaRequest
         virtual long long getTransferredBytes() const;
 
         /**
-         * @brief Returns the number of bytes that the SDK will have to transfer to finish the request
+         * @brief Returns the number of bytes that the SDK will have to transfer to finish the
+         * request
          *
          * In addition, this value is also valid for these requests:
          * - MegaApi::setScheduledCopy - Returns the backup type
          * - MegaApi::updateBackup - Returns the backup type
+         * - MegaApi::getS4TransferUsage - Returns the maximum S4 transfer allowance in bytes,
+         * or -1 if the server didn't return it
          *
          * @return Number of bytes that the SDK will have to transfer to finish the request
          */
@@ -6425,6 +6432,11 @@ class MegaRequest
          * This value is valid for these requests:
          * - MegaApi::importPasswordsFromFile - A map with problematic content as key and error code
          * as value
+         *
+         * This value is valid for these requests in onRequestFinish when the
+         * error code is MegaError::API_OK:
+         * - MegaApi::getS4TransferUsage - A map with the date (YYYYMMDD) as key and the S4
+         * transfer bytes used that day as value
          *
          * @return Map with string as key and integer as value
          */
@@ -16340,6 +16352,41 @@ class MegaApi
          * @return The node's handle, or INVALID_HANDLE if not set.
          */
         MegaHandle getS4Container();
+
+        /**
+         * @brief Get the per-day S4 transfer usage of the account
+         *
+         * Dates are integers in YYYYMMDD format (UTC). Pass 0 for today.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_GET_S4_TRANSFER_USAGE
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getFlag - Returns overallUsage
+         *
+         * Valid data in the MegaRequest object received in onRequestFinish when the error code
+         * is MegaError::API_OK:
+         * - MegaRequest::getMegaStringIntegerMap - Returns a map of date (YYYYMMDD) to bytes used
+         * that day. Days with no usage are 0; dates before account creation or after today are
+         * omitted.
+         * - MegaRequest::getNumber - Returns the bytes used since the start of the active quota
+         * period, or -1 if overallUsage is false
+         * - MegaRequest::getTotalBytes - Returns the maximum S4 transfer allowance in bytes, or
+         * -1 if the server didn't return it
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EACCESS - Not logged in, S4 is not enabled, or there is no active
+         * transfer quota
+         * - MegaError::API_EARGS - Invalid dates, fromDate is after toDate, or fromDate is in the
+         * future
+         *
+         * @param fromDate Start of the range (YYYYMMDD), or 0 for today
+         * @param toDate End of the range (YYYYMMDD), or 0 for today
+         * @param overallUsage True to also get the usage of the active quota period
+         * @param listener MegaRequestListener to track this request
+         */
+        void getS4TransferUsage(int fromDate,
+                                int toDate,
+                                bool overallUsage,
+                                MegaRequestListener* listener = NULL);
 
         /**
          * @brief Set node label as a node attribute.

@@ -37,6 +37,7 @@
 #include <bitset>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -3649,6 +3650,43 @@ void exec_getdiscountcodeinfo(autocomplete::ACState& ac)
         });
 }
 
+void exec_gets4transferusage(autocomplete::ACState& s)
+{
+    string from, to;
+    s.extractflagparam("-from", from);
+    s.extractflagparam("-to", to);
+    const bool overallUsage = s.extractflag("-overall");
+
+    client->getS4TransferUsage(from.empty() ? 0 : atoi(from.c_str()),
+                               to.empty() ? 0 : atoi(to.c_str()),
+                               overallUsage,
+                               [](const Error& e,
+                                  std::map<std::string, int64_t>&& daily,
+                                  std::optional<int64_t> used,
+                                  int64_t maximumAllowance)
+                               {
+                                   if (e != API_OK)
+                                   {
+                                       cout << "S4 transfer usage failed: " << errorstring(e)
+                                            << endl;
+                                       return;
+                                   }
+
+                                   for (const auto& [date, bytes]: daily)
+                                   {
+                                       cout << date << ": " << bytes << " bytes" << endl;
+                                   }
+
+                                   if (used)
+                                   {
+                                       cout << "Overall usage: " << *used << " bytes" << endl;
+                                   }
+
+                                   cout << "Maximum transfer allowance: " << maximumAllowance
+                                        << " bytes" << endl;
+                               });
+}
+
 void exec_getprotransferstatelite(autocomplete::ACState&)
 {
     TransferQuotaChecker& checker = client->transferQuotaChecker();
@@ -4733,19 +4771,12 @@ static void exec_fusemountenable(autocomplete::ACState& state)
 
     if (result == MOUNT_SUCCESS)
     {
-        std::cout << "Successfully enabled mount \""
-                  << name 
-                  << "\"."
-                  << std::endl;
+        std::cout << "Successfully enabled mount \"" << name << "\"." << std::endl;
 
         return;
     }
 
-    std::cerr << "Failed to enable mount \""
-              << name 
-              << "\": "
-              << toString(result)
-              << std::endl;
+    std::cerr << "Failed to enable mount \"" << name << "\": " << toString(result) << std::endl;
 }
 
 static void exec_fusemountflags(autocomplete::ACState& state)
@@ -5805,6 +5836,11 @@ autocomplete::ACN autocompleteSyntax()
     p->Add(exec_getprotransferstatelite, sequence(text("getprotransferstatelite")));
     p->Add(exec_getuserdata, text("getuserdata"));
     p->Add(exec_getdiscountcodeinfo, sequence(text("getdiscountcodeinfo"), param("code")));
+    p->Add(exec_gets4transferusage,
+           sequence(text("gets4transferusage"),
+                    opt(sequence(flag("-from"), param("YYYYMMDD"))),
+                    opt(sequence(flag("-to"), param("YYYYMMDD"))),
+                    opt(flag("-overall"))));
 
     p->Add(exec_showattributes, sequence(text("showattributes"), remoteFSPath(client, &cwd)));
 

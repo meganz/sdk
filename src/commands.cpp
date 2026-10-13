@@ -2387,7 +2387,7 @@ bool CommandPendingKeys::procresult(Result r, JSON& json)
 CommandSetPendingContact::CommandSetPendingContact(MegaClient* client, const char* temail, opcactions_t action, const char* msg, const char* oemail, handle contactLink, Completion completion)
 {
     mSeqtagArray = true;
-    
+
     cmd("upc");
 
     if (oemail != NULL)
@@ -3417,7 +3417,7 @@ bool CommandPurchaseCheckout::procresult(Result r, JSON& json)
 CommandRemoveContact::CommandRemoveContact(MegaClient* client, const char* m, visibility_t show, Completion completion)
 {
     mSeqtagArray = true;
-    
+
     this->email = m ? m : "";
     this->v = show;
 
@@ -13719,4 +13719,124 @@ bool CommandDiscountCodeGetInfo::procresult(Command::Result r, JSON& json)
     }
     return true;
 }
+
+CommandGetS4TransferUsage::CommandGetS4TransferUsage(MegaClient* client,
+                                                     int fromDate,
+                                                     int toDate,
+                                                     bool overallUsage,
+                                                     CompletionCallback&& completion):
+    mOverallUsage(overallUsage)
+{
+    assert(completion);
+
+    cmd("s4pqu");
+    // omitted dates default to today on the server
+    if (fromDate)
+        arg("fd", fromDate);
+    if (toDate)
+        arg("td", toDate);
+    if (overallUsage)
+        arg("ou", 1);
+
+    tag = client->reqtag;
+
+    mCompletion = std::move(completion);
+}
+
+bool CommandGetS4TransferUsage::procresult(Result r, JSON& json)
+{
+    if (!r.hasJsonObject())
+    {
+        const Error e = r.wasStrictlyError() ? r.errorOrOK() : Error(API_EINTERNAL);
+        mCompletion(e, {}, std::nullopt, -1);
+        return r.wasErrorOrOK();
+    }
+
+    const auto fail = [this]()
+    {
+        mCompletion(API_EINTERNAL, {}, std::nullopt, -1);
+        return false;
+    };
+
+    const auto parseBytes = [](const std::string& text, int64_t& value)
+    {
+        const auto end = text.data() + text.size();
+        const auto [p, ec] = std::from_chars(text.data(), end, value);
+        return ec == std::errc{} && p == end && value >= 0;
+    };
+
+    std::map<std::string, int64_t> daily;
+    // Total S4 proxy transfer bytes used since the start of the currently active quota period.
+    // Only present when ou is set.
+    std::optional<int64_t> used;
+    // Maximum S4 transfer allowance in bytes, or -1 if the server didn't return it
+    int64_t maximumAllowance{-1};
+    for (;;)
+    {
+        switch (json.getnameid())
+        {
+            case makeNameid("s4dl"):
+            {
+                if (!json.enterobject())
+                {
+                    return fail();
+                }
+
+                std::string date, bytes;
+                while (json.storeKeyValueFromObject(date, bytes))
+                {
+                    int64_t value = 0;
+                    if (!parseBytes(bytes, value))
+                    {
+                        return fail();
+                    }
+
+                    daily[date] = value;
+                }
+                if (!json.leaveobject())
+                {
+                    return fail();
+                }
+                break;
+            }
+
+            case makeNameid("used"):
+            {
+                std::string bytes;
+                int64_t value = 0;
+                if (!json.storeobject(&bytes) || !parseBytes(bytes, value))
+                {
+                    return fail();
+                }
+                used = value;
+                break;
+            }
+
+            case makeNameid("s4xfer"): // maximum S4 transfer allowance
+            {
+                std::string bytes;
+                int64_t value = -1;
+                if (!json.storeobject(&bytes) || !parseBytes(bytes, value))
+                {
+                    return fail();
+                }
+
+                maximumAllowance = value;
+                break;
+            }
+            case EOO:
+                if (mOverallUsage && !used)
+                {
+                    mCompletion(API_EINTERNAL, {}, std::nullopt, -1);
+                    return true; // the reply was consumed.
+                }
+                mCompletion(API_OK, std::move(daily), used, maximumAllowance);
+                return true;
+            default:
+                if (!json.storeobject())
+                    return fail();
+        }
+    }
+}
+
 } // namespace
