@@ -5034,22 +5034,28 @@ class MegaApiImpl : public MegaApp
                               const bool transferFeedback,
                               const int transferType);
 
-        // Queue an operation.
+        // Adapt an app-initiated request to the shared write queue.
         void queuePinnedItemsRequest(PinnedItemsOp op,
                                      MegaHandle nodeHandle,
                                      const MegaHandleList* orderedHandles,
                                      MegaRequestListener* listener);
 
-        // Turn `records`, the current value of *!pin, into the value the request asks for.
-        error applyPinnedItemsChange(MegaRequestPrivate* request, string_map& records) const;
+        // Public requests and internal migrations share the same read-modify-write queue.
+        struct PinnedItemsWrite
+        {
+            PinnedItemsOp op;
+            std::vector<NodeHandle> handles = {};
+            int tag = 0; // public request tag, or 0 for an internal migration
+            std::function<void(Error)> completion = {}; // empty for an internal migration
+        };
 
-        // Apply the request to `records` and store the result, unless nothing changed.
-        // Fires the request on success; the caller fires it for a returned error.
-        error updatePinnedItemsAttribute(MegaRequestPrivate* request, const string_map& records);
-
-        // Resume the requests that waited for a pinned-items write, so that they read the value
-        // it stored instead of the one it replaced.
-        void resumeWaitingPinnedItemsRequests();
+        void queuePinnedItemsWrite(PinnedItemsWrite write);
+        void nextPinnedItemsWrite();
+        void startPinnedItemsWrite(const std::shared_ptr<PinnedItemsWrite>& write);
+        error applyPinnedItemsChange(const PinnedItemsWrite& write, string_map& records) const;
+        void updatePinnedItemsAttribute(const std::shared_ptr<PinnedItemsWrite>& write,
+                                        const string_map& records);
+        void completePinnedItemsWrite(const std::shared_ptr<PinnedItemsWrite>& write, Error e);
 
         // The live pinned-items request at this tag, or null once it is gone.
         MegaRequestPrivate* pinnedItemsRequestByTag(int tag) const;
@@ -5067,8 +5073,7 @@ class MegaApiImpl : public MegaApp
 
         // The list a read answers with, or null when the items are not known. Assumes sdkMutex is
         // held. Reports each file once, as the write path stores it. Sets `resolveHandles` when a
-        // pinned file has been overwritten and the stored handles are to be moved forward, which
-        // the caller queues as a request of its own.
+        // pinned file has been overwritten and the caller should queue an internal migration.
         std::unique_ptr<MegaPinnedItemList> buildPinnedItemList(bool& resolveHandles);
 
         // Answer a listener-based read from what is in memory. False when there is nothing to
@@ -5082,18 +5087,21 @@ class MegaApiImpl : public MegaApp
         // this client performed.
         void updatePinnedItemsForReplacedNodes(const vector<NewNode>& nn);
 
-        // Queue the requests instead of running them together. Each one reads the attribute,
-        // changes it and writes it back, so a later request must start from what the earlier one
-        // stored. abortPendingActions() clears the queue together with requestMap.
+        // Queue the operations instead of running them together. Each operation reads the
+        // attribute, changes it and writes it back, so a later operation must start from what the
+        // earlier one stored. resetPinnedItemsState() drops it when the session ends.
         struct PinnedItemsWriteQueue
         {
-            int inFlightTag = 0; // the request whose upv is on its way, 0 for none
-            std::deque<int> waitingTags; // requests that arrived while it was in flight
+            std::shared_ptr<PinnedItemsWrite> active;
+            std::deque<PinnedItemsWrite> waiting;
+            bool draining = false;
         };
         PinnedItemsWriteQueue mPinnedItemsWriteQueue;
 
         // Attribute version for which a handle resolution was last queued.
         std::string mPinnedItemsResolveVersion;
+
+        void resetPinnedItemsState();
 
     public:
 #ifdef ENABLE_SYNC

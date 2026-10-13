@@ -1834,10 +1834,9 @@ TEST_F(SdkTestUserAttribute, PinnedItemsConcurrentChange)
     ASSERT_EQ(pinNode(winner, byWinner), API_OK);
     EXPECT_THAT(pinnedItemHandles(winner), testing::ElementsAre(shared, byWinner));
 
-    // The second session now writes from a version the API has already moved past. This is the
-    // only write that may happen while its action packets are paused: a versioned write that the
-    // API *accepts* does not finish until the matching action packet has been seen, so it would
-    // simply hang here.
+    // The second session now writes from a version the API has already moved past. Only writes
+    // the API rejects may happen while its action packets are paused: an accepted versioned write
+    // waits for its matching action packet and would hang here.
     EXPECT_EQ(pinNode(loser, byLoser), API_EEXPIRED)
         << "a write from a stale version must be reported, not merged";
 
@@ -1857,13 +1856,18 @@ TEST_F(SdkTestUserAttribute, PinnedItemsConcurrentChange)
 
     // The refetch issued alongside the clear brings back what the winner stored. It is a plain
     // read, so it completes even with the action packets of this session paused.
-    EXPECT_TRUE(WaitFor(
+    ASSERT_TRUE(WaitFor(
         [loser, shared, byWinner]()
         {
             return pinnedItemHandles(loser) == std::vector<MegaHandle>{shared, byWinner};
         },
         maxTimeout * 1000))
         << "the losing session never picked up the value that won";
+
+    // A reset must not replay its complete order against a newer value either: doing so would
+    // restore the item the winner just unpinned. The loser's action packets are still paused.
+    ASSERT_EQ(unpinNode(winner, shared), API_OK);
+    EXPECT_EQ(resetPinnedItems(loser, {byWinner, shared}), API_EEXPIRED);
 }
 
 /**
@@ -2140,6 +2144,10 @@ TEST_F(SdkTestUserAttribute, PinnedItemsCrossSession)
  * holds both handles. Reading "not known" as "not pinned" there drops the record for good, so
  * the repair is queued whenever the session cannot say the file is unpinned, and decided after
  * the attribute has been read.
+ *
+ * Writes run in arrival order whether the SDK or the app queued them, so a write that completes
+ * has every earlier one's result in the attribute. The internal migration here produces no
+ * request callbacks of its own.
  */
 TEST_F(SdkTestUserAttribute, PinnedItemsOverwriteWhileTheValueIsUnknown)
 {
@@ -2263,6 +2271,37 @@ TEST_F(SdkTestUserAttribute, PinnedItemsOverwriteWhileTheValueIsUnknown)
         << "the refetch that learning of the change issues was never sent";
 #endif
 
+    struct PinnedWriteCallbacks: MegaRequestListener
+    {
+        std::atomic_int starts{0};
+        std::atomic_int finishes{0};
+
+        void onRequestStart(MegaApi*, MegaRequest* request) override
+        {
+            if (request->getType() == MegaRequest::TYPE_SET_ATTR_USER &&
+                request->getParamType() == MegaApi::USER_ATTR_PINNED_ITEMS)
+            {
+                ++starts;
+            }
+        }
+
+        void onRequestFinish(MegaApi*, MegaRequest* request, MegaError*) override
+        {
+            if (request->getType() == MegaRequest::TYPE_SET_ATTR_USER &&
+                request->getParamType() == MegaApi::USER_ATTR_PINNED_ITEMS)
+            {
+                ++finishes;
+            }
+        }
+    } callbacks;
+
+    api->addRequestListener(&callbacks);
+    const auto detachCallbacks = makeScopedDestructor(
+        [api, &callbacks]()
+        {
+            api->removeRequestListener(&callbacks);
+        });
+
     {
         std::ofstream f(filename);
         f << "overwritten while the pinned items were unknown";
@@ -2281,6 +2320,14 @@ TEST_F(SdkTestUserAttribute, PinnedItemsOverwriteWhileTheValueIsUnknown)
               API_OK);
     ASSERT_NE(replacement, UNDEF);
     ASSERT_NE(replacement, original) << "an overwrite must produce a new node";
+
+    // This no-op public write must finish after the internal migration, waiting if it is still
+    // in flight. Only the public write should produce request callbacks.
+    ASSERT_EQ(pinNode(api, byOther), API_OK);
+    EXPECT_EQ(callbacks.starts.load(), 1);
+    EXPECT_EQ(callbacks.finishes.load(), 1);
+    EXPECT_THAT(pinnedItemHandles(api), testing::UnorderedElementsAre(replacement, byOther))
+        << "the public write did not wait for the internal migration";
 
     ASSERT_TRUE(WaitFor(
         [api, original]()
