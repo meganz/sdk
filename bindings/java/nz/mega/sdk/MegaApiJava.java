@@ -88,6 +88,20 @@ public class MegaApiJava {
     public final static int LOG_LEVEL_DEBUG = MegaApi.LOG_LEVEL_DEBUG;
     public final static int LOG_LEVEL_MAX = MegaApi.LOG_LEVEL_MAX;
 
+    // Delivery of user alerts (MegaUserAlert), including the historic alert catch-up request
+    // sent after login. Enabled by default. May be changed at any time and is not reset by
+    // logout. Disabling it discards the alert history held on this device; the removal from the
+    // local cache is persisted with the next local state commit. The discard is asynchronous: if
+    // the feature is re-enabled before it takes effect, nothing is discarded and a pending
+    // catch-up still runs.
+    // The historic alert catch-up only runs if this feature is enabled when fetchNodes completes;
+    // enabling it later only delivers alerts generated afterwards, although a change still being
+    // processed when it is re-enabled (e.g. a node removed from a shared folder) may produce one.
+    // To receive the alert history, enable it before calling fetchNodes. A resumed session
+    // restores its history from the local cache instead, unless it was discarded while this
+    // feature was disabled.
+    public final static int FEATURE_USER_ALERT = MegaApi.FEATURE_USER_ALERT;
+
     public final static int ATTR_TYPE_THUMBNAIL = MegaApi.ATTR_TYPE_THUMBNAIL;
     public final static int ATTR_TYPE_PREVIEW = MegaApi.ATTR_TYPE_PREVIEW;
 
@@ -1922,6 +1936,41 @@ public class MegaApiJava {
     }
 
     /**
+     * Enable or disable an SDK feature
+     * <p>
+     * Feature toggles are per MegaApiJava instance and are not persisted between runs of the
+     * app, so this must be called again on every start.
+     * <p>
+     * Features may be changed at any time. The setting is not reset by logout, so it stays
+     * in effect for every session.
+     *
+     * @param feature Feature to change. Valid values are:
+     *                - MegaApiJava.FEATURE_USER_ALERT
+     * @param enabled true to enable the feature, false to disable it
+     * @return MegaError.API_OK if the feature was changed, MegaError.API_EARGS if feature is
+     * not a valid feature
+     */
+    public int setFeatureToggleEnabled(int feature, boolean enabled) {
+        return megaApi.setFeatureToggleEnabled(feature, enabled);
+    }
+
+    /**
+     * Check whether an SDK feature is enabled
+     * <p>
+     * This reports the value configured with {@link #setFeatureToggleEnabled(int, boolean)},
+     * which is not necessarily the behaviour in effect: a feature may additionally be
+     * unavailable for the current session. {@link #FEATURE_USER_ALERT}, for instance, reports
+     * as enabled while logged into a folder link, but user alerts are never generated there.
+     *
+     * @param feature Feature to query. Valid values are:
+     *                - MegaApiJava.FEATURE_USER_ALERT
+     * @return true if the feature is enabled, false if it is disabled or not a valid feature
+     */
+    public boolean isFeatureToggleEnabled(int feature) {
+        return megaApi.isFeatureToggleEnabled(feature);
+    }
+
+    /**
      * Check if the MegaApi object is logged in
      *
      * @return 0 if not logged in, Otherwise, a number > 0
@@ -2199,6 +2248,7 @@ public class MegaApiJava {
      * Command to acknowledge user alerts.
      * <p>
      * Other clients will be notified that alerts to this point have been seen.
+     * While FEATURE_USER_ALERT is disabled this does nothing and finishes with API_OK.
      * <p>
      * The associated request type with this request is MegaRequest::TYPE_USERALERT_ACKNOWLEDGE.
      *
@@ -2213,6 +2263,7 @@ public class MegaApiJava {
      * Command to acknowledge user alerts.
      * <p>
      * Other clients will be notified that alerts to this point have been seen.
+     * While FEATURE_USER_ALERT is disabled this does nothing and finishes with API_OK.
      * <p>
      * The associated request type with this request is MegaRequest::TYPE_USERALERT_ACKNOWLEDGE.
      *
@@ -8613,7 +8664,7 @@ public class MegaApiJava {
      * <p>
      * You take the ownership of the returned value
      *
-     * @return List of MegaUserAlert objects
+     * @return List of MegaUserAlert objects, empty while FEATURE_USER_ALERT is disabled
      */
     public ArrayList<MegaUserAlert> getUserAlerts() {
         return userAlertListToArray(megaApi.getUserAlerts());
@@ -8622,7 +8673,7 @@ public class MegaApiJava {
     /**
      * Get the number of unread user alerts for the logged in user
      *
-     * @return Number of unread user alerts
+     * @return Number of unread user alerts, 0 while FEATURE_USER_ALERT is disabled
      */
     public int getNumUnreadUserAlerts() {
         return megaApi.getNumUnreadUserAlerts();

@@ -4523,6 +4523,8 @@ class MegaApiImpl : public MegaApp
         bool areCredentialsVerified(MegaUser *user);
         void verifyCredentials(MegaUser *user, MegaRequestListener *listener = NULL);
         void resetCredentials(MegaUser* user, MegaRequestListener* listener = NULL);
+        int setFeatureToggleEnabled(int feature, bool enabled);
+        bool isFeatureToggleEnabled(int feature);
         void setLogExtraForModules(bool networking, bool syncs);
         static void setLogLevel(int logLevel);
         static void setMaxPayloadLogSize(size_t maxSize);

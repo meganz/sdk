@@ -130,6 +130,26 @@ bool ScopedApiErrorInjector::injectError(HttpReq* const req)
     return true;
 }
 
+ScopedSc50Counter::ScopedSc50Counter(const std::string& loggingName):
+    mLogNamePrefix{") " + loggingName + " sc50 "},
+    mHook{[this](HttpReq* req)
+          {
+              return record(req);
+          }}
+{}
+
+bool ScopedSc50Counter::record(HttpReq* const req)
+{
+    if (req && req->posturl.find("?c=50") != std::string::npos &&
+        // HttpReq prepends "(Req#N) " to every log name
+        req->getLogName().find(mLogNamePrefix) != std::string::npos)
+    {
+        ++mCount;
+    }
+
+    return false; // it only watches the request, it never handles it
+}
+
 } // namespace sdk_test
 
 #endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED

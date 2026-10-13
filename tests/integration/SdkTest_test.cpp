@@ -21,6 +21,9 @@
 #include "SdkTest_test.h"
 
 #include "../stdfs.h"
+#include "api_request_hook.h"
+#include "benchmark/headers/BenchmarkRunners.h"
+#include "benchmark/headers/SdkBenchmarkTest.h"
 #include "env_var_accounts.h"
 #include "gmock/gmock-matchers.h"
 #include "gtest_common.h"
@@ -32,8 +35,6 @@
 #include "mega/types.h"
 #include "megaapi.h"
 #include "megaapi_impl.h"
-#include "benchmark/headers/BenchmarkRunners.h"
-#include "benchmark/headers/SdkBenchmarkTest.h"
 #include "megautils.h"
 #include "mock_listeners.h"
 #include "sdk_test_utils.h"
@@ -5980,6 +5981,11 @@ TEST_F(SdkTest, LoginToWritableFolderThenCreateSubfolder)
     unique_ptr<MegaUserAlertList> userAlerts(megaApi[guestIdx]->getUserAlerts());
     ASSERT_TRUE(userAlerts);
     ASSERT_EQ(userAlerts->size(), 0);
+    // getUserAlerts() is gated for folder links, so check the engine directly
+    ASSERT_TRUE(megaApi[guestIdx]->getClient()->useralerts.alerts.empty())
+        << "alerts created inside a folder-link session";
+    ASSERT_FALSE(megaApi[guestIdx]->getClient()->useralerts.catchupdone)
+        << "alert pipeline switched on for a folder link";
 
     // Guest: confirm root node of folder link
     std::unique_ptr<MegaNode> guestRoot{megaApi[guestIdx]->getRootNode()};
@@ -6021,6 +6027,510 @@ TEST_F(SdkTest, LoginToWritableFolderThenCreateSubfolder)
     userAlerts.reset(megaApi[guestIdx]->getUserAlerts());
     ASSERT_TRUE(userAlerts);
     ASSERT_EQ(userAlerts->size(), 0);
+    ASSERT_TRUE(megaApi[guestIdx]->getClient()->useralerts.alerts.empty())
+        << "alerts created inside a folder-link session";
+    ASSERT_FALSE(megaApi[guestIdx]->getClient()->useralerts.catchupdone)
+        << "alert pipeline switched on for a folder link";
+}
+
+/**
+ * @brief TEST_F SdkTest.SdkUserAlertsDisabledByFeatureToggle
+ *
+ * - Login account A1 normally
+ * - Create the A2 instance and turn FEATURE_USER_ALERT off before login
+ * - Login A2 and fetch nodes; no sc50 catch-up request may be posted, so no historic alerts
+ * - A1 sends a contact request to A2; A2 must see the request but receive no user alert
+ * - Turn FEATURE_USER_ALERT on in the same (fresh login) session; the skipped catch-up is not
+ *   re-run, but a new contact request produces an alert. Turn it off again before the resume
+ * - Resume the session, which is the only path that loads the account from the local cache;
+ *   the toggle must still be off, and no alert may be restored
+ * - Turn FEATURE_USER_ALERT on at runtime; a new contact request produces an alert, and no
+ *   sc50 is sent to re-fetch the discarded history
+ * - Turn it off again; the alerts held in memory are discarded
+ */
+TEST_F(SdkTest, SdkUserAlertsDisabledByFeatureToggle)
+{
+    static constexpr unsigned a2Idx = 1;
+    // an alert would arrive well within this; used to prove one does NOT arrive
+    static constexpr unsigned noAlertTimeout = 20; // seconds
+
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // watches A2 only: the hook is global and A1, with alerts on, does send its own sc50
+    const sdk_test::ScopedSc50Counter a2Sc50{std::to_string(a2Idx)};
+#endif
+
+    // A2: build the instance, but do not issue anything on it yet
+    const auto [a2Email, a2Pass] = getEnvVarAccounts().getVarValues(a2Idx);
+    ASSERT_FALSE(a2Email.empty() || a2Pass.empty());
+    mApi.resize(a2Idx + 1);
+    megaApi.resize(a2Idx + 1);
+    ASSERT_NO_FATAL_FAILURE(configureTestInstance(a2Idx, a2Email, a2Pass));
+
+    ASSERT_EQ(API_OK, megaApi[a2Idx]->setFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT, false))
+        << "API 1: Failed to disable FEATURE_USER_ALERT";
+    ASSERT_FALSE(megaApi[a2Idx]->isFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT));
+
+    auto loginTracker =
+        asyncRequestLogin(a2Idx, mApi[a2Idx].email.c_str(), mApi[a2Idx].pwd.c_str());
+    ASSERT_EQ(API_OK, loginTracker->waitForResult()) << "API 1: Failed to login";
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(a2Idx));
+
+    ASSERT_EQ(API_EARGS, megaApi[a2Idx]->setFeatureToggleEnabled(-1, true))
+        << "API 1: an invalid feature id must be rejected with API_EARGS";
+
+    // A2: no historic alerts, since the sc50 catch-up request is never sent
+    std::unique_ptr<MegaUserAlertList> userAlerts{megaApi[a2Idx]->getUserAlerts()};
+    ASSERT_TRUE(userAlerts);
+    ASSERT_EQ(0, userAlerts->size()) << "API 1: alerts present although the feature is off";
+
+    auto& a1 = mApi[0];
+    auto& a2 = mApi[a2Idx];
+
+    // make sure A2 is not already a contact of A1, so the invite below really creates a request
+    if (std::unique_ptr<MegaUser> existing{megaApi[0]->getContact(a2.email.c_str())};
+        existing && existing->getVisibility() == MegaUser::VISIBILITY_VISIBLE)
+    {
+        ASSERT_EQ(API_OK, removeContact(0, a2.email));
+    }
+
+    a2.userAlertsUpdated = false;
+    a2.userAlertList.reset();
+    a1.contactRequestUpdated = a2.contactRequestUpdated = false;
+
+    // --- A1 sends a contact request; with alerts enabled this produces IncomingPendingContact
+    ASSERT_NO_FATAL_FAILURE(inviteContact(0,
+                                          a2.email,
+                                          "test: FEATURE_USER_ALERT disabled",
+                                          MegaContactRequest::INVITE_ACTION_ADD));
+    ASSERT_TRUE(waitForResponse(&a1.contactRequestUpdated))
+        << "API 0: Contact request creation not received after " << maxTimeout << " seconds";
+
+    // A2 must still be told about the request itself ...
+    ASSERT_TRUE(waitForResponse(&a2.contactRequestUpdated))
+        << "API 1: Contact request creation not received after " << maxTimeout << " seconds";
+
+    // ... but must not be given a user alert for it
+    ASSERT_FALSE(waitForResponse(&a2.userAlertsUpdated, noAlertTimeout))
+        << "API 1: user alert received although FEATURE_USER_ALERT is off";
+    ASSERT_EQ(nullptr, a2.userAlertList) << "API 1: user alert list was populated";
+
+    userAlerts.reset(megaApi[a2Idx]->getUserAlerts());
+    ASSERT_TRUE(userAlerts);
+    ASSERT_EQ(0, userAlerts->size()) << "API 1: alerts generated although the feature is off";
+
+    // no-op while off, but the request must still finish
+    ASSERT_EQ(API_OK, doAckUserAlerts(a2Idx))
+        << "API 1: acknowledgeUserAlerts did not finish with API_OK while the feature is off";
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // the catch-up request goes out shortly after fetchnodes, so the wait above is its barrier too
+    ASSERT_EQ(0, a2Sc50.count()) << "API 1: an sc50 catch-up request was sent although the feature "
+                                    "is off";
+#endif
+
+    // cancel from A1 rather than deny from A2, so the same invite can be sent again below
+    a1.contactRequestUpdated = false;
+    ASSERT_NO_FATAL_FAILURE(inviteContact(0,
+                                          a2.email,
+                                          "test: FEATURE_USER_ALERT disabled",
+                                          MegaContactRequest::INVITE_ACTION_DELETE));
+    ASSERT_TRUE(waitForResponse(&a1.contactRequestUpdated))
+        << "API 0: Contact request deletion not received after " << maxTimeout << " seconds";
+
+    // --- re-enabled in the fresh login session: catch-up was skipped at fetchnodes, so only new
+    // alerts are delivered
+    ASSERT_EQ(API_OK, megaApi[a2Idx]->setFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT, true))
+        << "API 1: Failed to re-enable FEATURE_USER_ALERT after login";
+
+    a2.userAlertsUpdated = false;
+    a2.userAlertList.reset();
+    a1.contactRequestUpdated = false;
+    ASSERT_NO_FATAL_FAILURE(inviteContact(0,
+                                          a2.email,
+                                          "test: FEATURE_USER_ALERT re-enabled after login",
+                                          MegaContactRequest::INVITE_ACTION_ADD));
+    ASSERT_TRUE(waitForResponse(&a1.contactRequestUpdated))
+        << "API 0: Contact request creation not received after " << maxTimeout << " seconds";
+    ASSERT_TRUE(waitForResponse(&a2.userAlertsUpdated))
+        << "API 1: no user alert received after FEATURE_USER_ALERT was re-enabled after login";
+    ASSERT_NE(nullptr, a2.userAlertList) << "API 1: user alert list was not populated";
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    ASSERT_EQ(0, a2Sc50.count()) << "API 1: re-enabling FEATURE_USER_ALERT ran the skipped "
+                                    "catch-up";
+#endif
+
+    // off again: the alert just received is discarded, in memory and in the state cache
+    ASSERT_GT(megaApi[a2Idx]->getNumUnreadUserAlerts(), 0)
+        << "API 1: no unread alert to discard before disabling FEATURE_USER_ALERT";
+    ASSERT_EQ(API_OK, megaApi[a2Idx]->setFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT, false))
+        << "API 1: Failed to disable FEATURE_USER_ALERT after login";
+    // no wait: the getters must hide alerts before the worker purges them
+    userAlerts.reset(megaApi[a2Idx]->getUserAlerts());
+    ASSERT_TRUE(userAlerts);
+    ASSERT_EQ(0, userAlerts->size())
+        << "API 1: alerts still returned right after FEATURE_USER_ALERT was disabled after login";
+    ASSERT_EQ(0, megaApi[a2Idx]->getNumUnreadUserAlerts())
+        << "API 1: unread alerts still counted right after FEATURE_USER_ALERT was disabled after "
+           "login";
+
+    a1.contactRequestUpdated = false;
+    ASSERT_NO_FATAL_FAILURE(inviteContact(0,
+                                          a2.email,
+                                          "test: FEATURE_USER_ALERT re-enabled after login",
+                                          MegaContactRequest::INVITE_ACTION_DELETE));
+    ASSERT_TRUE(waitForResponse(&a1.contactRequestUpdated))
+        << "API 0: Contact request deletion not received after " << maxTimeout << " seconds";
+
+    // --- the toggle survives a logout, and a cache-backed session restores no alerts.
+    // A resumed session is the only path that runs MegaClient::fetchsc: a credentials login
+    // truncates the state cache instead, so nothing is ever read back from it.
+    std::unique_ptr<MegaNode> a2Root{megaApi[a2Idx]->getRootNode()};
+    ASSERT_THAT(a2Root, ::testing::NotNull());
+
+    // locallogout rolls the open transaction back, so force a commit before it
+    a2.resetlastEvent();
+    const MegaHandle dummyFolder = createFolder(a2Idx, "DummyFolder_TriggerDbCommit", a2Root.get());
+    ASSERT_NE(INVALID_HANDLE, dummyFolder);
+    ASSERT_TRUE(WaitFor(
+        [&a2]()
+        {
+            return a2.lastEventsContain(MegaEvent::EVENT_COMMIT_DB);
+        },
+        8192))
+        << "API 1: state cache not committed before the logout";
+
+    std::unique_ptr<char[]> session{dumpSession(a2Idx)};
+    ASSERT_TRUE(session);
+    ASSERT_NO_FATAL_FAILURE(locallogout(a2Idx));
+
+    a2.userAlertsUpdated = false;
+    a2.userAlertList.reset();
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get(), a2Idx));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(a2Idx));
+
+    ASSERT_FALSE(megaApi[a2Idx]->isFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT))
+        << "API 1: FEATURE_USER_ALERT was reset by the logout";
+
+    userAlerts.reset(megaApi[a2Idx]->getUserAlerts());
+    ASSERT_TRUE(userAlerts);
+    ASSERT_EQ(0, userAlerts->size()) << "API 1: alerts loaded from the cache although the feature "
+                                        "is off";
+    ASSERT_FALSE(a2.userAlertsUpdated) << "API 1: user alert reported after the session resumed";
+
+    std::unique_ptr<MegaNode> dummy{megaApi[a2Idx]->getNodeByHandle(dummyFolder)};
+    ASSERT_THAT(dummy, ::testing::NotNull());
+    ASSERT_EQ(API_OK, doDeleteNode(a2Idx, dummy.get()));
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // the delete above is a full round trip, so a catch-up request for the resumed session would
+    // have gone out by now
+    ASSERT_EQ(0, a2Sc50.count()) << "API 1: an sc50 catch-up request was sent for the resumed "
+                                    "session";
+#endif
+
+    // --- re-enabled at runtime: new alerts are delivered, the discarded history is not re-fetched
+    ASSERT_EQ(API_OK, megaApi[a2Idx]->setFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT, true))
+        << "API 1: Failed to re-enable FEATURE_USER_ALERT at runtime";
+    ASSERT_TRUE(megaApi[a2Idx]->isFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT));
+
+    a2.userAlertsUpdated = false;
+    a2.userAlertList.reset();
+    a1.contactRequestUpdated = a2.contactRequestUpdated = false;
+    ASSERT_NO_FATAL_FAILURE(inviteContact(0,
+                                          a2.email,
+                                          "test: FEATURE_USER_ALERT re-enabled",
+                                          MegaContactRequest::INVITE_ACTION_ADD));
+    ASSERT_TRUE(waitForResponse(&a1.contactRequestUpdated))
+        << "API 0: Contact request creation not received after " << maxTimeout << " seconds";
+    ASSERT_TRUE(waitForResponse(&a2.userAlertsUpdated))
+        << "API 1: no user alert received after FEATURE_USER_ALERT was re-enabled";
+
+    userAlerts.reset(megaApi[a2Idx]->getUserAlerts());
+    ASSERT_TRUE(userAlerts);
+    ASSERT_GT(userAlerts->size(), 0) << "API 1: no alerts held after FEATURE_USER_ALERT was "
+                                        "re-enabled";
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    ASSERT_EQ(0, a2Sc50.count()) << "API 1: re-enabling FEATURE_USER_ALERT re-fetched the history";
+#endif
+
+    // --- disabled again at runtime: the alerts held in memory are discarded
+    ASSERT_GT(megaApi[a2Idx]->getNumUnreadUserAlerts(), 0)
+        << "API 1: no unread alert to discard before disabling FEATURE_USER_ALERT";
+    ASSERT_EQ(API_OK, megaApi[a2Idx]->setFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT, false))
+        << "API 1: Failed to disable FEATURE_USER_ALERT at runtime";
+    userAlerts.reset(megaApi[a2Idx]->getUserAlerts());
+    ASSERT_TRUE(userAlerts);
+    ASSERT_EQ(0, userAlerts->size())
+        << "API 1: alerts still returned right after FEATURE_USER_ALERT was disabled at runtime";
+    ASSERT_EQ(0, megaApi[a2Idx]->getNumUnreadUserAlerts())
+        << "API 1: unread alerts still counted right after FEATURE_USER_ALERT was disabled at "
+           "runtime";
+
+    a1.contactRequestUpdated = false;
+    ASSERT_NO_FATAL_FAILURE(inviteContact(0,
+                                          a2.email,
+                                          "test: FEATURE_USER_ALERT re-enabled",
+                                          MegaContactRequest::INVITE_ACTION_DELETE));
+    ASSERT_TRUE(waitForResponse(&a1.contactRequestUpdated))
+        << "API 0: Contact request deletion not received after " << maxTimeout << " seconds";
+}
+
+/**
+ * @brief TEST_F SdkTest.SdkUserAlertsCachedHistoryDroppedWhenFeatureOff
+ *
+ * The cached alerts are read back by MegaClient::fetchsc, which only runs for a session resumed
+ * from the local cache. With MegaApi::FEATURE_USER_ALERT off those records must be dropped
+ * instead of restored.
+ *
+ * - A1 sends a contact request to A2, so A2 caches the alert it gets for it
+ * - The session is resumed on a fresh MegaApi with alerts still on: the cached alerts come back
+ * - The session is resumed again on a fresh MegaApi with alerts off: nothing is restored
+ * - Resuming with alerts on once more still finds nothing: the drop is permanent for that cache
+ *
+ * Each resumption uses a fresh object; they all share one cache folder, hence one state cache.
+ */
+TEST_F(SdkTest, SdkUserAlertsCachedHistoryDroppedWhenFeatureOff)
+{
+    static constexpr unsigned a2Idx = 1;
+
+    LOG_info << "___TEST UserAlertsCachedHistoryDroppedWhenFeatureOff___";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(2));
+
+    auto& a1 = mApi[0];
+    auto& a2 = mApi[a2Idx];
+
+    // make sure A2 is not already a contact of A1, so the invite below really creates a request
+    if (std::unique_ptr<MegaUser> existing{megaApi[0]->getContact(a2.email.c_str())};
+        existing && existing->getVisibility() == MegaUser::VISIBILITY_VISIBLE)
+    {
+        ASSERT_EQ(API_OK, removeContact(0, a2.email));
+    }
+
+    a2.userAlertsUpdated = false;
+    a2.userAlertList.reset();
+    a1.contactRequestUpdated = a2.contactRequestUpdated = false;
+
+    // --- A1 sends a contact request, which gives A2 an alert worth caching
+    ASSERT_NO_FATAL_FAILURE(inviteContact(0,
+                                          a2.email,
+                                          "test: FEATURE_USER_ALERT cached history",
+                                          MegaContactRequest::INVITE_ACTION_ADD));
+    ASSERT_TRUE(waitForResponse(&a1.contactRequestUpdated))
+        << "API 0: Contact request creation not received after " << maxTimeout << " seconds";
+    ASSERT_TRUE(waitForResponse(&a2.contactRequestUpdated))
+        << "API 1: Contact request creation not received after " << maxTimeout << " seconds";
+    ASSERT_TRUE(waitForResponse(&a2.userAlertsUpdated))
+        << "API 1: no user alert for the contact request after " << maxTimeout << " seconds";
+
+    std::unique_ptr<MegaUserAlertList> userAlerts{megaApi[a2Idx]->getUserAlerts()};
+    ASSERT_TRUE(userAlerts);
+    ASSERT_GT(userAlerts->size(), 0) << "API 1: no alert to cache";
+
+    // clean up the pending contact request left behind
+    a2.cr.reset();
+    ASSERT_NO_FATAL_FAILURE(getContactRequest(a2Idx, false));
+    if (a2.cr)
+    {
+        ASSERT_NO_FATAL_FAILURE(
+            replyContact(a2.cr.get(), MegaContactRequest::REPLY_ACTION_DENY, a2Idx));
+        a2.cr.reset();
+    }
+
+    // locallogout rolls the open transaction back, so force a commit of the alert records first
+    std::unique_ptr<MegaNode> a2Root{megaApi[a2Idx]->getRootNode()};
+    ASSERT_THAT(a2Root, ::testing::NotNull());
+    a2.resetlastEvent();
+    const MegaHandle dummyFolder = createFolder(a2Idx, "DummyFolder_TriggerDbCommit", a2Root.get());
+    ASSERT_NE(INVALID_HANDLE, dummyFolder);
+    ASSERT_TRUE(WaitFor(
+        [&a2]()
+        {
+            return a2.lastEventsContain(MegaEvent::EVENT_COMMIT_DB);
+        },
+        8192))
+        << "API 1: state cache not committed before the logout";
+
+    const std::string a2Email = a2.email;
+    const std::string a2Pass = a2.pwd;
+    std::unique_ptr<char[]> session{dumpSession(a2Idx)};
+    ASSERT_TRUE(session);
+
+    const auto resumeOnNewInstance = [&](const bool alertsEnabled)
+    {
+        ASSERT_NO_FATAL_FAILURE(locallogout(a2Idx));
+        megaApi[a2Idx].reset();
+        a2.megaApi = nullptr;
+        ASSERT_NO_FATAL_FAILURE(configureTestInstance(a2Idx, a2Email, a2Pass));
+        ASSERT_EQ(
+            API_OK,
+            megaApi[a2Idx]->setFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT, alertsEnabled));
+        a2.userAlertsUpdated = false;
+        a2.userAlertList.reset();
+        ASSERT_NO_FATAL_FAILURE(resumeSession(session.get(), a2Idx));
+        ASSERT_NO_FATAL_FAILURE(fetchnodes(a2Idx));
+    };
+
+    // --- alerts on: the records survive in the cache and are handed back. A resumed session
+    // sends no sc50, so these can only have come from the cache.
+    ASSERT_NO_FATAL_FAILURE(resumeOnNewInstance(true));
+    userAlerts.reset(megaApi[a2Idx]->getUserAlerts());
+    ASSERT_TRUE(userAlerts);
+    ASSERT_GT(userAlerts->size(), 0) << "API 1: cached alerts not restored";
+
+    // --- alerts off: the same records are dropped rather than restored
+    ASSERT_NO_FATAL_FAILURE(resumeOnNewInstance(false));
+    userAlerts.reset(megaApi[a2Idx]->getUserAlerts());
+    ASSERT_TRUE(userAlerts);
+    ASSERT_EQ(0, userAlerts->size()) << "API 1: cached alerts restored although the feature is off";
+    ASSERT_FALSE(a2.userAlertsUpdated) << "API 1: user alert reported although the feature is off";
+
+    // the drop has to reach the cache, not just be skipped in memory, so commit before logging out
+    std::unique_ptr<MegaNode> dummy{megaApi[a2Idx]->getNodeByHandle(dummyFolder)};
+    ASSERT_THAT(dummy, ::testing::NotNull());
+    a2.resetlastEvent();
+    ASSERT_EQ(API_OK, doDeleteNode(a2Idx, dummy.get()));
+    ASSERT_TRUE(WaitFor(
+        [&a2]()
+        {
+            return a2.lastEventsContain(MegaEvent::EVENT_COMMIT_DB);
+        },
+        8192))
+        << "API 1: state cache not committed before the logout";
+
+    // --- alerts on again: the history is gone for good; a resumed session sends no sc50, so the
+    // cache is the only thing that could hand it back
+    ASSERT_NO_FATAL_FAILURE(resumeOnNewInstance(true));
+    userAlerts.reset(megaApi[a2Idx]->getUserAlerts());
+    ASSERT_TRUE(userAlerts);
+    ASSERT_EQ(0, userAlerts->size())
+        << "API 1: cached alerts survived a session with the feature off";
+}
+
+/**
+ * @brief TEST_F SdkTest.SdkUserAlertsVersionUpdateAcrossFeatureToggle
+ *
+ * A new file version reaches the sharee as "d" (old version) then "t" (new version) in one batch.
+ * Re-enabling alerts between those two packets must still produce a single UpdatedSharedNode.
+ */
+TEST_F(SdkTest, SdkUserAlertsVersionUpdateAcrossFeatureToggle)
+{
+#ifndef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    GTEST_SKIP() << "Needs MEGASDK_DEBUG_TEST_HOOKS_ENABLED";
+#else
+    static constexpr unsigned aIdx = 0;
+    static constexpr unsigned bIdx = 1;
+
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(2));
+
+    auto& b = mApi[bIdx];
+
+    if (std::unique_ptr<MegaUser> existing{megaApi[aIdx]->getContact(b.email.c_str())};
+        !existing || existing->getVisibility() != MegaUser::VISIBILITY_VISIBLE)
+    {
+        ASSERT_NO_FATAL_FAILURE(inviteTestAccount(aIdx, bIdx, "test: alerts version update"));
+    }
+
+    // --- A shares a folder holding one file with B
+    std::unique_ptr<MegaNode> aRoot{megaApi[aIdx]->getRootNode()};
+    ASSERT_TRUE(aRoot);
+    const MegaHandle hFolder = createFolder(aIdx, "AlertsVersionShare", aRoot.get());
+    ASSERT_NE(INVALID_HANDLE, hFolder);
+    std::unique_ptr<MegaNode> folder{megaApi[aIdx]->getNodeByHandle(hFolder)};
+    ASSERT_TRUE(folder);
+
+    ASSERT_TRUE(createFile(UPFILE.c_str(), false)) << "Couldn't create " << UPFILE;
+    MegaHandle hFile = INVALID_HANDLE;
+    ASSERT_EQ(API_OK,
+              doStartUpload(aIdx,
+                            &hFile,
+                            UPFILE.c_str(),
+                            folder.get(),
+                            nullptr /*fileName*/,
+                            MegaApi::INVALID_CUSTOM_MOD_TIME,
+                            nullptr /*appData*/,
+                            false /*isSourceTemporary*/,
+                            false /*startFirst*/,
+                            nullptr /*cancelToken*/));
+
+    ASSERT_NO_FATAL_FAILURE(shareFolder(folder.get(), b.email.c_str(), MegaShare::ACCESS_FULL));
+    ASSERT_TRUE(WaitFor(
+        [this, hFile]()
+        {
+            std::unique_ptr<MegaNode> n{megaApi[bIdx]->getNodeByHandle(hFile)};
+            return n && n->isNodeKeyDecrypted();
+        },
+        60 * 1000))
+        << "API 1: shared file not visible in B";
+
+    // --- B turns alerts off; the hook turns them back on right after the version's "d" packet
+    ASSERT_EQ(API_OK, megaApi[bIdx]->setFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT, false));
+
+    MegaClient* const bClient = megaApi[bIdx]->getClient();
+    std::atomic<bool> armed{true};
+    std::atomic<bool> flipped{false};
+    const auto restoreHook = makeScopedDestructor(
+        []()
+        {
+            std::lock_guard<std::mutex> g{globalMegaTestHooks.mMutex};
+            globalMegaTestHooks.onActionPacketProcessed = nullptr;
+        });
+    {
+        std::lock_guard<std::mutex> g{globalMegaTestHooks.mMutex};
+        globalMegaTestHooks.onActionPacketProcessed =
+            [this, bClient, &armed, &flipped](MegaClient* client, std::uint64_t name)
+        {
+            // B's worker thread, between the "d" and "t" of the same batch
+            if (client == bClient && name == name_id::d && armed.exchange(false))
+            {
+                megaApi[bIdx]->setFeatureToggleEnabled(MegaApi::FEATURE_USER_ALERT, true);
+                flipped = true;
+            }
+        };
+    }
+
+    b.userAlertsUpdated = false;
+    b.userAlertList.reset();
+
+    // --- A uploads a new version: B receives [d(old, m:1, v:1), t(new + old under it)]
+    {
+        ofstream f(UPFILE);
+        f << "edited";
+    }
+    ASSERT_EQ(API_OK,
+              doStartUpload(aIdx,
+                            nullptr,
+                            UPFILE.c_str(),
+                            folder.get(),
+                            nullptr /*fileName*/,
+                            MegaApi::INVALID_CUSTOM_MOD_TIME,
+                            nullptr /*appData*/,
+                            false /*isSourceTemporary*/,
+                            false /*startFirst*/,
+                            nullptr /*cancelToken*/));
+
+    ASSERT_TRUE(waitForResponse(&b.userAlertsUpdated))
+        << "API 1: no alert for the version update after " << maxTimeout << " seconds";
+    ASSERT_TRUE(flipped) << "API 1: the toggle was never flipped between the d and t packets";
+
+    std::unique_ptr<MegaUserAlertList> alerts{megaApi[bIdx]->getUserAlerts()};
+    ASSERT_TRUE(alerts);
+    int updated = 0;
+    int other = 0;
+    for (int i = 0; i < alerts->size(); ++i)
+    {
+        const MegaUserAlert* a = alerts->get(i);
+        if (a->isRemoved())
+            continue;
+        LOG_debug << "API 1: alert after version update: " << a->getTypeString();
+        a->getType() == MegaUserAlert::TYPE_UPDATEDSHAREDNODES ? ++updated : ++other;
+    }
+    EXPECT_EQ(1, updated) << "API 1: expected exactly one UpdatedSharedNode";
+    EXPECT_EQ(0, other) << "API 1: unexpected extra alerts (new-file or removal) for the version";
+#endif
 }
 
 /**

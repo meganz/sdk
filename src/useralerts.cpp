@@ -2892,6 +2892,28 @@ void UserAlerts::onAcknowledgeReceived()
     }
 }
 
+void UserAlerts::discardAll()
+{
+    useralertnotify.clear();
+    for (auto* a: alerts)
+    {
+        a->setRemoved();
+        mc.persistAlert(a);
+        delete a;
+    }
+
+    alerts.clear();
+    notedSharedNodes.clear();
+
+    // deletedSharedNodesStash is kept so a d/t pair split by the toggle still matches
+
+    if (begincatchup)
+    {
+        begincatchup = false;
+        catchupdone = true;
+    }
+}
+
 void UserAlerts::clear()
 {
     useralertnotify.clear();
@@ -3017,6 +3039,12 @@ void UserAlerts::initscalerts() // called after sc50 response has been received
 
 void UserAlerts::purgescalerts() // called from MegaClient::notifypurge()
 {
+    if (!mc.userAlertsEnabled())
+    {
+        discardAll();
+        return;
+    }
+
     if (useralertnotify.empty())
     {
         return; // don't just loop `alerts` every time

@@ -22,6 +22,7 @@
 #include "mega.h"
 #include "mega/backofftimer.h"
 #include "mega/common/badge.h"
+#include "mega/feature_toggle.h"
 #include "mega/hashcash.h"
 #include "mega/heartbeats.h"
 #include "mega/logging.h"
@@ -3314,98 +3315,118 @@ void MegaClient::exec()
         // handle the request for the last 50 UserAlerts
         if (pendingscUserAlerts)
         {
-            switch (static_cast<reqstatus_t>(pendingscUserAlerts->status))
+            if (!userAlertsEnabled())
             {
-            case REQ_SUCCESS:
-                if (*pendingscUserAlerts->in.c_str() == '{')
-                {
-                    // there should be no User Alerts when logged into folder
-                    assert(!loggedIntoFolder());
+                LOG_debug << "User alerts disabled, dropping sc50 requests";
 
-                    JSON json;
-                    json.begin(pendingscUserAlerts->in.c_str());
-                    json.enterobject();
-                    if (useralerts.procsc_useralert(json))
-                    {
-                        // NULL vector: "notify all elements"
-                        app->useralerts_updated(NULL, int(useralerts.alerts.size())); // there are no 'removed' alerts at this point
-                    }
-                    pendingscUserAlerts.reset();
-                    app->notify_network_activity(NetworkActivityChannel::SC,
-                                                 NetworkActivityType::REQUEST_RECEIVED,
-                                                 API_OK);
-                    break;
-                }
-
-                // fall through
-            case REQ_FAILURE:
-                if (pendingscUserAlerts->httpstatus == 200)
+                pendingscUserAlerts.reset();
+                useralerts.begincatchup = false;
+                useralerts.catchupdone = true;
+            }
+            else if (!useralerts.begincatchup)
+            {
+                // catch-up already abandoned (e.g. discardAll on a quick off/on toggle)
+                LOG_debug << "sc50 catch-up no longer pending, dropping sc50 request";
+                pendingscUserAlerts.reset();
+            }
+            else
+            {
+                switch (static_cast<reqstatus_t>(pendingscUserAlerts->status))
                 {
-                    error e = (error)atoi(pendingscUserAlerts->in.c_str());
-                    if (e == API_EAGAIN || e == API_ERATELIMIT)
-                    {
-                        btsc.backoff();
+                    case REQ_SUCCESS:
+                        if (*pendingscUserAlerts->in.c_str() == '{')
+                        {
+                            JSON json;
+                            json.begin(pendingscUserAlerts->in.c_str());
+                            json.enterobject();
+                            if (useralerts.procsc_useralert(json))
+                            {
+                                // NULL vector: "notify all elements"
+                                app->useralerts_updated(
+                                    NULL,
+                                    int(useralerts.alerts.size())); // there are no 'removed' alerts
+                                                                    // at this point
+                            }
+
+                            pendingscUserAlerts.reset();
+                            app->notify_network_activity(NetworkActivityChannel::SC,
+                                                         NetworkActivityType::REQUEST_RECEIVED,
+                                                         API_OK);
+                            break;
+                        }
+
+                        // fall through
+                    case REQ_FAILURE:
+                        if (pendingscUserAlerts->httpstatus == 200)
+                        {
+                            error e = (error)atoi(pendingscUserAlerts->in.c_str());
+                            if (e == API_EAGAIN || e == API_ERATELIMIT)
+                            {
+                                btsc.backoff();
+                                pendingscUserAlerts.reset();
+                                LOG_warn << "Backing off before retrying useralerts request: "
+                                         << btsc.retryin();
+                                app->notify_network_activity(NetworkActivityChannel::SC,
+                                                             NetworkActivityType::REQUEST_RECEIVED,
+                                                             e);
+                                break;
+                            }
+                            LOG_err << "Unexpected sc response: " << pendingscUserAlerts->in;
+                        }
+
+                        LOG_warn << "Useralerts request failed, continuing without them";
+
+                        if (pendingscUserAlerts->mDnsFailure)
+                        {
+                            app->notify_network_activity(NetworkActivityChannel::SC,
+                                                         NetworkActivityType ::REQUEST_SENT,
+                                                         LOCAL_ENETWORK);
+                        }
+
+                        if (useralerts.begincatchup)
+                        {
+                            useralerts.begincatchup = false;
+                            useralerts.catchupdone = true;
+                        }
                         pendingscUserAlerts.reset();
-                        LOG_warn << "Backing off before retrying useralerts request: "
-                                 << btsc.retryin();
-                        app->notify_network_activity(NetworkActivityChannel::SC,
-                                                     NetworkActivityType::REQUEST_RECEIVED,
-                                                     e);
+                        break;
+
+                    case REQ_INFLIGHT:
+                    {
+                        // Before the response starts, the request timeout is governed by HTTP 103
+                        // heartbeats. Once the response has started, the sc request timeout
+                        // governs.
+                        const bool responseStarted = pendingscUserAlerts->mResponseStarted;
+                        const dstime timeout =
+                            responseStarted ? HttpIO::SCREQUESTTIMEOUT : HttpIO::HEARTBEATTIMEOUT;
+                        if (EVER(pendingscUserAlerts->lastdata) &&
+                            Waiter::ds >= pendingscUserAlerts->lastdata + timeout)
+                        {
+                            LOG_warn << clientname << "sc50 useralerts "
+                                     << (responseStarted ? "request" : "heartbeat") << " timeout ("
+                                     << timeout << " ds). Retry.";
+                            // begincatchup stays set, so the request is re-sent once btsc is armed.
+                            pendingscUserAlerts.reset();
+                            if (responseStarted)
+                            {
+                                btsc.reset(); // Reset as we've already waited the full
+                                              // SCREQUESTTIMEOUT
+                            }
+                            else
+                            {
+                                // Pre-response heartbeat timeout: reconnect with backoff.
+                                btsc.backoff();
+                            }
+                            app->notify_network_activity(NetworkActivityChannel::SC,
+                                                         NetworkActivityType::REQUEST_ERROR,
+                                                         LOCAL_ETIMEOUT);
+                        }
                         break;
                     }
-                    LOG_err << "Unexpected sc response: " << pendingscUserAlerts->in;
+
+                    default:
+                        break;
                 }
-
-                LOG_warn << "Useralerts request failed, continuing without them";
-
-                if (pendingscUserAlerts->mDnsFailure)
-                {
-                    app->notify_network_activity(NetworkActivityChannel::SC,
-                                                 NetworkActivityType ::REQUEST_SENT,
-                                                 LOCAL_ENETWORK);
-                }
-
-                if (useralerts.begincatchup)
-                {
-                    useralerts.begincatchup = false;
-                    useralerts.catchupdone = true;
-                }
-                pendingscUserAlerts.reset();
-                break;
-
-            case REQ_INFLIGHT:
-            {
-                // Before the response starts, the request timeout is governed by HTTP 103
-                // heartbeats. Once the response has started, the sc request timeout governs.
-                const bool responseStarted = pendingscUserAlerts->mResponseStarted;
-                const dstime timeout =
-                    responseStarted ? HttpIO::SCREQUESTTIMEOUT : HttpIO::HEARTBEATTIMEOUT;
-                if (EVER(pendingscUserAlerts->lastdata) &&
-                    Waiter::ds >= pendingscUserAlerts->lastdata + timeout)
-                {
-                    LOG_warn << clientname << "sc50 useralerts "
-                             << (responseStarted ? "request" : "heartbeat") << " timeout ("
-                             << timeout << " ds). Retry.";
-                    // begincatchup stays set, so the request is re-sent once btsc is armed.
-                    pendingscUserAlerts.reset();
-                    if (responseStarted)
-                    {
-                        btsc.reset(); // Reset as we've already waited the full SCREQUESTTIMEOUT
-                    }
-                    else
-                    {
-                        // Pre-response heartbeat timeout: reconnect with backoff.
-                        btsc.backoff();
-                    }
-                    app->notify_network_activity(NetworkActivityChannel::SC,
-                                                 NetworkActivityType::REQUEST_ERROR,
-                                                 LOCAL_ETIMEOUT);
-                }
-                break;
-            }
-
-            default:
-                break;
             }
         }
 
@@ -3414,7 +3435,7 @@ void MegaClient::exec()
 
         if (!pendingsc && !pendingscUserAlerts && scsn.ready() && btsc.armed() && !mBlocked)
         {
-            if (useralerts.begincatchup)
+            if (useralerts.begincatchup && userAlertsEnabled())
             {
                 pendingscUserAlerts.reset(new HttpReq());
                 pendingscUserAlerts->setLogName(clientname + "sc50 ");
@@ -5770,12 +5791,13 @@ void MegaClient::sc_procEoo(std::unique_lock<recursive_mutex>& nodeTreeIsChangin
             fetchnodesAlreadyCompletedThisSession = true;
             WAIT_CLASS::bumpds();
             fnstats.timeToSyncsResumed = Waiter::ds - fnstats.startTime;
-            if (!loggedIntoFolder())
+            if (userAlertsEnabled())
             {
-                // historic user alerts are not supported for public folders
-                // now that we have fetched everything and caught up actionpackets since that state,
-                // our next sc request can be for useralerts
                 useralerts.begincatchup = true;
+            }
+            else if (!loggedIntoFolder())
+            {
+                useralerts.catchupdone = true;
             }
         }
         else
@@ -6124,6 +6146,8 @@ std::shared_ptr<Node> MegaClient::sc_procActionPacketWithoutCommonTags(JSON& jso
                 break;
         }
     }
+
+    DEBUG_TEST_HOOK_ACTION_PACKET_PROCESSED(this, name);
 
     if (!moveOperation)
     {
@@ -15714,7 +15738,7 @@ bool MegaClient::fetchsc(DbTable* stateCacheTable)
 
             case CACHEDALERT:
             {
-                if (loggedIntoFolder())
+                if (!userAlertsEnabled())
                 {
                     stateCacheTable->del(id); // delete record from old DB table 'statecache'
                 }
@@ -20428,6 +20452,11 @@ bool MegaClient::loggedIntoFolder() const
 bool MegaClient::loggedIntoWritableFolder() const
 {
     return loggedIntoFolder() && !mFolderLink.mWriteAuth.empty();
+}
+
+bool MegaClient::userAlertsEnabled() const
+{
+    return !loggedIntoFolder() && mFeatureToggle.isEnabled(MegaFeature::FEATURE_USER_ALERT);
 }
 
 std::string MegaClient::getAuthURI(bool supressSID, bool supressAuthKey)
