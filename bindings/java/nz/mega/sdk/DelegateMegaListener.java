@@ -374,6 +374,18 @@ class DelegateMegaListener extends MegaListener {
 
 
     @Override
+    public void onSyncAdded(MegaApi api, MegaSync sync) {
+        if (listener != null) {
+            final MegaSync megaSync = sync.copy();
+            megaApi.runCallback(new Runnable() {
+                public void run() {
+                    listener.onSyncAdded(megaApi, megaSync);
+                }
+            });
+        }
+    }
+
+    @Override
     public void onSyncDeleted(MegaApi api, MegaSync sync) {
         if (listener != null) {
             final MegaSync megaSync = sync.copy();
