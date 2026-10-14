@@ -994,6 +994,8 @@ void CurlHttpIO::send_request(CurlHttpContext* httpctx)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, httpctx->headers);
         curl_easy_setopt(curl, CURLOPT_ENCODING, "");
         curl_easy_setopt(curl, CURLOPT_SHARE, httpio->curlsh);
+        // Bound the shared DNS cache, including libcurl's negative entries (see meganet.h).
+        curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, CurlHttpIO::kDnsCacheTimeoutSecs);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_data);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void*)req);
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, check_header);
@@ -2516,6 +2518,8 @@ void CurlHttpIO::configureWsEasy(CURL* easy, bool isPostJson)
     const NetConfigSnapshot cfg = netConfigSnapshot();
     // Share the DNS/SSL-session caches (curlsh carries lock callbacks; this runs on pool workers)
     curl_easy_setopt(easy, CURLOPT_SHARE, curlsh);
+    // Bound the shared DNS cache, including libcurl's negative entries (see meganet.h).
+    curl_easy_setopt(easy, CURLOPT_DNS_CACHE_TIMEOUT, kDnsCacheTimeoutSecs);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(easy, CURLOPT_USERAGENT, cfg.useragent.c_str());

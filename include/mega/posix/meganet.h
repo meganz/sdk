@@ -313,6 +313,18 @@ public:
         "handshake cancelled: WS engine stopping";
 #endif
 
+    // Lifetime (seconds) of libcurl's in-memory DNS cache entries, applied through
+    // CURLOPT_DNS_CACHE_TIMEOUT to every easy handle that shares curlsh.
+    //
+    // libcurl >= 8.16 also caches FAILED name resolves, for HALF this period, and curlsh lives
+    // for the whole CurlHttpIO lifetime (disconnect() only rebuilds the multi handles). With the
+    // libcurl default of 60 s a lookup that failed while the device was offline keeps failing
+    // from the cache for up to 30 s after connectivity is back, so transfers and API retries
+    // recover ~30 s late after a network drop. 10 s bounds that to 5 s, inside the reconnect
+    // backoff jitter, while parallel connections to one host still share a single lookup.
+    // Never 0 (disables the cache) nor -1 (negative entries never expire, curl issue #22975).
+    static constexpr long kDnsCacheTimeoutSecs = 10;
+
 private:
     static int instanceCount;
     friend class MegaClient;
