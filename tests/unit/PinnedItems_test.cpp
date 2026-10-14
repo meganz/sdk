@@ -28,6 +28,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <map>
 
 using namespace mega;
@@ -82,15 +83,14 @@ std::string newerValue(m_time_t ts, uint32_t position)
     });
 }
 
-// A record this build cannot read: the timestamp is the wrong width, so decodeValue refuses it.
-// Whatever produced it, the rules for handling it are the same, and these tests only need one
-// such record rather than a particular cause.
-std::string unreadableValue(m_time_t ts, uint32_t position)
+// A record whose value is damaged: the timestamp is the wrong width, so decodeValue reads it as
+// 0. Whatever produced it, the rules for reading it are the same, and these tests only need one
+// such record rather than a particular cause. The position is intact, so it keeps its place.
+std::string damagedValue(uint32_t position)
 {
     return buildValue({
         {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION))},
-        {PinnedItems::TAG_TIMESTAMP,
-         leBytes(static_cast<uint64_t>(ts), PinnedItems::TIMESTAMP_WIDTH - 1)},
+        {PinnedItems::TAG_TIMESTAMP, leBytes(100, PinnedItems::TIMESTAMP_WIDTH - 1)},
         {PinnedItems::TAG_POSITION, leBytes(position, PinnedItems::POSITION_WIDTH)},
     });
 }
@@ -299,42 +299,78 @@ TEST(PinnedItems, ValuePreservesUnknownFields)
     EXPECT_EQ(records->at(PinnedItems::TAG_POSITION), leBytes(3, 1));
 }
 
-TEST(PinnedItems, ValueRejectsMalformed)
+TEST(PinnedItems, ValueReadsADamagedRecordWithDefaults)
 {
+    // The key names the node, so a damaged value costs the metadata, not the pin. Each default is
+    // a constant, so that every client derives the same item from the same bytes.
     const std::string version(1, static_cast<char>(PinnedItems::VALUE_VERSION));
-    const auto rejects = [](const std::string& value, const char* why)
+    const uint32_t last = std::numeric_limits<uint32_t>::max();
+    const auto repaired = [](const std::string& value, const char* why)
     {
         PinnedItem item;
+        item.ts = 77; // anything decodeValue left alone would show up as this
+        item.position = 77;
         EXPECT_FALSE(PinnedItems::decodeValue(value, item)) << why;
+        return item;
     };
 
-    rejects("", "empty container");
-    rejects("not a tlv container at all", "garbage");
-    rejects(buildValue({{PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
-                        {PinnedItems::TAG_POSITION, leBytes(0, PinnedItems::POSITION_WIDTH)}}),
-            "missing version");
-    rejects(buildValue({{PinnedItems::TAG_VERSION, version},
-                        {PinnedItems::TAG_POSITION, leBytes(0, PinnedItems::POSITION_WIDTH)}}),
-            "missing timestamp");
-    rejects(buildValue(
-                {{PinnedItems::TAG_VERSION, version}, {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)}}),
-            "missing position");
-    rejects(buildValue({{PinnedItems::TAG_VERSION, version},
-                        {PinnedItems::TAG_TIMESTAMP, leBytes(1, 4)},
-                        {PinnedItems::TAG_POSITION, leBytes(0, PinnedItems::POSITION_WIDTH)}}),
-            "truncated timestamp");
-    rejects(buildValue({{PinnedItems::TAG_VERSION, version},
-                        {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
-                        {PinnedItems::TAG_POSITION, leBytes(0, 8)}}),
-            "position wider than the field can ever be");
-    rejects(buildValue({{PinnedItems::TAG_VERSION, version},
-                        {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
-                        {PinnedItems::TAG_POSITION, ""}}),
-            "empty position");
-    rejects(buildValue({{PinnedItems::TAG_VERSION, ""},
-                        {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
-                        {PinnedItems::TAG_POSITION, leBytes(0, PinnedItems::POSITION_WIDTH)}}),
-            "empty version");
+    PinnedItem item = repaired("", "empty container");
+    EXPECT_EQ(item.ts, 0);
+    EXPECT_EQ(item.position, last);
+    EXPECT_TRUE(item.raw.empty());
+
+    item = repaired("not a tlv container at all", "garbage");
+    EXPECT_EQ(item.ts, 0);
+    EXPECT_EQ(item.position, last);
+
+    item =
+        repaired(buildValue({{PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
+                             {PinnedItems::TAG_POSITION, leBytes(2, PinnedItems::POSITION_WIDTH)}}),
+                 "missing version");
+    EXPECT_EQ(item.ts, 1) << "the fields that are intact are read as written";
+    EXPECT_EQ(item.position, 2u);
+    EXPECT_EQ(item.raw.size(), 2u) << "and kept for the rewrite";
+
+    item =
+        repaired(buildValue({{PinnedItems::TAG_VERSION, version},
+                             {PinnedItems::TAG_POSITION, leBytes(2, PinnedItems::POSITION_WIDTH)}}),
+                 "missing timestamp");
+    EXPECT_EQ(item.ts, 0);
+    EXPECT_EQ(item.position, 2u);
+
+    item = repaired(buildValue({{PinnedItems::TAG_VERSION, version},
+                                {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)}}),
+                    "missing position");
+    EXPECT_EQ(item.ts, 1);
+    EXPECT_EQ(item.position, last) << "an unknown position sorts after every stored one";
+
+    item =
+        repaired(buildValue({{PinnedItems::TAG_VERSION, version},
+                             {PinnedItems::TAG_TIMESTAMP, leBytes(1, 4)},
+                             {PinnedItems::TAG_POSITION, leBytes(2, PinnedItems::POSITION_WIDTH)}}),
+                 "truncated timestamp");
+    EXPECT_EQ(item.ts, 0) << "a field of the wrong width is not guessed at";
+    EXPECT_EQ(item.position, 2u);
+
+    item = repaired(buildValue({{PinnedItems::TAG_VERSION, version},
+                                {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
+                                {PinnedItems::TAG_POSITION, leBytes(0, 8)}}),
+                    "position wider than the field can ever be");
+    EXPECT_EQ(item.position, last);
+
+    item = repaired(buildValue({{PinnedItems::TAG_VERSION, version},
+                                {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
+                                {PinnedItems::TAG_POSITION, ""}}),
+                    "empty position");
+    EXPECT_EQ(item.position, last);
+
+    item =
+        repaired(buildValue({{PinnedItems::TAG_VERSION, ""},
+                             {PinnedItems::TAG_TIMESTAMP, leBytes(1, 8)},
+                             {PinnedItems::TAG_POSITION, leBytes(2, PinnedItems::POSITION_WIDTH)}}),
+                 "empty version");
+    EXPECT_EQ(item.ts, 1);
+    EXPECT_EQ(item.position, 2u);
 }
 
 TEST(PinnedItems, ValueReadsANewerVersion)
@@ -383,7 +419,7 @@ TEST(PinnedItems, RebuildBreaksPositionTiesByTimestamp)
     EXPECT_EQ(items.items()[1].handle, makeHandle(0xAAull));
 }
 
-TEST(PinnedItems, RebuildSkipsBadRecordsAndKeepsTheRest)
+TEST(PinnedItems, RebuildDropsARecordWithoutANodeAndRepairsTheRest)
 {
     string_map records;
     records[PinnedItems::encodeKey(makeHandle(0xAAull))] =
@@ -392,29 +428,37 @@ TEST(PinnedItems, RebuildSkipsBadRecordsAndKeepsTheRest)
     records[PinnedItems::encodeKey(makeHandle(0xCCull))] = "garbage value";
 
     PinnedItems items;
-    EXPECT_FALSE(items.decodeFrom(records)) << "must report that records were skipped";
-    ASSERT_EQ(items.items().size(), 1u);
+    EXPECT_FALSE(items.decodeFrom(records)) << "must report that not every record was intact";
+    ASSERT_EQ(items.items().size(), 2u) << "the key still names the node, so the pin survives";
     EXPECT_EQ(items.items()[0].handle, makeHandle(0xAAull));
+    EXPECT_EQ(items.items()[1].handle, makeHandle(0xCCull)) << "an unknown position goes last";
+    EXPECT_EQ(items.items()[1].ts, 0);
+    EXPECT_EQ(items.items()[1].position, 1u) << "renumbered like any other";
 }
 
-TEST(PinnedItems, DecodeKeepsUnreadableRecordsVerbatim)
+TEST(PinnedItems, DecodeSortsARecordWithoutAPositionLast)
 {
-    // The write path puts these back untouched, so that a record written by a newer client is not
-    // destroyed by an older one.
+    // Every client derives the order from the same bytes, so where a record with no readable
+    // position goes has to be a rule rather than an accident of map order.
+    const std::string version(1, static_cast<char>(PinnedItems::VALUE_VERSION));
     string_map records;
     records[PinnedItems::encodeKey(makeHandle(0xAAull))] =
-        PinnedItems::encodeValue(makeItem(0xAAull, 100, 0));
-    records["not-a-handle"] = "whatever";
-    records[PinnedItems::encodeKey(makeHandle(0xCCull))] = unreadableValue(1, 0);
+        PinnedItems::encodeValue(makeItem(0xAAull, 300, 1));
+    records[PinnedItems::encodeKey(makeHandle(0xBBull))] =
+        PinnedItems::encodeValue(makeItem(0xBBull, 100, 0));
+    records[PinnedItems::encodeKey(makeHandle(0x01ull))] =
+        buildValue({{PinnedItems::TAG_VERSION, version},
+                    {PinnedItems::TAG_TIMESTAMP, leBytes(50, PinnedItems::TIMESTAMP_WIDTH)}});
 
-    const auto [items, unreadable] = PinnedItems::decode(records);
+    const auto [items, intact] = PinnedItems::decode(records);
 
-    ASSERT_EQ(items.size(), 1u);
-    EXPECT_EQ(items[0].handle, makeHandle(0xAAull));
-    ASSERT_EQ(unreadable.size(), 2u);
-    EXPECT_EQ(unreadable.at("not-a-handle"), "whatever");
-    EXPECT_EQ(unreadable.at(PinnedItems::encodeKey(makeHandle(0xCCull))),
-              records.at(PinnedItems::encodeKey(makeHandle(0xCCull))));
+    EXPECT_FALSE(intact);
+    ASSERT_EQ(items.size(), 3u);
+    EXPECT_EQ(items[0].handle, makeHandle(0xBBull));
+    EXPECT_EQ(items[1].handle, makeHandle(0xAAull));
+    EXPECT_EQ(items[2].handle, makeHandle(0x01ull))
+        << "last, although its timestamp and its key would both sort it first";
+    EXPECT_EQ(items[2].ts, 50) << "the fields that are intact are kept";
 }
 
 TEST(PinnedItems, RebuildReplacesPreviousContents)
@@ -595,8 +639,8 @@ TEST(PinnedItems, PinAppendsAndStampsTheItem)
     ASSERT_EQ(pin(records, 0xBBull, everythingExists), API_OK);
     EXPECT_THAT(orderOf(records), testing::ElementsAre(0xAAull, 0xBBull));
 
-    const auto [items, unreadable] = PinnedItems::decode(records);
-    ASSERT_TRUE(unreadable.empty());
+    const auto [items, intact] = PinnedItems::decode(records);
+    ASSERT_TRUE(intact);
     EXPECT_EQ(items[0].ts, NOW);
     EXPECT_EQ(items[0].position, 0u);
     EXPECT_EQ(items[1].position, 1u);
@@ -656,8 +700,8 @@ TEST(PinnedItems, UnpinRemovesOneAndRenumbersTheRest)
     ASSERT_EQ(unpin(records, 0xBBull), API_OK);
     EXPECT_THAT(orderOf(records), testing::ElementsAre(0xAAull, 0xCCull));
 
-    const auto [items, unreadable] = PinnedItems::decode(records);
-    ASSERT_TRUE(unreadable.empty());
+    const auto [items, intact] = PinnedItems::decode(records);
+    ASSERT_TRUE(intact);
     EXPECT_EQ(items[0].position, 0u);
     EXPECT_EQ(items[1].position, 1u) << "positions must close the gap";
     EXPECT_EQ(items[1].ts, 300) << "the surviving item keeps when it was pinned";
@@ -679,8 +723,8 @@ TEST(PinnedItems, ResetKeepsTimestampsAndAppliesTheGivenOrder)
     ASSERT_EQ(reset(records, {0xBBull, 0xAAull, 0xCCull}), API_OK);
     EXPECT_THAT(orderOf(records), testing::ElementsAre(0xBBull, 0xAAull, 0xCCull));
 
-    const auto [items, unreadable] = PinnedItems::decode(records);
-    ASSERT_TRUE(unreadable.empty());
+    const auto [items, intact] = PinnedItems::decode(records);
+    ASSERT_TRUE(intact);
     EXPECT_EQ(items[0].ts, 200) << "an item already pinned keeps its timestamp";
     EXPECT_EQ(items[1].ts, 100);
     EXPECT_EQ(items[2].ts, NOW) << "a newly pinned item is stamped now";
@@ -757,12 +801,11 @@ TEST(PinnedItems, UnpinRemovesEveryRecordNamingTheFile)
         << "both handles naming the file must go, and nothing else";
 }
 
-TEST(PinnedItems, UnpinCurrentHandleRemovesUnreadableOldHandleRecord)
+TEST(PinnedItems, UnpinCurrentHandleRemovesADamagedOldHandleRecord)
 {
     const std::string oldHandleKey = PinnedItems::encodeKey(makeHandle(0xAAull));
-    const std::string futureValue = unreadableValue(100, 0);
     string_map records = recordsOf({{0xBBull, 200}});
-    records[oldHandleKey] = futureValue;
+    records[oldHandleKey] = damagedValue(1);
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
     ASSERT_EQ(
@@ -833,41 +876,18 @@ TEST(PinnedItems, ResolveHandlesReplacesOnlyTheDriftedHandle)
 {
     // A record naming a past version is one removed version away from naming nothing, so a write
     // that changes nothing else still has a reason to store the current handle.
-    const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
     string_map records = recordsOf({{0xAAull, 100}, {0xBBull, 200}});
-    records[futureKey] = unreadableValue(500, 0);
     const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
 
     ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, overwritten, NOW),
               API_OK);
     EXPECT_THAT(orderOf(records), testing::ElementsAre(0xCCull, 0xBBull))
         << "the drifted handle is replaced, the order is untouched";
-    EXPECT_EQ(records.count(futureKey), 1u) << "records this version cannot read must survive";
 
     const PinnedItems::DecodedRecords decoded = PinnedItems::decode(records);
     ASSERT_EQ(decoded.items.size(), 2u);
     EXPECT_EQ(decoded.items[0].ts, 100) << "the moment it was pinned must survive";
     EXPECT_EQ(decoded.items[1].ts, 200);
-}
-
-TEST(PinnedItems, ResolveHandlesYieldsToAnUnreadableRecordAtTheCurrentHandle)
-{
-    // Only another client can have stored both, and the one this version cannot read is the one a
-    // newer client is maintaining, so that is the record to keep.
-    const std::string currentKey = PinnedItems::encodeKey(makeHandle(0xCCull));
-    const std::string driftedKey = PinnedItems::encodeKey(makeHandle(0xAAull));
-    string_map records = recordsOf({{0xAAull, 100}});
-    records[currentKey] = unreadableValue(200, 1);
-    const std::string unreadable = records[currentKey];
-    const NodeLookup overwritten = overwrittenAs({{0xAAull, 0xCCull}});
-
-    ASSERT_EQ(applyPinnedItemsOp(records, PinnedItemsOp::ResolveHandles, {}, overwritten, NOW),
-              API_OK);
-    EXPECT_EQ(records.count(driftedKey), 0u) << "the drifted record moved onto the current handle";
-    ASSERT_EQ(records.count(currentKey), 1u);
-    EXPECT_EQ(records[currentKey], unreadable)
-        << "a record this version cannot read must survive untouched";
-    EXPECT_EQ(records.size(), 1u) << "one record per file";
 }
 
 TEST(PinnedItems, ResolveHandlesKeepsOneRecordPerFile)
@@ -959,15 +979,21 @@ TEST(PinnedItems, ReplaceHandleMovesTheRecordToTheNodeThatTookItsPlace)
     EXPECT_EQ(decoded.items[1].ts, 200);
 }
 
-TEST(PinnedItems, ReplaceHandleKeepsUnreadableRecords)
+TEST(PinnedItems, AWriteRepairsADamagedRecord)
 {
-    const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
+    const std::string damagedKey = PinnedItems::encodeKey(makeHandle(0xFFull));
     string_map records = recordsOf({{0xAAull, 100}});
-    records[futureKey] = unreadableValue(500, 0);
+    records[damagedKey] = damagedValue(1);
+    ASSERT_FALSE(PinnedItems::decode(records).intact);
 
-    ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, replacedBy(0xAAull)), API_OK);
-    EXPECT_EQ(records.count(futureKey), 1u) << "records this version cannot read must survive";
-    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xCCull));
+    ASSERT_EQ(pin(records, 0xBBull, everythingExists), API_OK);
+
+    const auto [items, intact] = PinnedItems::decode(records);
+    EXPECT_TRUE(intact) << "the write stored the item whole";
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xAAull, 0xFFull, 0xBBull))
+        << "the damaged record kept its place";
+    ASSERT_EQ(items.size(), 3u);
+    EXPECT_EQ(items[1].ts, 0) << "the default stands in for what could not be read";
 }
 
 TEST(PinnedItems, ReplaceHandleChangesNothingWhenTheDeletedNodeWasNotPinned)
@@ -1008,16 +1034,15 @@ TEST(PinnedItems, ReplaceHandleDoesNotMergeWithAnExistingRecord)
     EXPECT_EQ(records, before) << "the node that took its place is already pinned in its own right";
 }
 
-TEST(PinnedItems, ReplaceHandleDoesNotOverwriteAnUnreadableRecordAtTheNewHandle)
+TEST(PinnedItems, ReplaceHandleDoesNotMergeWithADamagedRecordAtTheNewHandle)
 {
     const std::string newKey = PinnedItems::encodeKey(makeHandle(0xCCull));
     string_map records = recordsOf({{0xAAull, 100}});
-    records[newKey] = unreadableValue(200, 1);
+    records[newKey] = damagedValue(1);
     const string_map before = records;
 
     ASSERT_EQ(replaceHandle(records, 0xAAull, 0xCCull, replacedBy(0xAAull)), API_OK);
-    EXPECT_EQ(records, before)
-        << "a new handle owned by a record this SDK cannot read must not be replaced";
+    EXPECT_EQ(records, before) << "a damaged record is still the record for its node";
 }
 
 TEST(PinnedItems, ReplaceHandleRejectsAnythingButTwoDistinctHandles)
@@ -1041,48 +1066,71 @@ TEST(PinnedItems, ReplaceHandleRejectsAnythingButTwoDistinctHandles)
     }
 }
 
-TEST(PinnedItems, PinAndUnpinOtherItemsKeepUnreadableRecords)
+TEST(PinnedItems, PinAndUnpinTreatADamagedRecordAsPinned)
 {
-    // A record written by a newer client. Its key is readable, its value is not.
-    const std::string futureKey = PinnedItems::encodeKey(makeHandle(0xFFull));
-    const std::string futureValue = unreadableValue(500, 0);
-
+    const std::string damagedKey = PinnedItems::encodeKey(makeHandle(0xFFull));
     string_map records = recordsOf({{0xAAull, 100}});
-    records[futureKey] = futureValue;
-
-    ASSERT_EQ(pin(records, 0xBBull, everythingExists), API_OK);
-    EXPECT_EQ(records.at(futureKey), futureValue) << "a record we cannot read must survive a pin";
-    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xAAull, 0xBBull));
-
-    ASSERT_EQ(unpin(records, 0xAAull), API_OK);
-    EXPECT_EQ(records.at(futureKey), futureValue) << "and an unpin of another node";
+    records[damagedKey] = damagedValue(1);
 
     // Pinning the very node it names must not produce a second record for that node.
     const string_map before = records;
     EXPECT_EQ(pin(records, 0xFFull, everythingExists), API_OK);
-    EXPECT_EQ(records, before) << "it counts as already pinned";
+    EXPECT_EQ(records, before) << "it counts as already pinned, and a no-op writes nothing";
 
-    // Unpinning it is how the user gets rid of it.
+    ASSERT_EQ(unpin(records, 0xAAull), API_OK);
+    EXPECT_THAT(orderOf(records), testing::ElementsAre(0xFFull))
+        << "it survives an unpin of another node";
+
     ASSERT_EQ(unpin(records, 0xFFull), API_OK);
-    EXPECT_EQ(records.count(futureKey), 0u);
+    EXPECT_EQ(records.count(damagedKey), 0u) << "and goes when asked to";
 }
 
-TEST(PinnedItems, RecordsThatCannotBeReadStillTakeUpRoom)
+TEST(PinnedItems, ARecordWithoutANodeTakesNoRoomAndGoesWithTheNextWrite)
 {
     string_map records;
     for (uint64_t i = 0; i < PinnedItems::MAX_PIN_ITEMS - 1; ++i)
     {
         ASSERT_EQ(pin(records, 0x300 + i, everythingExists), API_OK);
     }
-    records["not-a-handle"] = "unreadable";
+    records["not-a-handle"] = "whatever";
 
-    EXPECT_EQ(pin(records, 0x999ull, everythingExists), API_ETOOMANY)
-        << "the limit is about stored records, not just the ones we can show";
+    EXPECT_EQ(pin(records, 0x999ull, everythingExists), API_OK)
+        << "nothing identifies a node, so it is not a pin and does not count";
+    EXPECT_EQ(records.count("not-a-handle"), 0u) << "and there is nothing in it to keep";
+    EXPECT_EQ(orderOf(records).size(), PinnedItems::MAX_PIN_ITEMS);
+}
 
-    // Stating the complete list is the way out.
-    ASSERT_EQ(reset(records, {0x300ull}), API_OK);
-    EXPECT_EQ(records.count("not-a-handle"), 0u) << "Reset clears what it cannot read";
-    EXPECT_THAT(orderOf(records), testing::ElementsAre(0x300ull));
+TEST(PinnedItems, ADamagedRecordStillTakesRoom)
+{
+    // The key names a node, so it is a pin, whatever state its value is in.
+    string_map records;
+    for (uint64_t i = 0; i < PinnedItems::MAX_PIN_ITEMS - 1; ++i)
+    {
+        ASSERT_EQ(pin(records, 0x300 + i, everythingExists), API_OK);
+    }
+    records[PinnedItems::encodeKey(makeHandle(0xFFull))] = damagedValue(9);
+
+    EXPECT_EQ(pin(records, 0x999ull, everythingExists), API_ETOOMANY);
+}
+
+TEST(PinnedItems, RepairingADamagedRecordKeepsItsUnknownFields)
+{
+    const std::string key = PinnedItems::encodeKey(makeHandle(0xFFull));
+    string_map records = recordsOf({{0xAAull, 100}});
+    records[key] = buildValue({
+        {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION))},
+        {PinnedItems::TAG_TIMESTAMP, leBytes(100, PinnedItems::TIMESTAMP_WIDTH - 1)},
+        {PinnedItems::TAG_POSITION, leBytes(1, PinnedItems::POSITION_WIDTH)},
+        {"zz", "future field"},
+    });
+
+    ASSERT_EQ(pin(records, 0xBBull, everythingExists), API_OK);
+
+    const auto repaired = tlv::containerToRecords(records.at(key));
+    ASSERT_TRUE(repaired);
+    EXPECT_EQ(repaired->at("zz"), "future field") << "a field this build does not know survives";
+    EXPECT_EQ(repaired->at(PinnedItems::TAG_TIMESTAMP).size(), PinnedItems::TIMESTAMP_WIDTH)
+        << "the damaged field was written back whole";
 }
 
 TEST(PinnedItems, DecodeRenumbersPositions)
@@ -1101,7 +1149,8 @@ TEST(PinnedItems, DecodeRenumbersPositions)
     EXPECT_EQ(items.items()[1].position, 1u);
 
     // A position that could leak out as a negative index does not even get in: the field is one
-    // byte, so a wider one is an unreadable record rather than a value to be sanitised.
+    // byte, so a wider one is read as unknown, and an unknown position is renumbered like any
+    // other.
     string_map hostile;
     hostile[PinnedItems::encodeKey(makeHandle(0xCCull))] = buildValue({
         {PinnedItems::TAG_VERSION, std::string(1, char(PinnedItems::VALUE_VERSION))},
@@ -1109,7 +1158,8 @@ TEST(PinnedItems, DecodeRenumbersPositions)
         {PinnedItems::TAG_POSITION, leBytes(0xFFFFFFFFull, 4)},
     });
     EXPECT_FALSE(items.decodeFrom(hostile));
-    EXPECT_TRUE(items.items().empty());
+    ASSERT_EQ(items.items().size(), 1u);
+    EXPECT_EQ(items.items()[0].position, 0u);
 
     // And the largest value the field can hold is still just an index after renumbering.
     string_map big;
@@ -1136,9 +1186,9 @@ TEST(PinnedItems, KeyRejectsNonCanonicalEncoding)
     records["AAAAAA-A"] = PinnedItems::encodeValue(makeItem(0x01ull, 100, 0));
     records["AAAAAA+A"] = PinnedItems::encodeValue(makeItem(0x01ull, 200, 1));
 
-    const auto [items, unreadable] = PinnedItems::decode(records);
+    const auto [items, intact] = PinnedItems::decode(records);
     ASSERT_EQ(items.size(), 1u) << "one node, one item";
-    EXPECT_EQ(unreadable.size(), 1u) << "the non-canonical record is kept, not acted on";
+    EXPECT_FALSE(intact) << "the non-canonical record is dropped";
 }
 
 // --- MegaPinnedItem
@@ -1276,24 +1326,6 @@ TEST(PinnedItems, NormaliseKeepsAHandleThatResolvesToNothing)
     ASSERT_EQ(normalised.items.size(), 1u);
     EXPECT_EQ(normalised.items[0].handle, makeHandle(0xAAull));
     EXPECT_FALSE(normalised.changed) << "nothing moved and nothing was dropped";
-}
-
-TEST(PinnedItems, NormaliseYieldsToAHandleAlreadyTaken)
-{
-    // What the write path does with a record this version cannot read: it already stands for that
-    // file, and only a newer client can have written it, so it is the one being maintained.
-    const NormalisedPinnedItems normalised =
-        normalisePinnedItems({makeItem(0xAAull, 100, 0), makeItem(0xBBull, 200, 1)},
-                             overwrittenAs({{0xAAull, 0xCCull}}),
-                             [](const NodeHandle h)
-                             {
-                                 return h == makeHandle(0xCCull);
-                             });
-
-    ASSERT_EQ(normalised.items.size(), 1u);
-    EXPECT_EQ(normalised.items[0].handle, makeHandle(0xBBull));
-    EXPECT_EQ(normalised.items[0].position, 0u) << "the survivor is renumbered from 0";
-    EXPECT_TRUE(normalised.changed);
 }
 
 TEST(PinnedItems, NormaliseReportsNoChangeWhenNothingMoved)

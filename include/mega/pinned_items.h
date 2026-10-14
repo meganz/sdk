@@ -98,19 +98,17 @@ public:
     // pinned_items.cpp asserts the two agree.
     static constexpr size_t KEY_LENGTH = 8;
 
-    // What an attribute value amounts to: the items this version could read, and the records it
-    // could not (unreadable). A caller about to rewrite the attribute has to put the latter back
-    // untouched; a caller that only reads it can ignore it.
+    // What an attribute value amounts to. A record whose key is not a node handle is dropped, and
+    // one whose value is damaged is read with default metadata (see decodeValue); intact is false
+    // when either happened.
     struct DecodedRecords
     {
         std::vector<PinnedItem> items; // ordered by the position the user chose
-        string_map unreadable; // records this version could not read, verbatim
+        bool intact = true;
     };
 
     /**
-     * @brief Split the records of an attribute value into items and leftovers
-     *
-     * Records this version cannot read are logged and returned verbatim rather than discarded.
+     * @brief Turn the records of an attribute value into ordered items
      *
      * The position of each item is renumbered to its index, so that a record set written with
      * gaps, or 1-based, still reads back as 0, 1, 2, ...
@@ -122,13 +120,12 @@ public:
     /**
      * @brief Replace the contents with the records of one version of the attribute value
      *
-     * Malformed records are logged and skipped, so that one bad record cannot hide the others.
-     *
      * @param records Records of the decrypted attribute value
      * @param version Attribute version they came from, remembered for isDecodedFrom(). Leaving it
      * out stores the records without a version, which isDecodedFrom() never matches.
      *
-     * @return False if any record was skipped, true if all of them were understood
+     * @return False if a record was dropped or read with default metadata, true if all of them
+     * were intact
      */
     bool decodeFrom(const string_map& records, const std::string& version = {});
 
@@ -163,8 +160,18 @@ public:
     static std::string encodeKey(NodeHandle h);
     static bool decodeKey(const std::string& key, NodeHandle& h);
 
-    // Record value <-> item. Encoding starts from item.raw, so unknown fields are preserved.
+    // Item -> record value. Encoding starts from item.raw, so unknown fields are preserved.
     static std::string encodeValue(const PinnedItem& item);
+
+    /**
+     * @brief Read a record value into an item, with a default standing in for anything damaged
+     *
+     * The key already names the node, so a damaged value is no reason to lose the pin. The
+     * defaults are constants, because every client must derive the same item from the same
+     * bytes. The next write stores the item whole, which is what repairs the record.
+     *
+     * @return False if a default was substituted, true if every field was read as written
+     */
     static bool decodeValue(const std::string& value, PinnedItem& item);
 
 private:
@@ -207,21 +214,17 @@ struct NormalisedPinnedItems
  * @param items Items in the order the user chose
  * @param resolveHandle Returns the current version of the file a handle names, or undef when the
  * node is absent
- * @param handleIsTaken Whether something outside this list already stands for that file, and so
- * wins it. Left out when nothing can.
  */
 NormalisedPinnedItems
     normalisePinnedItems(std::vector<PinnedItem> items,
-                         const std::function<NodeHandle(NodeHandle)>& resolveHandle,
-                         const std::function<bool(NodeHandle)>& handleIsTaken = {});
+                         const std::function<NodeHandle(NodeHandle)>& resolveHandle);
 
 /**
  * @brief Turn the records of *!pin into what the given operation asks for
  *
- * Records this version cannot read, e.g. written by a newer client, are carried over untouched by
- * Pin, Unpin and ResolveHandles rather than being silently destroyed, and they still take up room
- * so that the number of stored records stays within PinnedItems::MAX_PIN_ITEMS. Reset states the
- * complete list, so it is also what clears them.
+ * The records are read as PinnedItems::decode reads them, and stored back from the items. So a
+ * record whose value is damaged is stored whole again by the first write that changes anything,
+ * and a record whose key is not a node handle is dropped by it.
  *
  * Records are matched by the current file handle they resolve to, or by the stored handle itself
  * when it resolves to nothing. An old and a current version are therefore interchangeable while

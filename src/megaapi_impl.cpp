@@ -28604,8 +28604,7 @@ std::unique_ptr<MegaPinnedItemList> MegaApiImpl::buildPinnedItemList(bool& resol
     }
 
     // The same rule the write path stores by, so that what a read reports is what a write would
-    // keep. Nothing outside the list can claim a file here: a record this version cannot read is
-    // not one of these items.
+    // keep.
     const NormalisedPinnedItems normalised =
         normalisePinnedItems(pinnedItems->items(),
                              [this](const NodeHandle h)

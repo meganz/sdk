@@ -9807,8 +9807,7 @@ public class MegaApiJava {
      * no MegaUser.CHANGE_TYPE_PINNED_ITEMS of its own - hence the onNodesUpdate case. The node
      * that getMegaNode() returns is yours; it stays valid after the item is released.
      * <p>
-     * An empty list means that this SDK has no pinned items it can report. Records this SDK
-     * cannot read may still exist and count toward the pinned-items limit.
+     * An empty list means that nothing is pinned.
      * <p>
      * The associated request type with this request is MegaRequest.TYPE_GET_ATTR_USER
      * Valid data in the MegaRequest object received on callbacks:
