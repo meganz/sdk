@@ -28430,7 +28430,7 @@ bool toCheckedNodeHandle(MegaHandle h, NodeHandle& out)
     return !out.isUndef();
 }
 
-// Extract and validate the handles carried by an app-initiated pinned-items request.
+// Extract and validate the handles carried by a pinned-items request.
 error parsePinnedItemsRequest(const MegaRequestPrivate& request, std::vector<NodeHandle>& handles)
 {
     handles.clear();
@@ -28486,7 +28486,8 @@ error parsePinnedItemsRequest(const MegaRequestPrivate& request, std::vector<Nod
 
         case PinnedItemsOp::ResolveHandles:
         case PinnedItemsOp::ReplaceHandle:
-            return API_EARGS; // the SDK issues these for itself, with the handles already parsed
+            // Never carried by a request: the SDK queues these with the handles already parsed.
+            return API_EARGS;
     }
 
     return validatePinnedItemsHandles(op, handles);
