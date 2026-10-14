@@ -193,6 +193,11 @@ typedef NS_ENUM(NSInteger, HTTPServer) {
     HTTPServerAllowLastLocalLink     = 2
 };
 
+typedef NS_ENUM(NSInteger, MEGALocalLinkTtl) {
+    MEGALocalLinkTtlNever   = -1,
+    MEGALocalLinkTtlDefault = 0
+};
+
 typedef NS_ENUM(NSUInteger, PushNotificationTokenType) {
     PushNotificationTokenTypeAndroid = 1,
     PushNotificationTokenTypeiOSVoIP = 2,
@@ -8905,9 +8910,10 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  *
  * The state of this option is preserved even if the HTTP server is restarted, but the
  * list of authorised local links is cleared on each call to [MEGASdk httpServerStart].
- * While the server keeps running, each local link also expires after four hours without
- * a request with a valid token. Each request with a valid token refreshes that idle deadline,
- * so an active streaming session does not expire.
+ * While the server keeps running, each local link also expires after the lifetime
+ * [MEGASdk httpServerSetLinkTtl] sets, four hours by default, without a request with a valid
+ * token. Each request with a valid token refreshes that idle deadline, so an active streaming
+ * session does not expire.
  *
  * When the restricted mode is not HTTPServerAllowAll, per-link token validation is also enforced.
  * Setting HTTPServerAllowAll is the only way to serve nodes without a token.
@@ -8942,8 +8948,9 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * See [MEGASdk httpServerEnableRestrictedMode] and [MEGASdk httpServerStart]
  *
  * Authorised local links are cleared on each call to [MEGASdk httpServerStart]. While the server
- * keeps running, each link also expires after four hours without a request with a valid token.
- * Each request with a valid token refreshes that idle deadline.
+ * keeps running, each link also expires after the lifetime [MEGASdk httpServerSetLinkTtl] sets,
+ * four hours by default, without a request with a valid token. Each request with a valid token
+ * refreshes that idle deadline.
  *
  * Even if nodes are allowed to be served by this function, restrictions related to
  * other configuration options ([MEGASdk httpServerEnableFileServer],
@@ -9037,9 +9044,10 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * guessing a node name grants no access on its own, and a request is not authorised on the basis
  * of the name matching the served node.
  *
- * The returned link expires after four hours without a request with a valid token. Each request
- * with a valid token refreshes that idle deadline. Calling [MEGASdk httpServerStart] clears every
- * authorised link. Call [MEGASdk httpServerGetLocalLink] again when a link has expired.
+ * The returned link expires after the lifetime [MEGASdk httpServerSetLinkTtl] sets, four hours by
+ * default, without a request with a valid token. Each request with a valid token refreshes that
+ * idle deadline. Calling [MEGASdk httpServerStart] clears every authorised link. Call
+ * [MEGASdk httpServerGetLocalLink] again when a link has expired.
  *
  * Calling this function again for a node whose link is still valid returns the same URL and
  * refreshes its idle deadline too. A new URL is issued only once the previous one has expired or
@@ -9052,6 +9060,17 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * @return URL to the node in the local HTTP proxy server, otherwise nil
  */
 - (nullable NSURL *)httpServerGetLocalLink:(MEGANode *)node;
+
+/**
+ * @brief Stops serving a node through the local HTTP server
+ *
+ * Any local link previously generated for this node with [MEGASdk httpServerGetLocalLink] stops
+ * working, and the token it carries is revoked. Requests for that node are answered with a 403
+ * error from this point on. Links generated for other nodes keep working.
+ *
+ * @param handle Handle of the node to stop serving
+ */
+- (void)httpServerRemoveAllowedNode:(uint64_t)handle;
 
 /**
  * @brief Set the maximum buffer size for the internal buffer
@@ -9143,6 +9162,45 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * @return Throttle bitrate in bits per second, or 0 if disabled
  */
 - (unsigned long long)httpServerGetThrottleBitrate;
+
+/**
+ * @brief Set how long a local link of the HTTP server stays valid while it is not used
+ *
+ * A local link is released once it has gone this long without a request with a valid token, so
+ * the authorisations the server holds do not grow without bound. Every request with a valid token
+ * refreshes that deadline, so a link in use never expires. In HTTPServerAllowAll, where the token
+ * is not checked, a request refreshes the link whose live token it carries, and a request without
+ * one refreshes the links of the node it names. Releasing a link stops serving its node
+ * completely.
+ *
+ * An application that mounts the server for a long time, a media mount that stays idle between
+ * uses, needs its links to outlive the idle period. Such an application sets
+ * MEGALocalLinkTtlNever here and revokes the links itself with
+ * [MEGASdk httpServerRemoveAllowedNode] when it is done with them.
+ *
+ * Links already issued follow the new lifetime too, measured from when they were last used.
+ *
+ * It is possible and effective to call this function before the server has been started, and the
+ * value stays active even if the server is stopped and started again. It does not survive the
+ * destruction of the MEGASdk object.
+ *
+ * @param ttlSeconds Seconds a link may stay idle, MEGALocalLinkTtlNever for links that never
+ * expire, or MEGALocalLinkTtlDefault for the lifetime the SDK picks. Any other negative value is
+ * taken as MEGALocalLinkTtlNever.
+ */
+- (void)httpServerSetLinkTtl:(NSInteger)ttlSeconds;
+
+/**
+ * @brief Get how long a local link of the HTTP server stays valid while it is not used
+ *
+ * See [MEGASdk httpServerSetLinkTtl]
+ *
+ * @return Seconds a link may stay idle, or MEGALocalLinkTtlNever when links never expire. The
+ * lifetime the SDK picks is returned as the number of seconds it stands for, never as
+ * MEGALocalLinkTtlDefault. After [MEGASdk deleteMegaApi] there is no setting to read, and it
+ * returns 0 like the other getters of the HTTP server.
+ */
+- (NSInteger)httpServerGetLinkTtl;
 
 #endif
 

@@ -3653,6 +3653,12 @@ using namespace mega;
     return ret;
 }
 
+- (void)httpServerRemoveAllowedNode:(uint64_t)handle {
+    if (self.megaApi) {
+        self.megaApi->httpServerRemoveAllowedNode(handle);
+    }
+}
+
 - (void)httpServerSetMaxBufferSize:(NSInteger)bufferSize {
     if (self.megaApi) {
         self.megaApi->httpServerSetMaxBufferSize((int)bufferSize);
@@ -3684,6 +3690,17 @@ using namespace mega;
 - (unsigned long long)httpServerGetThrottleBitrate {
     if (self.megaApi == nil) return 0;
     return self.megaApi->httpServerGetThrottleBitrate();
+}
+
+- (void)httpServerSetLinkTtl:(NSInteger)ttlSeconds {
+    if (self.megaApi) {
+        self.megaApi->httpServerSetLinkTtl((int)ttlSeconds);
+    }
+}
+
+- (NSInteger)httpServerGetLinkTtl {
+    if (self.megaApi == nil) return 0;
+    return (NSInteger)self.megaApi->httpServerGetLinkTtl();
 }
 
 #endif

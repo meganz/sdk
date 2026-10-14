@@ -251,6 +251,9 @@ public class MegaApiJava {
     public final static int HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS = MegaApi.HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS;
     public final static int HTTP_SERVER_ALLOW_LAST_LOCAL_LINK = MegaApi.HTTP_SERVER_ALLOW_LAST_LOCAL_LINK;
 
+    public final static int LOCAL_LINK_TTL_NEVER = MegaApi.LOCAL_LINK_TTL_NEVER;
+    public final static int LOCAL_LINK_TTL_DEFAULT = MegaApi.LOCAL_LINK_TTL_DEFAULT;
+
     public final static int FILE_TYPE_DEFAULT = MegaApi.FILE_TYPE_DEFAULT;
     public final static int FILE_TYPE_PHOTO = MegaApi.FILE_TYPE_PHOTO;
     public final static int FILE_TYPE_AUDIO = MegaApi.FILE_TYPE_AUDIO;
@@ -10472,9 +10475,10 @@ public class MegaApiJava {
      * <p>
      * The state of this option is preserved even if the HTTP server is restarted, but
      * the list of authorised local links is cleared on each call to MegaApi::httpServerStart.
-     * While the server keeps running, each local link also expires after four hours without
-     * a request with a valid token. Each request with a valid token refreshes that idle
-     * deadline, so an active streaming session does not expire.
+     * While the server keeps running, each local link also expires after the lifetime
+     * MegaApi::httpServerSetLinkTtl sets, four hours by default, without a request with a
+     * valid token. Each request with a valid token refreshes that idle deadline, so an active
+     * streaming session does not expire.
      * <p>
      * When the restricted mode is not HTTP_SERVER_ALLOW_ALL, per-link token validation is also
      * enforced. Setting HTTP_SERVER_ALLOW_ALL is the only way to serve nodes without a token.
@@ -10511,7 +10515,8 @@ public class MegaApiJava {
      * See MegaApi::httpServerEnableRestrictedMode and MegaApi::httpServerStart
      * <p>
      * Authorised local links are cleared on each call to MegaApi::httpServerStart. While the
-     * server keeps running, each link also expires after four hours without a request with a
+     * server keeps running, each link also expires after the lifetime
+     * MegaApi::httpServerSetLinkTtl sets, four hours by default, without a request with a
      * valid token. Each request with a valid token refreshes that idle deadline.
      * <p>
      * Even if nodes are allowed to be served by this function, restrictions related to
@@ -10632,10 +10637,10 @@ public class MegaApiJava {
      * Knowing or guessing a node name grants no access on its own, and a request is not authorised
      * on the basis of the name matching the served node.
      * <p>
-     * The returned link expires after four hours without a request with a valid token. Each
-     * request with a valid token refreshes that idle deadline. Calling MegaApi::httpServerStart
-     * clears every authorised link. Call MegaApi::httpServerGetLocalLink again when a link
-     * has expired.
+     * The returned link expires after the lifetime MegaApi::httpServerSetLinkTtl sets, four
+     * hours by default, without a request with a valid token. Each request with a valid token
+     * refreshes that idle deadline. Calling MegaApi::httpServerStart clears every authorised
+     * link. Call MegaApi::httpServerGetLocalLink again when a link has expired.
      * <p>
      * Calling this function again for a node whose link is still valid returns the same URL
      * and refreshes its idle deadline too. A new URL is issued only once the previous one has
@@ -10652,6 +10657,19 @@ public class MegaApiJava {
     @Nullable
     public String httpServerGetLocalLink(MegaNode node) {
         return megaApi.httpServerGetLocalLink(node);
+    }
+
+    /**
+     * Stops serving a node through the local HTTP server
+     * <p>
+     * Any local link previously generated for this node with MegaApi::httpServerGetLocalLink
+     * stops working, and the token it carries is revoked. Requests for that node are answered
+     * with a 403 error from this point on. Links generated for other nodes keep working.
+     *
+     * @param handle Handle of the node to stop serving
+     */
+    public void httpServerRemoveAllowedNode(long handle) {
+        megaApi.httpServerRemoveAllowedNode(handle);
     }
 
     /**
@@ -10733,6 +10751,50 @@ public class MegaApiJava {
      */
     public int httpServerGetMaxOutputSize() {
         return megaApi.httpServerGetMaxOutputSize();
+    }
+
+    /**
+     * Set how long a local link of the HTTP server stays valid while it is not used
+     * <p>
+     * A local link is released once it has gone this long without a request with a valid
+     * token, so the authorisations the server holds do not grow without bound. Every request
+     * with a valid token refreshes that deadline, so a link in use never expires. In
+     * HTTP_SERVER_ALLOW_ALL, where the token is not checked, a request refreshes the link whose
+     * live token it carries, and a request without one refreshes the links of the node it names.
+     * Releasing a link stops serving its node completely.
+     * <p>
+     * An application that mounts the server for a long time, a media mount that stays idle
+     * between uses, needs its links to outlive the idle period. Such an application sets
+     * MegaApiJava.LOCAL_LINK_TTL_NEVER here and revokes the links itself with
+     * MegaApi::httpServerRemoveAllowedNode when it is done with them.
+     * <p>
+     * Links already issued follow the new lifetime too, measured from when they were last
+     * used.
+     * <p>
+     * It is possible and effective to call this function before the server has been started,
+     * and the value stays active even if the server is stopped and started again. It does not
+     * survive the destruction of the MegaApi object.
+     *
+     * @param ttlSeconds Seconds a link may stay idle, MegaApiJava.LOCAL_LINK_TTL_NEVER for links
+     *                   that never expire, or MegaApiJava.LOCAL_LINK_TTL_DEFAULT for the lifetime
+     *                   the SDK picks. Any other negative value is taken as
+     *                   MegaApiJava.LOCAL_LINK_TTL_NEVER.
+     */
+    public void httpServerSetLinkTtl(int ttlSeconds) {
+        megaApi.httpServerSetLinkTtl(ttlSeconds);
+    }
+
+    /**
+     * Get how long a local link of the HTTP server stays valid while it is not used
+     * <p>
+     * See MegaApi::httpServerSetLinkTtl
+     *
+     * @return Seconds a link may stay idle, or MegaApiJava.LOCAL_LINK_TTL_NEVER when links never
+     * expire. The lifetime the SDK picks is returned as the number of seconds it stands for,
+     * never as MegaApiJava.LOCAL_LINK_TTL_DEFAULT.
+     */
+    public int httpServerGetLinkTtl() {
+        return megaApi.httpServerGetLinkTtl();
     }
 
     /**
