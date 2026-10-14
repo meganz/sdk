@@ -11,6 +11,78 @@
 namespace sdk_test
 {
 
+// The Char production of XML 1.0. Everything outside it is banned from a document in any
+// form, a numeric character reference included.
+static bool isLegalXmlCharacter(const unsigned long codePoint)
+{
+    return codePoint == 0x9 || codePoint == 0xA || codePoint == 0xD ||
+           (codePoint >= 0x20 && codePoint <= 0xD7FF) ||
+           (codePoint >= 0xE000 && codePoint <= 0xFFFD) ||
+           (codePoint >= 0x10000 && codePoint <= 0x10FFFF);
+}
+
+std::optional<std::string> findInvalidXmlReference(const std::string& xml)
+{
+    static const std::set<std::string> predefined{"amp", "lt", "gt", "quot", "apos"};
+
+    for (size_t pos = xml.find('&'); pos != std::string::npos; pos = xml.find('&', pos + 1))
+    {
+        const size_t end = xml.find(';', pos);
+        if (end == std::string::npos || end == pos + 1)
+        {
+            return "unterminated reference at offset " + std::to_string(pos);
+        }
+
+        const std::string name = xml.substr(pos + 1, end - pos - 1);
+        if (name.front() != '#')
+        {
+            if (!predefined.count(name))
+            {
+                return "&" + name + "; is not predefined in XML without a DTD";
+            }
+            continue;
+        }
+
+        // A numeric character reference. It can be decimal or hexadecimal. XML allows only a
+        // lower case 'x' for hexadecimal, so &#X2B; is not well formed.
+        const bool hexadecimal = name.size() > 1 && name[1] == 'x';
+        const std::string digits = name.substr(hexadecimal ? 2 : 1);
+        const auto isDigit = [hexadecimal](const char d)
+        {
+            return (d >= '0' && d <= '9') ||
+                   (hexadecimal && ((d >= 'a' && d <= 'f') || (d >= 'A' && d <= 'F')));
+        };
+
+        if (digits.empty() || !std::all_of(digits.begin(), digits.end(), isDigit))
+        {
+            return "&" + name + "; is not a well formed numeric character reference";
+        }
+
+        // Being well formed is not enough. XML says the character a reference points to
+        // must itself be one that XML allows, so &#1; is as fatal as an unknown entity.
+        const unsigned long base = hexadecimal ? 16u : 10u;
+        unsigned long codePoint = 0;
+        for (const char d: digits)
+        {
+            const unsigned long value = d <= '9' ?
+                                            static_cast<unsigned long>(d - '0') :
+                                            static_cast<unsigned long>((d | 0x20) - 'a' + 10);
+            codePoint = codePoint * base + value;
+            if (codePoint > 0x10FFFF)
+            {
+                break; // Already out of range, and going on would overflow.
+            }
+        }
+
+        if (!isLegalXmlCharacter(codePoint))
+        {
+            return "&" + name + "; points to a character that XML does not allow";
+        }
+    }
+
+    return std::nullopt;
+}
+
 static fs::path executableDir;
 
 fs::path getTestDataDir()

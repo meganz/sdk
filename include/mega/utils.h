@@ -453,8 +453,41 @@ extern m_time_t m_mktime_UTC(const struct tm *src);
 extern time_t stringToTimestamp(string stime, date_time_format_t format);
 
 std::string rfc1123_datetime(time_t time);
+
+/**
+ * @brief Percent encodes a value for use in a URL, byte by byte.
+ *
+ * Every byte outside the ASCII letters, the ASCII digits and the characters - _ . ~ / :
+ * is percent encoded, so a multibyte UTF-8 sequence becomes one escape per byte. The set
+ * is pure ASCII, so it does not change with the locale or with the sign of char.
+ *
+ * The characters / and : are kept as they are. This escapes a whole URL and not a single
+ * path segment.
+ */
 std::string webdavurlescape(const std::string& value);
+
+/**
+ * @brief Escapes one byte of a node name for the WebDAV PROPFIND response and for the HTTP
+ * directory listing.
+ *
+ * The result must be valid both in XML without a DTD and in HTML. Only the five XML
+ * predefined entities, which are \&amp; \&lt; \&gt; \&quot; and \&apos;, and numeric
+ * character references may ever be emitted. Do not add a named reference like \&percnt;
+ * or the invalid \&add;. XML does not predefine them, so a client drops the whole PROPFIND
+ * response and not only the name that carries them.
+ *
+ * XML cannot hold a C0 control other than tab, LF and CR in any form. Such a byte is
+ * replaced by U+FFFD instead of being escaped. This is the only case where the escaped name
+ * no longer means the original byte. The href from webdavurlescape() still keeps it.
+ *
+ * A byte that needs no escaping is returned as it is. This includes every byte of a
+ * multibyte UTF-8 sequence, so the output does not depend on the sign of char.
+ */
 std::string escapewebdavchar(const char c);
+
+/**
+ * @brief Applies escapewebdavchar() to every byte of a node name.
+ */
 std::string webdavnameescape(const std::string& value);
 
 /**
