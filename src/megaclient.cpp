@@ -7300,11 +7300,8 @@ bool MegaClient::sc_shares(JSON& json)
     handle p = UNDEF;
     handle ou = UNDEF;
     bool upgrade_pending_to_full = false;
-    const char* sk = NULL;
-    const char* ok = NULL;
     bool okremoved = false;
     byte ha[SymmCipher::BLOCKSIZE];
-    byte sharekey[SymmCipher::BLOCKSIZE];
     int have_ha = 0;
     accesslevel_t r = ACCESS_UNKNOWN;
     m_time_t ts = 0;
@@ -7338,10 +7335,6 @@ bool MegaClient::sc_shares(JSON& json)
                 ou = json.gethandle(USERHANDLE);
                 break;
 
-            case makeNameid("ok"): // owner key
-                ok = json.getvalue();
-                break;
-
             case makeNameid("okd"):
                 okremoved = (json.getint() == 1); // owner key removed
                 break;
@@ -7356,10 +7349,6 @@ bool MegaClient::sc_shares(JSON& json)
 
             case makeNameid("ts"): // share timestamp
                 ts = json.getint();
-                break;
-
-            case makeNameid("k"): // share key
-                sk = json.getvalue();
                 break;
 
             case EOO:
@@ -7383,14 +7372,7 @@ bool MegaClient::sc_shares(JSON& json)
                     return false;
                 }
 
-                // am I the owner of the share? use ok, otherwise k.
-                if (ok && oh == me)
-                {
-                    sk = ok;
-                }
-
-                if (!sk ||
-                    mKeyManager.generation()) // Same logic as below but without using the key
+                if (mKeyManager.generation()) // Same logic as below but without using the key
                 {
                     if (!(!ISUNDEF(oh) && (!ISUNDEF(uh) || !ISUNDEF(p))))
                     {
@@ -7469,47 +7451,6 @@ bool MegaClient::sc_shares(JSON& json)
                                                      okremoved));
 
                     return r == ACCESS_UNKNOWN;
-                }
-
-                if (sk)
-                {
-                    if (!decryptkey(sk, sharekey, sizeof sharekey, &key, 1, h))
-                    {
-                        return false;
-                    }
-
-                    if (ISUNDEF(oh) && ISUNDEF(uh))
-                    {
-                        // share key update on inbound share
-                        newshares.push_back(new NewShare(h, 0, UNDEF, ACCESS_UNKNOWN, 0, sharekey));
-                        return true;
-                    }
-
-                    if (!ISUNDEF(oh) && (!ISUNDEF(uh) || !ISUNDEF(p)))
-                    {
-                        if (!outbound && statecurrent && !loggedIntoFolder())
-                        {
-                            User* u = finduser(oh);
-                            // only new shares should be notified (skip permissions changes)
-                            bool newShare = u && u->sharing.find(h) == u->sharing.end();
-                            if (newShare)
-                            {
-                                useralerts.add(new UserAlert::NewShare(h, oh, u->email, ts, useralerts.nextId()));
-                                useralerts.ignoreNextSharedNodesUnder(h);  // no need to alert on nodes already in the new share, which are delivered next
-                            }
-                        }
-
-                        // new share - can be inbound or outbound
-                        newshares.push_back(new NewShare(h, outbound,
-                                                         outbound ? uh : oh,
-                                                         r, ts, sharekey,
-                                                         have_ha ? ha : NULL,
-                                                         p, upgrade_pending_to_full));
-
-                        //Returns false because as this is a new share, the node
-                        //could not have been received yet
-                        return false;
-                    }
                 }
 
                 return false;
