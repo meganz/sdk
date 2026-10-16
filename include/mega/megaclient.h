@@ -2875,8 +2875,6 @@ public:
     void postReadNodes(bool notify, NodeManager::MissingParentNodes& missingParentNodes);
 #endif
 
-    void readok(JSON*);
-    void readokelement(JSON*);
     void readoutshares(JSON*);
     void readoutshareelement(JSON*);
 

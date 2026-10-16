@@ -2123,7 +2123,7 @@ CommandSetShare::CommandSetShare(MegaClient* client, std::shared_ptr<Node> n, Us
 
     if (a != ACCESS_UNKNOWN)
     {
-        // TODO: dummy key/handleauth - FIXME: remove when the server allows it
+        // TODO: dummy owner key/handle auth ("ok"/"ha") - FIXME: remove when the server allows it
         memset(key, 0, sizeof key);
         memset(auth, 0, sizeof auth);
         arg("ok", key, sizeof key);
@@ -7743,11 +7743,6 @@ bool CommandFetchNodes::procresult(Result r, JSON& json)
                     client->app->fetchnodes_result(API_EINTERNAL);
                     return false;
                 }
-                break;
-
-            case makeNameid("ok0"):
-                // outgoing sharekeys
-                client->readok(&json);
                 break;
 
             case makeNameid("s"):

@@ -1324,8 +1324,7 @@ bool Node::applykey()
         // This can happen due to a race condition between the creation / destruction of shares
         // the retrieval keys using "pk" and the update of the "^!keys" attribute.
         // If a folder is shared / unshared / shared, it's possible to reach this code with the old
-        // share key, that could be in "mNewKeyRepository" (not in n->sharekey because
-        // Node::testShareKey is used to prevent it).
+        // share key (not in n->sharekey because Node::testShareKey is used to prevent it).
     }
 
     return applied;

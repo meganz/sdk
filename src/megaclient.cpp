@@ -673,8 +673,8 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
             else
             {
                 LOG_debug << "Merging share without peer information.";
-                // Outgoing shares received during fetchnodes are merged in two steps:
-                // 1. From readok(), a NewShare is created with the 'sharekey'
+                // Outgoing shares are merged in two steps:
+                // 1. From ^!keys (KeyManager::loadShareKeys), a NewShare is created with the key
                 // 2. From readoutshares(), a NewShare is created with the 'peer' information
             }
         }
@@ -7270,10 +7270,9 @@ handle MegaClient::sc_newnodes(JSON& json)
     }
 }
 
-// share requests come in the following flavours:
-// - n/k (set share key) (always symmetric)
+// share requests come in the following flavours (share keys come only from ^!keys):
 // - n/o/u[/okd] (share deletion)
-// - n/o/u/k/r/ts[/ok][/ha] (share addition) (k can be asymmetric)
+// - n/o/u/r/ts (share addition)
 // returns 0 in case of a share addition or error, 1 otherwise
 bool MegaClient::sc_shares(JSON& json)
 {
@@ -11299,49 +11298,6 @@ void MegaClient::setkey(SymmCipher* c, const char* newKeyB64)
     {
         key.ecb_decrypt(newkey);
         c->setkey(newkey);
-    }
-}
-
-// read outbound share keys
-void MegaClient::readok(JSON* j)
-{
-    if (j->enterarray())
-    {
-        while (j->enterobject())
-        {
-            readokelement(j);
-        }
-
-        j->leavearray();
-    }
-}
-
-void MegaClient::readokelement(JSON* j)
-{
-    handle h = UNDEF;
-
-    for (;;)
-    {
-        switch (j->getnameid())
-        {
-            case makeNameid("h"):
-                h = j->gethandle();
-                break;
-
-            case EOO:
-                if (ISUNDEF(h))
-                {
-                    LOG_warn << "Missing outgoing share handle in ok element";
-                    return;
-                }
-                return;
-
-            default:
-                if (!j->storeobject())
-                {
-                    return;
-                }
-        }
     }
 }
 
