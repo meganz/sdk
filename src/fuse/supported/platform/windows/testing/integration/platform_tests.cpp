@@ -18,6 +18,12 @@
 #include <mega/fuse/platform/testing/wrappers.h>
 #include <mega/fuse/platform/utility.h>
 
+#include <aclapi.h>
+#include <cstdlib>
+#include <ios>
+#include <sstream>
+#include <string>
+
 namespace mega
 {
 namespace fuse
@@ -45,6 +51,238 @@ union FileInfo
     BY_HANDLE_FILE_INFORMATION mByHandle;
     WIN32_FILE_ATTRIBUTE_DATA mByPath;
 }; // FileInfo
+
+// The rights a read-only inode grants the user, and nobody else.
+constexpr ACCESS_MASK READ_ONLY_RIGHTS = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+// Passed as rights where the mask follows the mount's mode rather than anything
+// about the object under test, leaving only the "nobody but the user" property
+// to check.
+constexpr ACCESS_MASK ANY_RIGHTS = 0;
+
+// Describes descriptor in a form that's useful when an expectation below fails.
+static std::string describe(const SecurityDescriptor& descriptor,
+                            const SecurityIdentifier& identifier,
+                            ACCESS_MASK rights)
+{
+    std::ostringstream ostream;
+
+    ostream << "descriptor " << toString(descriptor) << ", expected " << toString(identifier);
+
+    if (rights == ANY_RIGHTS)
+        ostream << " to be the only trustee";
+    else
+        ostream << " to be granted " << std::hex << std::showbase << rights;
+
+    return ostream.str();
+}
+
+// Succeeds if the descriptor is owned by identifier and its DACL is protected
+// from inheritance and grants rights, and only rights, to identifier alone.
+static ::testing::AssertionResult grantsAccessOnlyTo(const SecurityDescriptor& descriptor,
+                                                     const SecurityIdentifier& identifier,
+                                                     ACCESS_MASK rights)
+{
+    auto context = describe(descriptor, identifier, rights);
+
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+
+    if (!GetSecurityDescriptorControl(descriptor.get(), &control, &revision))
+        return ::testing::AssertionFailure() << "couldn't retrieve control flags: " << context;
+
+    // An unprotected DACL can be widened again by an inherited ACE.
+    if (!(control & SE_DACL_PROTECTED))
+        return ::testing::AssertionFailure() << "DACL isn't protected: " << context;
+
+    BOOL defaulted = FALSE;
+    PSID owner = nullptr;
+
+    if (!GetSecurityDescriptorOwner(descriptor.get(), &owner, &defaulted))
+        return ::testing::AssertionFailure() << "couldn't retrieve owner: " << context;
+
+    // Any other owner could rewrite the DACL at will.
+    if (!owner || !EqualSid(owner, identifier.get()))
+        return ::testing::AssertionFailure() << "owner isn't the user: " << context;
+
+    BOOL present = FALSE;
+    PACL dacl = nullptr;
+
+    if (!GetSecurityDescriptorDacl(descriptor.get(), &present, &dacl, &defaulted))
+        return ::testing::AssertionFailure() << "couldn't retrieve DACL: " << context;
+
+    // A missing or NULL DACL grants everyone full access.
+    if (!present || !dacl)
+        return ::testing::AssertionFailure() << "DACL is absent or NULL: " << context;
+
+    ACL_SIZE_INFORMATION info{};
+
+    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation))
+        return ::testing::AssertionFailure() << "couldn't retrieve ACL information: " << context;
+
+    // An empty DACL grants no one access.
+    if (!info.AceCount)
+        return ::testing::AssertionFailure() << "DACL is empty: " << context;
+
+    ACCESS_MASK granted = 0;
+
+    for (DWORD index = 0; index < info.AceCount; ++index)
+    {
+        LPVOID ace = nullptr;
+
+        if (!GetAce(dacl, index, &ace))
+            return ::testing::AssertionFailure()
+                   << "couldn't retrieve ACE " << index << ": " << context;
+
+        // Only access-allowed ACEs naming identifier are acceptable.
+        if (static_cast<ACE_HEADER*>(ace)->AceType != ACCESS_ALLOWED_ACE_TYPE)
+            return ::testing::AssertionFailure()
+                   << "ACE " << index << " isn't an access-allowed ACE: " << context;
+
+        if (!EqualSid(&static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart, identifier.get()))
+            return ::testing::AssertionFailure()
+                   << "ACE " << index << " names another trustee: " << context;
+
+        granted |= static_cast<ACCESS_ALLOWED_ACE*>(ace)->Mask;
+    }
+
+    // A DACL granting the user nothing would make the mount unusable.
+    if (!granted)
+        return ::testing::AssertionFailure() << "DACL grants nothing: " << context;
+
+    // And where the caller knows the mask, it must match exactly.
+    if (rights != ANY_RIGHTS && granted != rights)
+        return ::testing::AssertionFailure()
+               << "DACL grants " << std::hex << std::showbase << granted << ": " << context;
+
+    return ::testing::AssertionSuccess();
+}
+
+// Verifies that the security descriptor reported for path matches expected and
+// that it grants rights to user and to no other trustee.
+static void checkFileSecurity(const common::testing::Path& path,
+                              const std::string& expected,
+                              const SecurityIdentifier& user,
+                              ACCESS_MASK rights)
+{
+    SCOPED_TRACE(path.string());
+
+    auto computed = GetFileSecurityP(path);
+    EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
+    ASSERT_TRUE(computed);
+    EXPECT_EQ(toString(computed), expected);
+    EXPECT_TRUE(grantsAccessOnlyTo(computed, user, rights));
+}
+
+// Returns path's own security descriptor, without following the reparse point
+// that makes a directory a mount point.
+static SecurityDescriptor getMountPointSecurity(const common::testing::Path& path)
+{
+    auto handle = CreateFileP(path,
+                              READ_CONTROL,
+                              FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr,
+                              OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                              Handle<>());
+
+    if (!handle)
+        return SecurityDescriptor();
+
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+
+    auto result = GetSecurityInfo(handle.get(),
+                                  SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                      OWNER_SECURITY_INFORMATION,
+                                  nullptr,
+                                  nullptr,
+                                  nullptr,
+                                  nullptr,
+                                  &descriptor);
+
+    if (result != ERROR_SUCCESS)
+        return SecurityDescriptor();
+
+    return SecurityDescriptor(platform::LocalPtr<void>(descriptor));
+}
+
+// Returns an impersonation token that stands in for another, unprivileged,
+// local account: it keeps this process's groups (Everyone, Users,
+// Authenticated Users, the logon SID) but the user's own SID is deny-only, and
+// every privilege but bypass traverse checking is removed. So the token can
+// still reach the mount's paths, and would be let in by any ACE naming one of
+// those groups, but never by an ACE naming the user.
+static Handle<> otherUserToken()
+{
+    HANDLE process = nullptr;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &process))
+        return Handle<>();
+
+    Handle<> process_(process);
+
+    auto user = SecurityIdentifier::user();
+
+    // Administrators needn't be disabled: the tests aren't run elevated, so UAC
+    // has already made it deny-only.
+    SID_AND_ATTRIBUTES disabled[] = {{user.get(), 0}};
+
+    HANDLE restricted = nullptr;
+
+    if (!CreateRestrictedToken(process,
+                               DISABLE_MAX_PRIVILEGE,
+                               ARRAYSIZE(disabled),
+                               disabled,
+                               0,
+                               nullptr,
+                               0,
+                               nullptr,
+                               &restricted))
+        return Handle<>();
+
+    Handle<> restricted_(restricted);
+
+    HANDLE impersonation = nullptr;
+
+    if (!DuplicateToken(restricted, SecurityImpersonation, &impersonation))
+        return Handle<>();
+
+    return Handle<>(impersonation);
+}
+
+// Tries to open path with the desired access and returns the resulting error.
+static DWORD tryOpen(const common::testing::Path& path, DWORD desired)
+{
+    auto handle = CreateFileP(path,
+                              desired,
+                              FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr,
+                              OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS,
+                              Handle<>());
+
+    if (!handle)
+        return static_cast<DWORD>(GetLastError());
+
+    return ERROR_SUCCESS;
+}
+
+// Tries to open path with the desired access while impersonating token and
+// returns the resulting error.
+static DWORD tryOpenAs(const Handle<>& token, const common::testing::Path& path, DWORD desired)
+{
+    if (!SetThreadToken(nullptr, token.get()))
+        return static_cast<DWORD>(GetLastError());
+
+    auto result = tryOpen(path, desired);
+
+    // Never leave the test thread running as someone else.
+    if (!RevertToSelf())
+        std::abort();
+
+    return result;
+}
 
 TEST_P(FUSEPlatformTests, create_directory_fails_when_below_file)
 {
@@ -373,25 +611,75 @@ TEST_P(FUSEPlatformTests, get_file_security_fails_when_unknown)
 
 TEST_P(FUSEPlatformTests, get_file_security_succeeds)
 {
+    // Mounted content is the user's decrypted cloud data so every DACL must
+    // name the user and no other trustee. The expected rights are spelled out
+    // here rather than taken from the descriptors under test: comparing those
+    // against themselves wouldn't notice a builder that started handing out
+    // access to someone else.
+    auto user = SecurityIdentifier::user();
+    ASSERT_TRUE(user);
+
     auto expected = toString(platform::readOnlySecurityDescriptor());
 
-    auto computed = GetFileSecurityP(MountPathR() / "sd0");
-    EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
-    EXPECT_EQ(toString(computed), expected);
-
-    computed = GetFileSecurityP(MountPathR() / "sf0");
-    EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
-    EXPECT_EQ(toString(computed), expected);
+    checkFileSecurity(MountPathR() / "sd0", expected, user, READ_ONLY_RIGHTS);
+    checkFileSecurity(MountPathR() / "sf0", expected, user, READ_ONLY_RIGHTS);
 
     expected = toString(platform::readWriteSecurityDescriptor());
 
-    computed = GetFileSecurityP(MountPathW() / "sd0");
-    EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
-    EXPECT_EQ(toString(computed), expected);
+    checkFileSecurity(MountPathW() / "sd0", expected, user, FILE_ALL_ACCESS);
+    checkFileSecurity(MountPathW() / "sf0", expected, user, FILE_ALL_ACCESS);
+}
 
-    computed = GetFileSecurityP(MountPathW() / "sf0");
-    EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
-    EXPECT_EQ(toString(computed), expected);
+TEST_P(FUSEPlatformTests, get_mount_point_security_grants_access_only_to_user)
+{
+    // The mount point and the volume root are handed the same descriptors as
+    // the inodes below them. Leaving either traversable would expose the mount
+    // to every local account regardless of how the files themselves are
+    // scoped, and neither is covered by get_file_security_succeeds.
+    //
+    // Both are selected by Mount::writable(), not by the permissions of what
+    // they expose, and MountPathR() isn't read-only at the mount level in every
+    // suite: under the shared parameters it is deliberately a read-write mount
+    // of a read-only share. So the mask isn't a property of the path here, and
+    // only the trustee is worth pinning; get_file_security_succeeds covers the
+    // masks on the inodes below.
+    auto user = SecurityIdentifier::user();
+    ASSERT_TRUE(user);
+
+    // The mount points themselves, as WinFSP created them on the local
+    // filesystem.
+    {
+        SCOPED_TRACE("read-only mount point");
+
+        auto computed = getMountPointSecurity(MountPathR());
+        ASSERT_TRUE(computed);
+        EXPECT_TRUE(grantsAccessOnlyTo(computed, user, ANY_RIGHTS));
+    }
+
+    {
+        SCOPED_TRACE("read-write mount point");
+
+        auto computed = getMountPointSecurity(MountPathW());
+        ASSERT_TRUE(computed);
+        EXPECT_TRUE(grantsAccessOnlyTo(computed, user, FILE_ALL_ACCESS));
+    }
+
+    // And the volume roots, reached by following those mount points.
+    {
+        SCOPED_TRACE("read-only volume root");
+
+        auto computed = GetFileSecurityP(MountPathR());
+        ASSERT_TRUE(computed);
+        EXPECT_TRUE(grantsAccessOnlyTo(computed, user, ANY_RIGHTS));
+    }
+
+    {
+        SCOPED_TRACE("read-write volume root");
+
+        auto computed = GetFileSecurityP(MountPathW());
+        ASSERT_TRUE(computed);
+        EXPECT_TRUE(grantsAccessOnlyTo(computed, user, FILE_ALL_ACCESS));
+    }
 }
 
 TEST_P(FUSEPlatformTests, get_volume_information_succeeds)
@@ -885,6 +1173,43 @@ TEST_P(FUSEPlatformTests, open_file_truncate_succeeds)
 
     ASSERT_EQ(info.errorOr(API_OK), API_OK);
     ASSERT_EQ(info->mSize, 0);
+}
+
+TEST_P(FUSEPlatformTests, other_user_is_denied_access)
+{
+    // The descriptor tests above check what the DACLs say. This checks what
+    // WinFSP does with them: another local account must not be able to open
+    // anything in the mount, while the user still can.
+    auto token = otherUserToken();
+    ASSERT_TRUE(token) << "couldn't create token: " << GetLastError();
+
+    struct Case
+    {
+        common::testing::Path mPath;
+        DWORD mDesired;
+    }; // Case
+
+    const Case cases[] = {
+        {MountPathR(), FILE_LIST_DIRECTORY},
+        {MountPathR() / "sd0", FILE_LIST_DIRECTORY},
+        {MountPathR() / "sf0", FILE_READ_DATA},
+        {MountPathW(), FILE_LIST_DIRECTORY},
+        {MountPathW() / "sd0", FILE_LIST_DIRECTORY},
+        {MountPathW() / "sf0", FILE_READ_DATA},
+        {MountPathW() / "sf0", FILE_WRITE_DATA},
+    };
+
+    for (const auto& c: cases)
+    {
+        SCOPED_TRACE(c.mPath.string());
+
+        // The user can open the path.
+        EXPECT_EQ(tryOpen(c.mPath, c.mDesired), static_cast<DWORD>(ERROR_SUCCESS));
+
+        // Anyone else is turned away by the path's own DACL, rather than
+        // failing to find it.
+        EXPECT_EQ(tryOpenAs(token, c.mPath, c.mDesired), static_cast<DWORD>(ERROR_ACCESS_DENIED));
+    }
 }
 
 TEST_P(FUSEPlatformTests, read_directory_changes_succeeds)
