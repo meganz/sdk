@@ -1248,6 +1248,19 @@ bool Node::applykey()
                         continue;
                     }
                 }
+                else // no ^!keys (e.g. logged into a folder link): check at the root node of share
+                {
+                    // Skip subkeys of shares we have no key for. Needed for folder links, where
+                    // the API sends the subkeys of every share containing the node, and only the
+                    // one for the link root (h == me) can be decrypted with the folder key.
+                    shared_ptr<Node> n;
+                    if (!(n = client->nodebyhandle(h)) || !n->sharekey)
+                    {
+                        continue;
+                    }
+
+                    sc = n->sharekey.get();
+                }
 
                 // this key will be rewritten when the node leaves the outbound share
                 foreignkey = true;
