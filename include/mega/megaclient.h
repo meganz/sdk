@@ -2465,12 +2465,6 @@ public:
     // incoming shares to be attached to a corresponding node
     newshare_list newshares;
 
-    // maps the handle of the root of shares with their corresponding share key
-    // out-shares: populated from 'ok0' element from `f` command
-    // in-shares: populated from readnodes() for `f` command
-    // map is cleared upon call to mergenewshares(), and used only temporary during `f` command.
-    std::map<NodeHandle, std::vector<byte>> mNewKeyRepository;
-
     // current request tag
     int reqtag;
 
@@ -2905,8 +2899,6 @@ public:
 
     void setkey(SymmCipher*, const char*);
     bool decryptkey(const char*, byte*, int, SymmCipher*, int, handle);
-
-    void handleauth(handle, byte*);
 
     // Entrance for server-client channel processing
     void handleScChannel();

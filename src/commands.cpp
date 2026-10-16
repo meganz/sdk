@@ -7499,17 +7499,12 @@ CommandFetchNodes::CommandFetchNodes(MegaClient* client,
     // End of node versions array
     mFilters.emplace("{[f2", f.first->second);
 
-    // Legacy keys (one by one)
-    mFilters.emplace("{[ok0{", [client](JSON *json)
-    {
-        if (!json->enterobject())
-        {
-            return JSONSplitter::CallbackResult::FAILED;
-        }
-
-        client->readokelement(json);
-        return JSONSplitter::ResultFromBool(json->leaveobject());
-    });
+    // skip legacy keys
+    mFilters.emplace("{[ok0{",
+                     [](JSON* json)
+                     {
+                         return JSONSplitter::ResultFromBool(json->storeobject());
+                     });
 
     // Outgoing shares (one by one)
     f = mFilters.emplace("{[s{", [client](JSON *json)

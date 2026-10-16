@@ -1248,24 +1248,6 @@ bool Node::applykey()
                         continue;
                     }
                 }
-                else // check at new keys repository and, if not found, at the root node of share
-                {
-                    auto it = client->mNewKeyRepository.find(NodeHandle().set6byte(h));
-                    if (it == client->mNewKeyRepository.end())
-                    {
-                        shared_ptr<Node> n;
-                        if (!(n = client->nodebyhandle(h)) || !n->sharekey)
-                        {
-                            continue;
-                        }
-
-                        sc = n->sharekey.get();
-                    }
-                    else
-                    {
-                        sc = client->getRecycledTemporaryNodeCipher(it->second.data());
-                    }
-                }
 
                 // this key will be rewritten when the node leaves the outbound share
                 foreignkey = true;

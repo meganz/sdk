@@ -457,35 +457,18 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
     // n was no shared or it was shared but sharekey has changed
     if (s->have_key && (!n->sharekey || memcmp(s->key, n->sharekey->key, SymmCipher::KEYLENGTH)))
     {
-        // setting an outbound sharekey requires node authentication
+        // setting an outbound sharekey requires the node to be ours
         // unless coming from a trusted source (the local cache)
         bool auth = true;
 
-        if (s->outgoing > 0)
+        if (s->outgoing > 0 && !checkaccess(n.get(), OWNERPRELOGIN))
         {
-            // Once secure=true, the "ha" for shares are ignored or set to 0, so
-            // comparing against "ha" values is not needed.
-            if (!checkaccess(n.get(), OWNERPRELOGIN))
-            {
-                LOG_warn << "Attempt to create dislocated outbound share foiled: " << toNodeHandle(s->h);
-                auth = false;
-            }
-            else if (!mKeyManager.generation())
-            {
-                byte buf[SymmCipher::KEYLENGTH];
-
-                handleauth(s->h, buf);
-
-                if (memcmp(buf, s->auth, sizeof buf))
-                {
-                    LOG_warn << "Attempt to create forged outbound share foiled: " << toNodeHandle(s->h);
-                    auth = false;
-                }
-            }
+            LOG_warn << "Attempt to create dislocated outbound share foiled: "
+                     << toNodeHandle(s->h);
+            auth = false;
         }
 
-        // if authentication token is received...
-        // and the sharekey can decrypt encrypted node's attributes (if still encrypted)...
+        // if the sharekey can decrypt encrypted node's attributes (if still encrypted)...
         if (auth && n->testShareKey(s->key))
         {
             std::string newShareKey((const char *)s->key, SymmCipher::KEYLENGTH);
@@ -5756,7 +5739,7 @@ void MegaClient::sc_procEoo(std::unique_lock<recursive_mutex>& nodeTreeIsChangin
               << " finished.  More to follow: " << insca_notlast;
     mergenewshares(1);
     applykeys();
-    mNewKeyRepository.clear();
+
     // with actionpacket spoonfeeding, just finishing a batch does not mean we
     // are up to date yet - keep going while "ir":1
     if (!statecurrent && !insca_notlast)
@@ -7366,7 +7349,7 @@ bool MegaClient::sc_shares(JSON& json)
                     return false;
                 }
 
-                if (mKeyManager.generation()) // Same logic as below but without using the key
+                if (mKeyManager.generation())
                 {
                     if (!(!ISUNDEF(oh) && (!ISUNDEF(uh) || !ISUNDEF(p))))
                     {
@@ -7438,9 +7421,13 @@ bool MegaClient::sc_shares(JSON& json)
                         }
                     }
 
-                    newshares.push_back(new NewShare(h, outbound,
+                    newshares.push_back(new NewShare(h,
+                                                     outbound,
                                                      outbound ? uh : oh,
-                                                     r, ts, NULL, NULL, p,
+                                                     r,
+                                                     ts,
+                                                     NULL,
+                                                     p,
                                                      upgrade_pending_to_full,
                                                      okremoved));
 
@@ -9687,14 +9674,6 @@ std::shared_ptr<Node> MegaClient::sc_deltree(JSON& json, bool& moveOperation)
     }
 }
 
-// generate handle authentication token
-void MegaClient::handleauth(handle h, byte* auth)
-{
-    Base64::btoa((byte*)&h, NODEHANDLE, (char*)auth);
-    memcpy(auth + sizeof h, auth, sizeof h);
-    key.ecb_encrypt(auth);
-}
-
 // make attribute string; add magic number prefix
 void MegaClient::makeattr(SymmCipher* key, string* attrstring, const char* json, int l)
 {
@@ -11142,8 +11121,6 @@ int MegaClient::readnode(JSON* j,
             }
             else
             {
-                vector<byte> buf(SymmCipher::KEYLENGTH);
-
                 if (!ISUNDEF(su))
                 {
                     if (t != FOLDERNODE)
@@ -11436,7 +11413,7 @@ void MegaClient::readoutshareelement(JSON* j)
                     return;
                 }
 
-                newshares.push_back(new NewShare(h, 1, uh, r, ts, NULL, NULL, p));
+                newshares.push_back(new NewShare(h, 1, uh, r, ts, NULL, p));
                 return;
 
             default:
@@ -17773,7 +17750,6 @@ void MegaClient::purgenodesusersabortsc(bool keepOwnUser)
     }
 
     newshares.clear();
-    mNewKeyRepository.clear();
     usernotify.clear();
     pcrnotify.clear();
     useralerts.clear();
