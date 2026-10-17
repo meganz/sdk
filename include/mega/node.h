@@ -91,6 +91,9 @@ struct MEGA_API NewNode : public NodeCore
     newnodesource_t source = NEW_NODE;
 
     NodeHandle ovhandle;
+    // The node a sync upload displaced with versioning off. The sync moves it to the sync debris
+    // itself, so no 'ov' is sent for it. Set when the command completes, never sent to the API.
+    NodeHandle mSyncDisplacedHandle;
     UploadHandle uploadhandle;
     UploadToken uploadtoken;
 

@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 #include <tuple>
 
 namespace mega
@@ -292,6 +293,7 @@ NormalisedPinnedItems
 {
     NormalisedPinnedItems result;
     result.items.reserve(items.size());
+    std::set<NodeHandle> kept;
 
     for (PinnedItem& item: items)
     {
@@ -302,13 +304,7 @@ NormalisedPinnedItems
             result.changed = true;
         }
 
-        const bool taken = std::any_of(result.items.begin(),
-                                       result.items.end(),
-                                       [&item](const PinnedItem& kept)
-                                       {
-                                           return kept.handle == item.handle;
-                                       });
-        if (taken)
+        if (!kept.insert(item.handle).second)
         {
             LOG_warn << "Dropping a repeated pinned-items record for " << toNodeHandle(item.handle);
             result.changed = true;

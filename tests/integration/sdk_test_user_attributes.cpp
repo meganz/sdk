@@ -1943,14 +1943,14 @@ TEST_F(SdkTestUserAttribute, PinnedItemsReadWaitsForTheValue)
 
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
     // Fail the refetch that losing the write issues, so that the attribute is still expired when
-    // the read below runs. The predicate is switched off rather than the injector destroyed: it
-    // runs on the thread that posts requests, and tearing it down from here would race with it.
-    std::atomic_bool blockRefetch{true};
+    // the read below runs. The predicate is switched off once that has happened, so that the reads
+    // after it go through.
+    const auto blockRefetch = std::make_shared<std::atomic_bool>(true);
     const sdk_test::ScopedApiErrorInjector refetchFails{
         API_EACCESS,
-        [&blockRefetch](const std::string& command)
+        [blockRefetch](const std::string& command)
         {
-            return blockRefetch.load() && sdk_test::commandStringArg(command, "a") == "uga" &&
+            return blockRefetch->load() && sdk_test::commandStringArg(command, "a") == "uga" &&
                    sdk_test::commandStringArg(command, "ua") == "*!pin";
         }};
 #endif
@@ -1968,7 +1968,7 @@ TEST_F(SdkTestUserAttribute, PinnedItemsReadWaitsForTheValue)
         },
         maxTimeout * 1000))
         << "the refetch that losing the write issues was never sent";
-    blockRefetch = false;
+    *blockRefetch = false;
 #endif
 
     // The read must return the list that won, and must never report that there is none.
@@ -2240,10 +2240,10 @@ TEST_F(SdkTestUserAttribute, PinnedItemsOverwriteWhileTheValueIsUnknown)
     // Fail only the refetch that the other session's write triggers here, so the attribute is
     // still expired when the overwrite below asks whether the file is pinned. Every later read
     // goes through, which is what lets the repair this test is about complete.
-    std::atomic_int refetchesToFail{1};
+    const auto refetchesToFail = std::make_shared<std::atomic_int>(1);
     const sdk_test::ScopedApiErrorInjector firstRefetchFails{
         API_EACCESS,
-        [&refetchesToFail](const std::string& command)
+        [refetchesToFail](const std::string& command)
         {
             if (sdk_test::commandStringArg(command, "a") != "uga" ||
                 sdk_test::commandStringArg(command, "ua") != "*!pin")
@@ -2251,7 +2251,7 @@ TEST_F(SdkTestUserAttribute, PinnedItemsOverwriteWhileTheValueIsUnknown)
                 return false;
             }
             int remaining = 1;
-            return refetchesToFail.compare_exchange_strong(remaining, 0);
+            return refetchesToFail->compare_exchange_strong(remaining, 0);
         }};
 #endif
 
@@ -2353,6 +2353,266 @@ TEST_F(SdkTestUserAttribute, PinnedItemsOverwriteWhileTheValueIsUnknown)
     EXPECT_TRUE(item->isAccessible()) << "the pin must survive an overwrite that keeps no version";
     EXPECT_THAT(pinnedItemHandles(*items), testing::UnorderedElementsAre(replacement, byOther))
         << "the value the repair wrote must also hold what the other session pinned";
+}
+
+/**
+ * @brief SdkTestUserAttribute.PinnedItemsInAnIncomingShare
+ *
+ * A record outlives the incoming share its node lives in. Revoking the share removes the node from
+ * the sharee's account, so the item is reported as inaccessible and without a node. Sharing the
+ * folder again brings the node back with the same handle, and the item is accessible again.
+ * Read-only is the lowest access a share grants, and it is enough for an item to be accessible;
+ * removing read access revokes the share.
+ */
+TEST_F(SdkTestUserAttribute, PinnedItemsInAnIncomingShare)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(2));
+
+    MegaApi* const sharer = megaApi[0].get();
+    MegaApi* const sharee = megaApi[1].get();
+
+    ASSERT_EQ(clearPinnedItems(sharee), API_OK) << "Failed to clear the pinned items to begin with";
+    const auto cleanup = makeScopedDestructor(
+        [sharee]()
+        {
+            clearPinnedItems(sharee);
+        });
+
+    ASSERT_NO_FATAL_FAILURE(inviteTestAccount(0, 1, "pinned items in an incoming share"));
+
+    const std::unique_ptr<MegaNode> cloud{sharer->getRootNode()};
+    ASSERT_THAT(cloud, testing::NotNull());
+    const MegaHandle sharedHandle = createFolder(0, "pinned_inshare_test", cloud.get());
+    ASSERT_NE(sharedHandle, UNDEF);
+    const auto removeFolder = makeScopedDestructor(
+        [this, sharer, sharedHandle]()
+        {
+            doDeleteNode(0, std::unique_ptr<MegaNode>{sharer->getNodeByHandle(sharedHandle)}.get());
+        });
+    const std::unique_ptr<MegaNode> shared{sharer->getNodeByHandle(sharedHandle)};
+    ASSERT_THAT(shared, testing::NotNull());
+    const MegaHandle pinned = createFolder(0, "pinned_inshare_child", shared.get());
+    ASSERT_NE(pinned, UNDEF);
+
+    const auto share = [this, &shared](int access)
+    {
+        shareFolder(shared.get(), mApi[1].email.c_str(), access);
+    };
+
+    // The sharee can use the node once it holds its key, not merely once it has the node.
+    const auto waitForShare = [sharee, sharedHandle, pinned](int access)
+    {
+        return WaitFor(
+            [sharee, sharedHandle, pinned, access]()
+            {
+                const std::unique_ptr<MegaShareList> shares{sharee->getInSharesList()};
+                for (int i = 0; shares && i < shares->size(); ++i)
+                {
+                    if (shares->get(i)->getNodeHandle() == sharedHandle)
+                    {
+                        const std::unique_ptr<MegaNode> node{sharee->getNodeByHandle(pinned)};
+                        return shares->get(i)->getAccess() == access && node &&
+                               node->isNodeKeyDecrypted();
+                    }
+                }
+                return false;
+            },
+            maxTimeout * 1000);
+    };
+
+    const auto waitForRevocation = [sharee, pinned]()
+    {
+        return WaitFor(
+            [sharee, pinned]()
+            {
+                return std::unique_ptr<MegaNode>{sharee->getNodeByHandle(pinned)} == nullptr;
+            },
+            maxTimeout * 1000);
+    };
+
+    // node is the handle of the node the item is expected to report, UNDEF for none.
+    const auto expectPinnedItem = [sharee, pinned](bool accessible, MegaHandle node)
+    {
+        const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(sharee)};
+        ASSERT_THAT(items, testing::NotNull());
+        const MegaPinnedItem* const item = findPinnedItem(*items, pinned);
+        ASSERT_THAT(item, testing::NotNull()) << "the record must outlive any change to the share";
+        EXPECT_EQ(item->isAccessible(), accessible);
+        const std::unique_ptr<MegaNode> reported{item->getMegaNode()};
+        EXPECT_EQ(reported ? reported->getHandle() : UNDEF, node);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(share(MegaShare::ACCESS_FULL));
+    ASSERT_TRUE(waitForShare(MegaShare::ACCESS_FULL)) << "the sharee never received the share";
+    ASSERT_EQ(pinNode(sharee, pinned), API_OK);
+    {
+        SCOPED_TRACE("full access");
+        ASSERT_NO_FATAL_FAILURE(expectPinnedItem(true, pinned));
+    }
+
+    ASSERT_NO_FATAL_FAILURE(share(MegaShare::ACCESS_READ));
+    ASSERT_TRUE(waitForShare(MegaShare::ACCESS_READ)) << "the share never became read-only";
+    {
+        SCOPED_TRACE("read-only");
+        ASSERT_NO_FATAL_FAILURE(expectPinnedItem(true, pinned));
+    }
+
+    ASSERT_NO_FATAL_FAILURE(share(MegaShare::ACCESS_UNKNOWN));
+    ASSERT_TRUE(waitForRevocation()) << "the sharee kept the node after the share was revoked";
+    {
+        SCOPED_TRACE("revoked");
+        ASSERT_NO_FATAL_FAILURE(expectPinnedItem(false, UNDEF));
+    }
+
+    ASSERT_NO_FATAL_FAILURE(share(MegaShare::ACCESS_READ));
+    ASSERT_TRUE(waitForShare(MegaShare::ACCESS_READ))
+        << "the sharee never received the share again";
+    {
+        SCOPED_TRACE("shared again");
+        ASSERT_NO_FATAL_FAILURE(expectPinnedItem(true, pinned));
+    }
+}
+
+/**
+ * @brief SdkTestUserAttribute.PinnedItemsLogoutWhileRequestsArePending
+ *
+ * A logout drops the commands still waiting for the API without running their callbacks, then
+ * finishes the requests that were waiting for them and drops the pinned items write queue: the
+ * write in progress and the one waiting behind it. Each request must finish once, with an error,
+ * neither write may reach the attribute, and the next session must start with an empty queue: a
+ * write left in it would hold every later one, or run for a request that no longer exists.
+ */
+TEST_F(SdkTestUserAttribute, PinnedItemsLogoutWhileRequestsArePending)
+{
+#ifndef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    GTEST_SKIP() << "Requires MEGASDK_DEBUG_TEST_HOOKS_ENABLED";
+#else
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    ASSERT_NO_FATAL_FAILURE(loginSameAccountsForTest(0)); // megaApi[1]: same account, 2nd session
+    ASSERT_GE(megaApi.size(), 2u);
+
+    MegaApi* const api = megaApi[0].get();
+    MegaApi* const other = megaApi[1].get();
+
+    // The cleanup goes through the other session, which stays logged in throughout.
+    ASSERT_EQ(clearPinnedItems(other), API_OK) << "Failed to clear the pinned items to begin with";
+    const auto cleanup = makeScopedDestructor(
+        [other]()
+        {
+            clearPinnedItems(other);
+        });
+
+    const std::unique_ptr<MegaNode> cloud{other->getRootNode()};
+    ASSERT_THAT(cloud, testing::NotNull());
+    const MegaHandle rootHandle = createFolder(1, "pinned_logout_test", cloud.get());
+    ASSERT_NE(rootHandle, UNDEF);
+    const auto removeFolder = makeScopedDestructor(
+        [this, other, rootHandle]()
+        {
+            doDeleteNode(1, std::unique_ptr<MegaNode>{other->getNodeByHandle(rootHandle)}.get());
+        });
+    const std::unique_ptr<MegaNode> root{other->getNodeByHandle(rootHandle)};
+    ASSERT_THAT(root, testing::NotNull());
+
+    const MegaHandle first = createFolder(1, "pinned_logout_first", root.get());
+    ASSERT_NE(first, UNDEF);
+    const MegaHandle byOther = createFolder(1, "pinned_logout_by_other", root.get());
+    ASSERT_NE(byOther, UNDEF);
+    const MegaHandle droppedInProgress = createFolder(1, "pinned_logout_in_progress", root.get());
+    ASSERT_NE(droppedInProgress, UNDEF);
+    const MegaHandle droppedWaiting = createFolder(1, "pinned_logout_waiting", root.get());
+    ASSERT_NE(droppedWaiting, UNDEF);
+    const MegaHandle afterLogin = createFolder(1, "pinned_logout_after_login", root.get());
+    ASSERT_NE(afterLogin, UNDEF);
+
+    // The other session's write below must not need to read the attribute first, since the hook
+    // holds every read of it.
+    ASSERT_EQ(pinNode(other, first), API_OK);
+    ASSERT_TRUE(WaitFor(
+        [api, first, afterLogin]()
+        {
+            return pinnedItemHandles(api) == std::vector<MegaHandle>{first} &&
+                   std::unique_ptr<MegaNode>{api->getNodeByHandle(afterLogin)} != nullptr;
+        },
+        maxTimeout * 1000))
+        << "this session never caught up with the other one";
+
+    // Swallow every request that reads the pinned items, without answering it. The client keeps
+    // waiting for it, so the commands queued after it are not sent either. The predicate is
+    // switched off before the session is resumed, so that the reads of the new session go through.
+    struct Hold
+    {
+        std::atomic_bool active{true};
+        std::atomic_bool held{false};
+    };
+
+    const auto hold = std::make_shared<Hold>();
+    const sdk_test::ScopedHttpReqPostHook holdReads{
+        [hold](::mega::HttpReq* req)
+        {
+            if (!hold->active.load() || !req || req->type != ::mega::REQ_JSON || !req->out)
+            {
+                return false;
+            }
+            const auto commands = sdk_test::splitApiCommands(*req->out);
+            const bool readsPinnedItems =
+                std::any_of(commands.begin(),
+                            commands.end(),
+                            [](const std::string& command)
+                            {
+                                return sdk_test::commandStringArg(command, "a") == "uga" &&
+                                       sdk_test::commandStringArg(command, "ua") == "*!pin";
+                            });
+            if (readsPinnedItems)
+            {
+                hold->held = true;
+            }
+            return readsPinnedItems;
+        }};
+
+    // Learning of this change expires this session's value and sends the read that is held.
+    ASSERT_EQ(pinNode(other, byOther), API_OK);
+    ASSERT_TRUE(WaitFor(
+        [hold]()
+        {
+            return hold->held.load();
+        },
+        maxTimeout * 1000))
+        << "the refetch that learning of the change issues was never sent";
+
+    // The read and the first write have to read the attribute first, and that read is queued
+    // behind the held one. The second write waits behind the first in the pinned items queue.
+    RequestTracker read{api};
+    api->getPinnedItems(&read);
+    RequestTracker inProgress{api};
+    api->pinNode(droppedInProgress, &inProgress);
+    RequestTracker waiting{api};
+    api->pinNode(droppedWaiting, &waiting);
+    ASSERT_TRUE(WaitFor(
+        [&read, &inProgress, &waiting]()
+        {
+            return read.started.load() && inProgress.started.load() && waiting.started.load();
+        },
+        maxTimeout * 1000));
+    ASSERT_FALSE(read.finished.load() || inProgress.finished.load() || waiting.finished.load())
+        << "a request finished while the read it depends on was held";
+
+    const std::unique_ptr<char[]> session{dumpSession(0)};
+    ASSERT_NO_FATAL_FAILURE(locallogout(0));
+    EXPECT_EQ(read.waitForResult(), API_EACCESS) << "the logout did not finish the pending read";
+    EXPECT_EQ(inProgress.waitForResult(), API_EACCESS)
+        << "the logout did not finish the write in progress";
+    EXPECT_EQ(waiting.waitForResult(), API_EACCESS)
+        << "the logout did not finish the write waiting in the queue";
+
+    hold->active = false;
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get(), 0));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+
+    ASSERT_EQ(pinNode(api, afterLogin), API_OK) << "a write was left in the queue by the logout";
+    EXPECT_THAT(pinnedItemHandles(api), testing::ElementsAre(first, byOther, afterLogin))
+        << "the writes the logout dropped must not have reached the attribute";
+#endif
 }
 
 #ifdef ENABLE_SYNC
