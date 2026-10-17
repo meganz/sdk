@@ -1684,3 +1684,101 @@ TEST_F(SdkTestFolderController, DownloadPublicFolderLink)
     EXPECT_EQ(MegaError::API_OK, doDeleteNode(0, remoteFolderNode.get()));
     removeLocalTree();
 }
+
+TEST_F(SdkTestFolderController, DownloadRubbishRoot)
+{
+    static const std::string logPre{getLogPrefix()};
+    LOG_info << logPre << "starting";
+
+    std::unique_ptr<MegaNode> rubbish{megaApi[0]->getRubbishNode()};
+    ASSERT_TRUE(rubbish);
+
+    const std::string trashedName = getFilePrefix() + "trashedFile";
+    const fs::path trashedPath = fs::current_path() / trashedName;
+
+    std::error_code ignoredEc;
+    fs::remove(trashedPath, ignoredEc);
+    ASSERT_TRUE(createFile(path_u8string(trashedPath), false));
+
+    MegaHandle trashedHandle = INVALID_HANDLE;
+
+    ASSERT_EQ(MegaError::API_OK,
+              doStartUpload(0,
+                            &trashedHandle,
+                            path_u8string(trashedPath).c_str(),
+                            getRootNode().get(),
+                            nullptr,
+                            ::mega::MegaApi::INVALID_CUSTOM_MOD_TIME,
+                            nullptr,
+                            false,
+                            false,
+                            nullptr));
+
+    fs::remove(trashedPath, ignoredEc);
+    std::unique_ptr<MegaNode> trashedNode{megaApi[0]->getNodeByHandle(trashedHandle)};
+    ASSERT_TRUE(trashedNode);
+
+    // Move to rubbish
+    ASSERT_EQ(MegaError::API_OK, doMoveNode(0, nullptr, trashedNode.get(), rubbish.get()));
+
+    const fs::path dest = fs::current_path() / (getFilePrefix() + "rubbishDest");
+    fs::remove_all(dest, ignoredEc);
+    ASSERT_TRUE(fs::create_directories(dest));
+
+    LOG_info << logPre << "downloading the Rubbish Bin root";
+    EXPECT_EQ(MegaError::API_OK,
+              doStartDownload(0,
+                              rubbish.get(),
+                              path_u8string(dest / "").c_str(),
+                              nullptr,
+                              nullptr,
+                              false,
+                              nullptr,
+                              MegaTransfer::COLLISION_CHECK_FINGERPRINT,
+                              MegaTransfer::COLLISION_RESOLUTION_OVERWRITE,
+                              false));
+
+    EXPECT_TRUE(fs::is_regular_file(dest / rubbish->getName() / trashedName))
+        << "The file directly under the Rubbish Bin should land in its own local folder";
+
+    EXPECT_EQ(MegaError::API_OK, doDeleteNode(0, trashedNode.get()));
+    fs::remove_all(dest, ignoredEc);
+}
+
+TEST_F(SdkTestFolderController, DownloadVaultRoot)
+{
+    static const std::string logPre{getLogPrefix()};
+    LOG_info << logPre << "starting";
+
+    std::unique_ptr<MegaNode> vault{megaApi[0]->getVaultNode()};
+    ASSERT_TRUE(vault);
+    ASSERT_TRUE(sdk_test::ensureMyBackupsFolderExists(megaApi[0].get(), "My backups").first);
+
+    const auto [gotBackups, backupsHandle] = sdk_test::getMyBackupsFolder(megaApi[0].get());
+    ASSERT_TRUE(gotBackups);
+    std::unique_ptr<MegaNode> backups{megaApi[0]->getNodeByHandle(backupsHandle)};
+    ASSERT_TRUE(backups);
+
+    std::error_code ignoredEc;
+    const fs::path dest = fs::current_path() / (getFilePrefix() + "vaultDest");
+    fs::remove_all(dest, ignoredEc);
+    ASSERT_TRUE(fs::create_directories(dest));
+
+    LOG_info << logPre << "downloading the Vault root";
+
+    EXPECT_EQ(MegaError::API_OK,
+              doStartDownload(0,
+                              vault.get(),
+                              path_u8string(dest / "").c_str(),
+                              nullptr,
+                              nullptr,
+                              false,
+                              nullptr,
+                              MegaTransfer::COLLISION_CHECK_FINGERPRINT,
+                              MegaTransfer::COLLISION_RESOLUTION_OVERWRITE,
+                              false));
+
+    EXPECT_TRUE(fs::is_directory(dest / vault->getName() / backups->getName()))
+        << "The Vault's folders should be created under its own local folder";
+    fs::remove_all(dest, ignoredEc);
+}
