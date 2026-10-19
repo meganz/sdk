@@ -511,6 +511,7 @@ extern "C" jint JNIEXPORT JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved)
 %newobject mega::MegaUserAlertList::copy;
 %newobject mega::MegaDateSection::copy;
 %newobject mega::MegaDateSectionList::copy;
+%newobject mega::MegaFolderChildInfo::copy;
 %newobject mega::MegaApi::groupAllNodesByDate;
 %newobject mega::MegaApi::listAllNodesByPage;
 %newobject mega::MegaApi::listAllNodesByPageAtOffset;
@@ -538,6 +539,7 @@ extern "C" jint JNIEXPORT JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved)
 %newobject mega::MegaWsUploadQuotaFit::copy;
 %newobject mega::MegaApi::getChildTransfers;
 %newobject mega::MegaApi::getChildren;
+%newobject mega::MegaApi::getFolderDirectChildInfo;
 %newobject mega::MegaApi::getChildNode;
 %newobject mega::MegaApi::getParentNode;
 %newobject mega::MegaApi::getNodePath;

@@ -37,6 +37,7 @@
 namespace mega {
 
 class DBTableNodes;
+struct DirectChildCounts;
 struct FileFingerprint;
 class FingerprintContainer;
 class MegaClient;
@@ -227,6 +228,9 @@ public:
     bool isValidTagSequence(const uint8_t* tagSequence) const;
     bool isValidFav(const bool isNodeFav) const;
     bool isValidSensitivity(const bool isNodeSensitive) const;
+
+    // true if a file of mimetype t belongs to category (exact match or ALL_DOCS/ALL_VISUAL_MEDIA)
+    static bool categoryMatches(const MimeType_t category, const MimeType_t t);
 
 private:
     TextPattern mNameFilter;
@@ -544,6 +548,11 @@ public:
     // Returns the number of children nodes of specific node type with a query to DB
     // Valid types are FILENODE and FOLDERNODE
     size_t getNumberOfChildrenByType(NodeHandle parentHandle, nodetype_t nodeType);
+
+    bool getDirectChildCounts(NodeHandle parentHandle,
+                              bool excludeSensitive,
+                              bool queryMimeTypeNum,
+                              DirectChildCounts& counts);
 
     // true if 'node' is a child node of 'ancestor', false otherwise.
     bool isAncestor(NodeHandle nodehandle, NodeHandle ancestor, CancelToken cancelFlag);

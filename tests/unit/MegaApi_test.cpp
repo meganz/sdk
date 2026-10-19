@@ -1088,3 +1088,96 @@ TEST(MegaApi, MegaDownloadItemList_gettersAreBoundsChecked)
     EXPECT_EQ(nullptr, items->getNode(0));
     EXPECT_STREQ("/dest/", items->getLocalPath(0));
 }
+
+namespace
+{
+DirectChildCounts mixedCounts(bool queryMimeTypeNum)
+{
+    DirectChildCounts counts;
+
+    counts.folders = 2;
+    counts.files = 66;
+    if (queryMimeTypeNum)
+    {
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_PHOTO)] = 1;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_AUDIO)] = 2;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_VIDEO)] = 3;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_DOCUMENT)] = 4;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_PDF)] = 5;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_PRESENTATION)] = 6;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_ARCHIVE)] = 7;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_PROGRAM)] = 8;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_MISC)] = 9;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_SPREADSHEET)] = 10;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_OTHERS)] = 11;
+    }
+
+    return counts;
+}
+} // namespace
+
+TEST(MegaApi, MegaFolderChildInfo_getNumByMimeType)
+{
+    const MegaFolderChildInfoPrivate info(mixedCounts(true), true, API_OK);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), 1);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_AUDIO), 2);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_VIDEO), 3);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_DOCUMENT), 4);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PDF), 5);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PRESENTATION), 6);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_ARCHIVE), 7);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PROGRAM), 8);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_MISC), 9);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_SPREADSHEET), 10);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_OTHERS), 11);
+    // DOCUMENT + PDF + PRESENTATION + SPREADSHEET
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_ALL_DOCS), 25);
+    // PHOTO + VIDEO
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_ALL_VISUAL_MEDIA), 4);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_DEFAULT), -1);
+}
+
+TEST(MegaApi, MegaFolderChildInfo_getNumByMimeType_outOfRange)
+{
+    const MegaFolderChildInfoPrivate info(mixedCounts(true), true, API_OK);
+    EXPECT_EQ(info.getNumByMimeType(-1), -1);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_LAST + 1), -1);
+}
+
+TEST(MegaApi, MegaFolderChildInfo_getNumByMimeType_notQueried)
+{
+    const MegaFolderChildInfoPrivate info(mixedCounts(false), false, API_OK);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), -1);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_DEFAULT), -1);
+    EXPECT_EQ(info.getNumFiles(), 66);
+    EXPECT_EQ(info.getTotalNum(), 68);
+}
+
+TEST(MegaApi, MegaFolderChildInfo_copy)
+{
+    const MegaFolderChildInfoPrivate info(mixedCounts(true), true, API_OK);
+    std::unique_ptr<MegaFolderChildInfo> copy(info.copy());
+    ASSERT_NE(copy, nullptr);
+    EXPECT_EQ(copy->getNumFolders(), 2);
+    EXPECT_EQ(copy->getNumFiles(), 66);
+    EXPECT_EQ(copy->getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), 1);
+}
+
+TEST(MegaApi, MegaFolderChildInfo_getError)
+{
+    EXPECT_EQ(MegaFolderChildInfoPrivate(mixedCounts(true), true, API_OK).getError(),
+              MegaError::API_OK);
+
+    const MegaFolderChildInfoPrivate failed(DirectChildCounts{}, true, API_EREAD);
+    EXPECT_EQ(failed.getError(), MegaError::API_EREAD);
+    EXPECT_EQ(failed.getTotalNum(), 0);
+    // failure keeps the request flag, so mimetype counts read 0, not -1
+    EXPECT_EQ(failed.getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), 0);
+
+    const MegaFolderChildInfoPrivate failedNotQueried(DirectChildCounts{}, false, API_EREAD);
+    EXPECT_EQ(failedNotQueried.getTotalNum(), 0);
+    EXPECT_EQ(failedNotQueried.getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), -1);
+
+    std::unique_ptr<MegaFolderChildInfo> copy(failed.copy());
+    EXPECT_EQ(copy->getError(), MegaError::API_EREAD);
+}

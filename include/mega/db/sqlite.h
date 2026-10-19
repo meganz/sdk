@@ -143,6 +143,10 @@ public:
     bool isAncestor(mega::NodeHandle node, mega::NodeHandle ancestor, CancelToken cancelFlag) override;
     uint64_t getNumberOfNodes() override;
     uint64_t getNumberOfChildrenByType(NodeHandle parentHandle, nodetype_t nodeType) override;
+    bool getDirectChildCounts(NodeHandle parentHandle,
+                              bool excludeSensitive,
+                              bool queryMimeTypeNum,
+                              DirectChildCounts& counts) override;
 
     bool put(Node* node) override;
     using SqliteDbTable::put; // for the other virtual overload
@@ -214,6 +218,10 @@ public:
         -> common::ErrorOr<NodeHandleNodeBlobList> override;
 
 private:
+    bool getDirectChildFileAndFolderCounts(NodeHandle parentHandle,
+                                           uint64_t& files,
+                                           uint64_t& folders);
+
     // Iterate over a SQL query row by row and fill the map
     // Allow at least the following containers:
     bool processSqlQueryNodes(sqlite3_stmt *stmt, std::vector<std::pair<mega::NodeHandle, mega::NodeSerialized>>& nodes);
@@ -254,6 +262,9 @@ private:
     sqlite3_stmt* mStmtChildNode = nullptr;
     sqlite3_stmt* mStmtIsAncestor = nullptr;
     sqlite3_stmt* mStmtNumChild = nullptr;
+    sqlite3_stmt* mStmtDirectChildCountsByMimetype = nullptr;
+    sqlite3_stmt* mStmtDirectChildCountsByType = nullptr;
+    sqlite3_stmt* mStmtDirectChildFileAndFolderCounts = nullptr;
     sqlite3_stmt* mStmtRecents = nullptr; // For getRecentNodes()
     sqlite3_stmt* mStmtFavourites = nullptr;
     sqlite3_stmt* mStmtGetChildrenWithName = nullptr;
@@ -465,4 +476,3 @@ std::string buildDateSectionQuery(const DateSectionParams& params, size_t numRoo
 
 #endif
 #endif
-

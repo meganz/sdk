@@ -27,6 +27,7 @@
 #include "mega/common/error_or_forward.h"
 #include "node.h"
 
+#include <array>
 #include <filesystem>
 #include <optional>
 
@@ -144,6 +145,13 @@ struct ListAllNodesParams;
 struct DateSectionParams;
 struct DateSection;
 
+struct DirectChildCounts
+{
+    uint64_t folders = 0;
+    uint64_t files = 0;
+    std::array<uint64_t, MIME_TYPE_MAX + 1> filesByMimetype{};
+};
+
 class MEGA_API DBTableNodes
 {
 public:
@@ -225,6 +233,12 @@ public:
 
     // count of children nodes of by type
     virtual uint64_t getNumberOfChildrenByType(NodeHandle parentHandle, nodetype_t nodeType) = 0;
+
+    // skips children marked sensitive if excludeSensitive. False if error
+    virtual bool getDirectChildCounts(NodeHandle parentHandle,
+                                      bool excludeSensitive,
+                                      bool queryMimeTypeNum,
+                                      DirectChildCounts& counts) = 0;
 
     // Convenience.
     using NodeHandleNodeBlobPair = std::pair<NodeHandle, NodeSerialized>;

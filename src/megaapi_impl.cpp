@@ -19980,6 +19980,44 @@ int MegaApiImpl::getNumChildFolders(MegaNode* p)
     return static_cast<int>(client->mNodeManager.getNumberOfChildrenByType(parent->nodeHandle(), FOLDERNODE));
 }
 
+MegaFolderChildInfo* MegaApiImpl::getFolderDirectChildInfo(MegaNode* p,
+                                                           bool excludeSensitives,
+                                                           bool queryMimeTypeNum)
+{
+    DirectChildCounts counts;
+    if (!p || p->getType() == MegaNode::TYPE_FILE)
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_EARGS);
+    }
+
+    SdkMutexGuard lock(sdkMutex);
+    std::shared_ptr<Node> parent = client->nodebyhandle(p->getHandle());
+    if (!parent)
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_ENOENT);
+    }
+
+    if (parent->type == FILENODE)
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_EARGS);
+    }
+
+    if (excludeSensitives && parent->isSensitiveInherited())
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_OK);
+    }
+
+    if (!client->mNodeManager.getDirectChildCounts(parent->nodeHandle(),
+                                                   excludeSensitives,
+                                                   queryMimeTypeNum,
+                                                   counts))
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_EREAD);
+    }
+
+    return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_OK);
+}
+
 MegaNodeList *MegaApiImpl::getChildren(const MegaSearchFilter* filter, int order, CancelToken cancelToken, const MegaSearchPage* searchPage)
 {
     // guard against unsupported or removed order criteria
@@ -44244,6 +44282,60 @@ long long MegaFolderInfoPrivate::getCurrentSize() const
 long long MegaFolderInfoPrivate::getVersionsSize() const
 {
     return versionsSize;
+}
+
+MegaFolderChildInfoPrivate::MegaFolderChildInfoPrivate(const DirectChildCounts& counts,
+                                                       bool queryMimeTypeNum,
+                                                       int error):
+    mCounts(counts),
+    mQueryMimeTypeNum(queryMimeTypeNum),
+    mError(error)
+{}
+
+int MegaFolderChildInfoPrivate::getError() const
+{
+    return mError;
+}
+
+MegaFolderChildInfo* MegaFolderChildInfoPrivate::copy() const
+{
+    return new MegaFolderChildInfoPrivate(*this);
+}
+
+int MegaFolderChildInfoPrivate::getTotalNum() const
+{
+    return static_cast<int>(mCounts.folders + mCounts.files);
+}
+
+int MegaFolderChildInfoPrivate::getNumFolders() const
+{
+    return static_cast<int>(mCounts.folders);
+}
+
+int MegaFolderChildInfoPrivate::getNumFiles() const
+{
+    return static_cast<int>(mCounts.files);
+}
+
+int MegaFolderChildInfoPrivate::getNumByMimeType(int mimeType) const
+{
+    if (!mQueryMimeTypeNum || mimeType <= MegaApi::FILE_TYPE_DEFAULT ||
+        mimeType > MegaApi::FILE_TYPE_LAST)
+    {
+        return -1;
+    }
+
+    const auto wanted = static_cast<MimeType_t>(mimeType);
+    uint64_t total = 0;
+    for (size_t i = 0; i < mCounts.filesByMimetype.size(); ++i)
+    {
+        if (NodeSearchFilter::categoryMatches(wanted, static_cast<MimeType_t>(i)))
+        {
+            total += mCounts.filesByMimetype[i];
+        }
+    }
+
+    return static_cast<int>(total);
 }
 
 MegaTimeZoneDetailsPrivate::MegaTimeZoneDetailsPrivate(vector<std::string> *timeZones, vector<int> *timeZoneOffsets, int defaultTimeZone)

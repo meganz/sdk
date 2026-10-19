@@ -72,6 +72,7 @@ target_sources(test_unit
     Sqlite_test.cpp
     SqliteLexicographicListing_test.cpp
     DateSection_test.cpp
+    DirectChildCountsDb_test.cpp
     SqliteNodesPerf_test.cpp
     SqliteDateSectionsPerf_test.cpp
     async_mutex_tests.cpp

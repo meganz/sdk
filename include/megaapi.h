@@ -7679,6 +7679,66 @@ public:
 };
 
 /**
+ * @brief Counts of the direct children of a folder
+ *
+ * Objects of this class are returned by MegaApi::getFolderDirectChildInfo.
+ */
+class MegaFolderChildInfo
+{
+public:
+    virtual ~MegaFolderChildInfo();
+
+    /**
+     * @brief Creates a copy of this MegaFolderChildInfo object
+     *
+     * The caller takes ownership of the returned object.
+     *
+     * @return Copy of the MegaFolderChildInfo object
+     */
+    virtual MegaFolderChildInfo* copy() const;
+
+    /**
+     * @brief Number of direct child files and folders
+     */
+    virtual int getTotalNum() const;
+
+    /**
+     * @brief Number of direct child files
+     */
+    virtual int getNumFiles() const;
+
+    /**
+     * @brief Number of direct child folders
+     */
+    virtual int getNumFolders() const;
+
+    /**
+     * @brief Number of direct child files of the given category
+     *
+     * @param mimeType One of MegaApi::FILE_TYPE_*, except FILE_TYPE_DEFAULT
+     * @return The count, or -1 if mimetype counts weren't requested, or mimeType is
+     * FILE_TYPE_DEFAULT or out of range. Use getNumFiles() for the total number of files.
+     */
+    virtual int getNumByMimeType(int mimeType) const;
+
+    /**
+     * @brief Result of the query that produced this object
+     *
+     * Possible values:
+     *  - MegaError::API_OK: counts are valid
+     *  - MegaError::API_EARGS: parent is NULL or not a folder
+     *  - MegaError::API_ENOENT: parent node not found
+     *  - MegaError::API_EREAD: local database query failed
+     *
+     * When not API_OK, getTotalNum, getNumFiles and getNumFolders return 0, and
+     * getNumByMimeType returns 0 if mimetype counts were requested, otherwise -1.
+     *
+     * @return Error code of the query
+     */
+    virtual int getError() const;
+};
+
+/**
  * @brief Provides information about timezones and the current default
  *
  * This object is related to results of the function MegaApi::fetchTimeZone
@@ -20174,6 +20234,8 @@ class MegaApi
          *
          * This function doesn't search recursively, only returns the direct child nodes.
          *
+         * For more detailed counts, use MegaApi::getFolderDirectChildInfo.
+         *
          * @param parent Parent node
          * @return Number of child nodes
          */
@@ -20186,6 +20248,8 @@ class MegaApi
          * this function returns 0
          *
          * This function doesn't search recursively, only returns the direct child files.
+         *
+         * For more detailed counts, use MegaApi::getFolderDirectChildInfo.
          *
          * @param parent Parent node
          * @return Number of child files
@@ -20200,10 +20264,33 @@ class MegaApi
          *
          * This function doesn't search recursively, only returns the direct child folders.
          *
+         * For more detailed counts, use MegaApi::getFolderDirectChildInfo.
+         *
          * @param parent Parent node
          * @return Number of child folders
          */
         int getNumChildFolders(MegaNode* parent);
+
+        /**
+         * @brief Get the number of direct child files and folders of a folder
+         *
+         * Counts are read from the local node database; this function doesn't search recursively.
+         * Check MegaFolderChildInfo::getError before using the counts.
+         *
+         * This call is synchronous and blocks other MegaApi calls while it runs.
+         *
+         * The caller takes ownership of the returned value.
+         *
+         * @param parent Parent folder
+         * @param excludeSensitives True to skip sensitive children; if the parent inherits
+         * sensitivity, all counts are 0
+         * @param queryMimeTypeNum True to also count files per mimetype, see
+         * MegaFolderChildInfo::getNumByMimeType
+         * @return Child counts of the folder. Never NULL.
+         */
+        MegaFolderChildInfo* getFolderDirectChildInfo(MegaNode* parent,
+                                                      bool excludeSensitives,
+                                                      bool queryMimeTypeNum);
 
         /**
          * @brief Get all children of a MegaNode
