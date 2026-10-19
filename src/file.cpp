@@ -824,13 +824,6 @@ void SyncUpload_inClient::sendPutnodesOfUpload(MegaClient* client, NodeHandle ov
                 {
                     assert(!nn.empty());
                     s->upsyncResultHandle.set6byte(nn.front().mAddedHandle);
-
-                    // With versioning off the sync engine moved the displaced node to the sync
-                    // debris itself, so no 'ov' was sent and nothing records the original node.
-                    if (nn.front().ovhandle.isUndef() && s->previousNode)
-                    {
-                        nn.front().mSyncDisplacedHandle = s->previousNode->nodeHandle();
-                    }
                 }
 
                 // Let the engine know the putnodes has completed.

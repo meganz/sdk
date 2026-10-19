@@ -2646,9 +2646,9 @@ public:
 /**
  * @brief SdkTestSyncPinnedItems.PinFollowsAnOverwriteWithVersioningOff
  *
- * With versions off the sync engine moves the node it displaces to the sync debris and sends no
- * ov, so nothing in the node tree leads from the pinned node to the one that took its place. The
- * pin must still open the file the user pinned.
+ * With versions off the putnodes the sync sends for the new content names the pinned node as ov,
+ * and the API deletes that node, so nothing in the node tree leads from the pinned node to the one
+ * that took its place. The pin must still open the file the user pinned.
  */
 TEST_F(SdkTestSyncPinnedItems, PinFollowsAnOverwriteWithVersioningOff)
 {
@@ -2711,11 +2711,16 @@ TEST_F(SdkTestSyncPinnedItems, PinFollowsAnOverwriteWithVersioningOff)
         std::chrono::seconds(1)))
         << "the sync did not upload a new node for the overwritten file";
 
-    // What makes this the case under test: the engine moved the displaced node aside itself, so
-    // the API never saw an ov and left no version chain to follow.
-    const std::unique_ptr<MegaNode> displaced{api->getNodeByHandle(original)};
-    ASSERT_THAT(displaced, testing::NotNull()) << "the pinned node was deleted, so an ov was sent";
-    ASSERT_TRUE(api->isInRubbish(displaced.get())) << "the pinned node is not in the sync debris";
+    // What makes this the case under test: the pinned node is deleted rather than kept as a
+    // version, so no version chain leads from it to the new node.
+    ASSERT_TRUE(sdk_test::waitFor(
+        [api, original]()
+        {
+            return std::unique_ptr<MegaNode>{api->getNodeByHandle(original)} == nullptr;
+        },
+        COMMON_TIMEOUT,
+        std::chrono::seconds(1)))
+        << "the pinned node was kept, so the overwrite left a version chain";
 
     LOG_verbose << logPre << "Waiting for the pin to follow the file";
     ASSERT_TRUE(sdk_test::waitFor(
@@ -2726,7 +2731,7 @@ TEST_F(SdkTestSyncPinnedItems, PinFollowsAnOverwriteWithVersioningOff)
         },
         COMMON_TIMEOUT,
         std::chrono::seconds(1)))
-        << "the pin still names the node the sync moved to the debris";
+        << "the pin still names the node the overwrite deleted";
 
     const std::unique_ptr<MegaPinnedItemList> items{getPinnedItemsNow(api)};
     ASSERT_THAT(items, testing::NotNull());
