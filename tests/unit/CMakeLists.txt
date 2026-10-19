@@ -47,6 +47,7 @@ target_sources(test_unit
     proxy_test.cpp
     Scoped_timer_test.cpp
     Serialization_test.cpp
+    SetsAndElements_test.cpp
     Share_test.cpp
     Sync_conflict_test.cpp
     Sync_test.cpp
