@@ -11762,6 +11762,12 @@ bool MegaApiImpl::httpServerStart(bool localOnly, int port, bool useTLS, const c
     httpServer->setRestrictedMode(httpServerRestrictedMode);
     httpServer->enableSubtitlesSupport(httpServerRestrictedMode != 0);
 
+    if (httpServerRestrictedMode == MegaApi::TCP_SERVER_ALLOW_ALL)
+    {
+        LOG_warn << "HTTP server started with TCP_SERVER_ALLOW_ALL: any local process can access "
+                    "any node this instance can resolve";
+    }
+
     bool result = httpServer->start(port, localOnly);
     if (!result)
     {
@@ -11783,6 +11789,15 @@ void MegaApiImpl::httpServerStop()
         g.unlock();
         server->stop();
         delete server;
+    }
+}
+
+void MegaApiImpl::clearHttpServerPublicNodesCache()
+{
+    SdkMutexGuard g(sdkMutex);
+    if (httpServer)
+    {
+        httpServer->clearPublicNodesCache();
     }
 }
 
@@ -12018,6 +12033,12 @@ void MegaApiImpl::httpServerSetRestrictedMode(int mode)
     httpServerRestrictedMode = mode;
     if (httpServer)
     {
+        // Warn only for a running server; httpServerStart() warns when it starts in this mode.
+        if (mode == MegaApi::TCP_SERVER_ALLOW_ALL)
+        {
+            LOG_warn << "HTTP server restricted mode set to TCP_SERVER_ALLOW_ALL: any local "
+                        "process can access any node this instance can resolve";
+        }
         httpServer->setRestrictedMode(httpServerRestrictedMode);
     }
 }
@@ -16909,6 +16930,14 @@ void MegaApiImpl::login_result(error result)
         client->tsLogin = m_time();
     }
 
+#ifdef HAVE_LIBUV
+    // a server kept running across a re-login must not keep the old session's public nodes
+    if (result == API_OK)
+    {
+        clearHttpServerPublicNodesCache();
+    }
+#endif
+
     fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(result));
 }
 
@@ -16944,6 +16973,11 @@ void MegaApiImpl::logout_result(error e, MegaRequestPrivate* request)
         mLastKnownRootNode.reset();
         mLastKnownVaultNode.reset();
         mLastKnownRubbishNode.reset();
+
+#ifdef HAVE_LIBUV
+        // don't carry public nodes resolved in this session over to the next one
+        clearHttpServerPublicNodesCache();
+#endif
     }
     fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(e));
 }
@@ -38086,8 +38120,22 @@ void MegaTCPServer::processAsyncEvent(MegaTCPContext*)
 //  MegaHTTPServer specifics //
 ///////////////////////////////
 
-MegaHTTPServer::MegaHTTPServer(MegaApiImpl *megaApi, string basePath, bool useTLS, string certificatepath, string keypath, bool useIPv6)
-    : MegaTCPServer(megaApi, basePath, useTLS, certificatepath, keypath, useIPv6)
+// Decide by the number of parallel public file link video streaming likely to be.
+// 16 might be enough
+constexpr std::size_t MAX_PUBLIC_NODES_CAPACITY = 16;
+
+// How long a cached public node is used before asking the server again, so a revoked or taken-down
+// link stops being served.
+constexpr std::chrono::minutes PUBLIC_NODES_TTL{5};
+
+MegaHTTPServer::MegaHTTPServer(MegaApiImpl* megaApi,
+                               string basePath,
+                               bool useTLS,
+                               string certificatepath,
+                               string keypath,
+                               bool useIPv6):
+    MegaTCPServer(megaApi, basePath, useTLS, certificatepath, keypath, useIPv6),
+    publicNodes{MAX_PUBLIC_NODES_CAPACITY, PUBLIC_NODES_TTL}
 {
     // parser callbacks
     parsercfg.on_url = onUrlReceived;
@@ -38444,6 +38492,22 @@ void MegaHTTPServer::enableSubtitlesSupport(bool enable)
     this->subtitlesSupportEnabled = enable;
 }
 
+std::unique_ptr<MegaNode> MegaHTTPServer::getCachedPublicNode(const std::string& base64Handle,
+                                                              const std::string& base64Key)
+{
+    return publicNodes.getCopy(base64Handle, base64Key);
+}
+
+void MegaHTTPServer::cachePublicNode(MegaNode& node)
+{
+    publicNodes.put(node);
+}
+
+void MegaHTTPServer::clearPublicNodesCache()
+{
+    publicNodes.clear();
+}
+
 char *MegaHTTPServer::getWebDavLink(MegaNode *node)
 {
     allowedWebDavHandles.insert(node->getHandle());
@@ -38464,7 +38528,9 @@ int MegaHTTPServer::onUrlReceived(http_parser *parser, const char *url, size_t l
 {
     MegaHTTPContext* httpctx = (MegaHTTPContext*) parser->data;
     httpctx->path.assign(url, length);
-    LOG_debug << httpctx->getLogName() << "URL received: " << httpctx->path;
+    // Don't log the raw URL: link URLs carry the node key and auth token.
+    // The handle and name are logged below once parsed.
+    LOG_debug << httpctx->getLogName() << "URL received (" << length << " bytes)";
 
     if (length < 9 || url[0] != '/' || (length >= 10 && url[9] != '/' && url[9] != '!'))
     {
@@ -38479,7 +38545,7 @@ int MegaHTTPServer::onUrlReceived(http_parser *parser, const char *url, size_t l
     if (length > 53 && url[index] == '!')
     {
         httpctx->nodekey.assign(url + 10, 43);
-        LOG_debug << httpctx->getLogName() << "Link key: " << httpctx->nodekey;
+        LOG_debug << httpctx->getLogName() << "Link key received";
         index = 53;
 
         if (length > 54 && url[index] == '!')
@@ -38508,18 +38574,18 @@ int MegaHTTPServer::onUrlReceived(http_parser *parser, const char *url, size_t l
                        {
                            assert(auth.size() == 8);
                            httpctx->nodepubauth = auth;
-                           LOG_debug << httpctx->getLogName() << "Link public auth: " << auth;
+                           LOG_debug << httpctx->getLogName() << "Link public auth received";
                        }
                        else if (*typeauth == 'c')
                        {
                            assert(auth.size() == 8);
                            httpctx->nodechatauth = auth;
-                           LOG_debug << httpctx->getLogName() << "Chat link auth: " << auth;
+                           LOG_debug << httpctx->getLogName() << "Chat link auth received";
                        }
                        else if (*typeauth == 'f')
                        {
                            httpctx->nodeprivauth = auth;
-                           LOG_debug << httpctx->getLogName() << "Link private auth: " << auth;
+                           LOG_debug << httpctx->getLogName() << "Link private auth received";
                        }
                        else
                        {
@@ -38584,8 +38650,17 @@ int MegaHTTPServer::onHeaderValue(http_parser *parser, const char *at, size_t le
     size_t index;
     char *endptr;
 
+    // Only log values of headers known not to carry secrets: others, such as the WebDAV
+    // Destination or a browser's Referer, can be full link URLs (node key included).
+    // Add a header here only if its value can never contain a link, key or token.
+    static const std::set<std::string> loggableHeaders{"range",
+                                                       "depth",
+                                                       "overwrite",
+                                                       "host",
+                                                       "content-length",
+                                                       "user-agent"};
     LOG_verbose << httpctx->getLogName() << " onHeaderValue: " << httpctx->lastheader << " = "
-                << value;
+                << (loggableHeaders.count(httpctx->lastheader) ? value : "<redacted>");
     if (httpctx->lastheader == "depth")
     {
         httpctx->depth = atoi(value.c_str());
@@ -39264,7 +39339,9 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
     {
         if (!httpctx->nodehandle.size() || !httpctx->nodekey.size())
         {
-            LOG_warn << httpctx->getLogName() << "URL not found: " << httpctx->path;
+            // Not the path: a link without a trailing "/name" can still carry the key in it.
+            LOG_warn << httpctx->getLogName() << "URL not found (node handle: '"
+                     << httpctx->nodehandle << "')";
             response << "HTTP/1.1 404 Not Found\r\n"
                         "Connection: close\r\n"
                       << "\r\n";
@@ -39286,7 +39363,7 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
         else
         {
             handle httpNodeHandle = MegaApi::base64ToHandle(httpctx->nodehandle.c_str());
-            node = MegaHTTPContext::publicNodes.getCopy(httpNodeHandle).release();
+            node = httpserver->getCachedPublicNode(httpctx->nodehandle, httpctx->nodekey).release();
             if (!node)
             {
                 // Send a request to the server to get its data
@@ -39295,7 +39372,8 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
                                               TypeOfLink::FILE,
                                               httpNodeHandle,
                                               httpctx->nodekey.c_str());
-                LOG_debug << httpctx->getLogName() << "Getting public link: " << link;
+                LOG_debug << httpctx->getLogName() << "Getting public link for "
+                          << httpctx->nodehandle;
                 httpctx->megaApi->getPublicNode(link.c_str(), httpctx);
                 // getPublicNode result is processed inside httpctx onRequestFinish
                 return 0;
@@ -40377,11 +40455,18 @@ void MegaHTTPServer::processAsyncEvent(MegaTCPContext* tcpctx)
     if (httpctx->nodereceived)
     {
         httpctx->nodereceived = false;
-        if (!httpctx->node || httpctx->nodename != httpctx->node->getName())
+        // A wrong link key leaves the node undecrypted, with a placeholder name that a request
+        // could ask for, so check the key itself and not just the name.
+        if (!httpctx->node || !httpctx->node->isNodeKeyDecrypted() ||
+            httpctx->nodename != httpctx->node->getName())
         {
             if (!httpctx->node)
             {
                 LOG_warn << httpctx->getLogName() << "Public link not found";
+            }
+            else if (!httpctx->node->isNodeKeyDecrypted())
+            {
+                LOG_warn << httpctx->getLogName() << "Invalid key for public link";
             }
             else
             {
@@ -40577,31 +40662,57 @@ void MegaHTTPServer::sendNextBytes(MegaHTTPContext *httpctx)
 
 std::atomic_uint32_t MegaHTTPContext::nextId{0u};
 
-// Decide by the number of parallel public file link video streaming likely to be.
-// 16 might be enough
-constexpr std::size_t MAX_PUBLIC_NODES_CAPACITY = 16;
-
-PublicNodeCache MegaHTTPContext::publicNodes{MAX_PUBLIC_NODES_CAPACITY};
-
-PublicNodeCache::PublicNodeCache(std::size_t capacity):
-    mNodes{capacity}
+PublicNodeCache::PublicNodeCache(std::size_t capacity, std::chrono::steady_clock::duration ttl):
+    mNodes{capacity},
+    mTtl{ttl}
 {}
 
-unique_ptr<MegaNode> PublicNodeCache::getCopy(handle h)
+std::string PublicNodeCache::cacheKey(const std::string& base64Handle, const std::string& base64Key)
 {
-    const std::lock_guard l{mMutex};
-    if (const std::optional<shared_ptr<MegaNode>> ptr = mNodes.get(h); ptr && *ptr)
-    {
-        return unique_ptr<MegaNode>{(*ptr)->copy()};
-    }
-
-    return nullptr;
+    return base64Handle + '!' + base64Key;
 }
 
-void PublicNodeCache::put(handle h, const std::shared_ptr<MegaNode> ptr)
+unique_ptr<MegaNode> PublicNodeCache::getCopy(const std::string& base64Handle,
+                                              const std::string& base64Key)
+{
+    const std::string cceKey = cacheKey(base64Handle, base64Key);
+    const std::lock_guard l{mMutex};
+    const std::optional<CacheEntry> entry = mNodes.get(cceKey);
+    if (!entry || !entry->mNode)
+    {
+        return nullptr;
+    }
+
+    if (std::chrono::steady_clock::now() >= entry->mExpiry)
+    {
+        mNodes.erase(cceKey);
+        return nullptr;
+    }
+
+    return unique_ptr<MegaNode>{entry->mNode->copy()};
+}
+
+void PublicNodeCache::put(MegaNode& node)
+{
+    const std::unique_ptr<char[]> base64Handle{node.getBase64Handle()};
+    const std::unique_ptr<char[]> base64Key{node.getBase64Key()};
+
+    if (!base64Handle || !base64Key)
+    {
+        return;
+    }
+
+    std::shared_ptr<MegaNode> copy{node.copy()};
+
+    const std::lock_guard l{mMutex};
+    mNodes.put(cacheKey(base64Handle.get(), base64Key.get()),
+               CacheEntry{std::chrono::steady_clock::now() + mTtl, std::move(copy)});
+}
+
+void PublicNodeCache::clear()
 {
     const std::lock_guard l{mMutex};
-    mNodes.put(h, std::move(ptr));
+    mNodes.clear();
 }
 
 m_off_t MegaHTTPContext::CacheFile::availableBytes() const
@@ -40846,9 +40957,9 @@ void MegaHTTPContext::onRequestFinish(MegaApi *, MegaRequest *request, MegaError
     {
         node = request->getPublicMegaNode();
         nodereceived = true;
-        if (node)
+        if (node && node->isNodeKeyDecrypted())
         {
-            publicNodes.put(node->getHandle(), shared_ptr<MegaNode>{node->copy()});
+            httpserver->cachePublicNode(*node);
         }
     }
     uv_async_send(&asynchandle);

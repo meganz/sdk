@@ -103,3 +103,24 @@ TEST(LRUCache, eraseMissingElement)
     ASSERT_EQ(lru.size(), 1u);
     ASSERT_TRUE(lru.get(1).has_value());
 }
+
+/**
+ * @brief Test container LRUCache removing every element.
+ */
+TEST(LRUCache, clearRemovesAllElements)
+{
+    LRUCache<int, std::string> lru(3);
+
+    addElementToLRU(lru, 1);
+    addElementToLRU(lru, 2);
+
+    lru.clear();
+
+    ASSERT_EQ(lru.size(), 0u);
+    ASSERT_FALSE(lru.get(1).has_value());
+    ASSERT_FALSE(lru.get(2).has_value());
+
+    // still usable after clearing
+    addElementToLRU(lru, 3);
+    ASSERT_EQ(lru.size(), 1u);
+}
