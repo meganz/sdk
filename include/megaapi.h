@@ -109,6 +109,8 @@ class MegaTransferList;
 class MegaFolderInfo;
 class MegaTimeZoneDetails;
 class MegaPushNotificationSettings;
+class MegaPinnedItem;
+class MegaPinnedItemList;
 class MegaBackgroundMediaUpload;
 class MegaCancelToken;
 class MegaUploadOptions;
@@ -1917,6 +1919,153 @@ public:
     virtual ~MegaBackupInfoList() = default;
 };
 
+/**
+ * @brief Represents a node that the user pinned
+ *
+ * Pinned items are stored per account and shared by all its sessions, so that an app can show the
+ * same handful of nodes on its home screen wherever the user signs in. Use MegaApi::pinNode,
+ * MegaApi::unpinNode, MegaApi::resetPinnedItems and MegaApi::getPinnedItems to manage them.
+ *
+ * Objects of this class aren't live, they are snapshots taken when the object was created.
+ */
+class MegaPinnedItem
+{
+public:
+    virtual ~MegaPinnedItem();
+
+    /**
+     * @brief Creates a copy of this MegaPinnedItem object
+     *
+     * The resulting object is fully independent of the source MegaPinnedItem, so it will be valid
+     * after the original object is deleted.
+     *
+     * You are the owner of the returned object
+     *
+     * @return Copy of the MegaPinnedItem object
+     */
+    virtual MegaPinnedItem* copy() const;
+
+    /**
+     * @brief Returns the handle of the pinned node
+     *
+     * This is the handle of the node MegaPinnedItem::getMegaNode returns, so the two always name
+     * the same node. When an overwrite has turned the pinned node into a previous file version,
+     * that is the current version of the file rather than the node the item was pinned with.
+     *
+     * When no such node is left in the account, and MegaPinnedItem::getMegaNode is therefore
+     * null, this is the handle the record holds. Pass it to MegaApi::unpinNode to remove a record
+     * whose node is gone.
+     */
+    virtual MegaHandle getNodeHandle() const;
+
+    /**
+     * @brief Returns when the node was pinned, in seconds since the epoch
+     *
+     * Zero when the stored record carried no readable timestamp.
+     */
+    virtual int64_t getTimestamp() const;
+
+    /**
+     * @brief Returns the position of this item in the order chosen by the user, counting from 0
+     *
+     * This is also the position of the item in the MegaPinnedItemList it came from.
+     */
+    virtual int getPosition() const;
+
+    /**
+     * @brief Returns whether the pinned node can still be reached
+     *
+     * Pinned items are not tied to the lifetime of their nodes, so a record outlives the removal
+     * of its node and the revocation of the incoming share it lived in. This returns false in
+     * those cases, as well as when the node is in the rubbish bin or the share holding it no
+     * longer gives read access, so that the app can show the item as unavailable. Removing it is
+     * left to the user. Read-only shares remain accessible.
+     *
+     * False does not mean MegaPinnedItem::getMegaNode is null: a node that is out of reach but
+     * still in the account, such as one in the rubbish bin, is still reported there.
+     *
+     * This is evaluated when MegaApi::getPinnedItems is called, so an item can become accessible
+     * again, for instance when the node is restored from the rubbish bin or the share is
+     * reinstated.
+     */
+    virtual bool isAccessible() const;
+
+    /**
+     * @brief Returns the pinned node, so that the app does not have to look it up
+     *
+     * Null only when there is no such node left in the account: it was deleted for good, or the
+     * incoming share holding it was revoked and its nodes purged. A node that merely cannot be
+     * reached is still returned, with MegaPinnedItem::isAccessible false, so that the app can
+     * label an unavailable item.
+     *
+     * If an overwrite turns the pinned node into a previous file version, this follows the version
+     * chain and returns the current version, which is the node MegaPinnedItem::getNodeHandle
+     * names as well. Either handle identifies the pinned file while the version chain remains in
+     * the account. The SDK also tries to store the current handle, so that the record can survive
+     * the removal of the version it was made with; that attempt is made in the background and can
+     * fail. Should two records end up naming one file, they are reported as one item and merged
+     * into one record by the next write.
+     *
+     * It is a snapshot taken when the list was built and does not follow later changes to the
+     * node.
+     *
+     * You take the ownership of the returned value
+     *
+     * @return The pinned node, or null if no such node is left in the account
+     */
+    virtual MegaNode* getMegaNode() const;
+
+protected:
+    MegaPinnedItem();
+};
+
+/**
+ * @brief List of MegaPinnedItem objects
+ *
+ * A MegaPinnedItemList has the ownership of the MegaPinnedItem objects that it contains, so they
+ * will be valid only until the MegaPinnedItemList is deleted. If you want to retain a
+ * MegaPinnedItem returned by a MegaPinnedItemList, use MegaPinnedItem::copy.
+ *
+ * Items are ordered by the position the user chose for them.
+ *
+ * Objects of this class are immutable.
+ */
+class MegaPinnedItemList
+{
+public:
+    virtual ~MegaPinnedItemList();
+
+    /**
+     * @brief Returns the MegaPinnedItem at the position i in the MegaPinnedItemList
+     *
+     * The MegaPinnedItemList retains the ownership of any returned MegaPinnedItem. It will be
+     * valid only until the MegaPinnedItemList is deleted. If you want to retain a MegaPinnedItem
+     * returned by this function, use MegaPinnedItem::copy.
+     *
+     * If the index is >= the size of the list, this function returns null.
+     *
+     * @param i Position of the instance that we want to get from the list
+     * @return Instance at position i in the list
+     */
+    virtual const MegaPinnedItem* get(unsigned int i) const;
+
+    /**
+     * @brief Returns the number of MegaPinnedItem instances in the list
+     */
+    virtual unsigned int size() const;
+
+    /**
+     * @brief Creates a copy of this MegaPinnedItemList object
+     *
+     * You are the owner of the returned object
+     *
+     * @return Copy of the MegaPinnedItemList object
+     */
+    virtual MegaPinnedItemList* copy() const;
+
+protected:
+    MegaPinnedItemList();
+};
 
 /**
  * @brief Represents a Set in MEGA
@@ -2386,6 +2535,7 @@ class MegaUser
          */
         virtual int64_t getTimestamp();
 
+        // clang-format off
         enum : uint64_t
         {
             CHANGE_TYPE_AUTHRING                    = 0x01,
@@ -2419,9 +2569,12 @@ class MegaUser
             CHANGE_TYPE_COOKIE_SETTINGS             = 0x10000000,
             CHANGE_TYPE_NO_CALLKIT                  = 0x20000000,
             CHANGE_APPS_PREFS                       = 0x40000000,
-            CHANGE_CC_PREFS = 0x80000000,
-            CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP = 0x100000000ULL,
+            CHANGE_CC_PREFS                         = 0x80000000,
+            CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP      = 0x100000000ULL,
+            CHANGE_TYPE_PINNED_ITEMS                = 0x200000000ULL,
         };
+
+        // clang-format on
 
         /**
          * @brief Returns true if this user has an specific change
@@ -2532,6 +2685,9 @@ class MegaUser
          * - MegaUser::CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP = 0x100000000
          * Check if the timestamp for clearing recent actions history has changed
          *
+         * - MegaUser::CHANGE_TYPE_PINNED_ITEMS = 0x200000000
+         * Check if the pinned-items attribute has changed or its cached value was invalidated
+         *
          * @return true if this user has an specific change
          */
         virtual bool hasChanged(uint64_t changeType);
@@ -2633,7 +2789,9 @@ class MegaUser
          * - MegaUser::CHANGE_CC_PREFS       = 0x80000000
          * Check if content consumption prefs have changed
          *
-         * Check if backup names have changed         */
+         * - MegaUser::CHANGE_TYPE_PINNED_ITEMS = 0x200000000
+         * Check if the pinned-items attribute has changed or its cached value was invalidated
+         */
         virtual uint64_t getChanges();
 
         /**
@@ -6518,6 +6676,20 @@ class MegaRequest
          * @return list of all backups
          */
         virtual MegaBackupInfoList* getMegaBackupInfoList() const;
+
+        /**
+         * @brief Returns the pinned items, in the order chosen by the user
+         *
+         * The SDK retains the ownership of the returned value. It will be valid until the
+         * MegaRequest object is deleted, so use MegaPinnedItemList::copy to keep it past the
+         * MegaRequestListener::onRequestFinish that reported it.
+         *
+         * This value is valid for these requests:
+         * - MegaApi::getPinnedItems
+         *
+         * @return List of pinned items
+         */
+        virtual MegaPinnedItemList* getMegaPinnedItemList() const;
 
 #ifdef ENABLE_SYNC
         /**
@@ -12203,6 +12375,7 @@ class MegaApi
                 52, // private - encrypted - byte array - non-versioned
             USER_ATTR_LAST_PURGE_ACKNOWLEDGED =
                 53, // private - non-encrypted - char array - non-versioned
+            USER_ATTR_PINNED_ITEMS = 54, // private - encrypted - byte array (TLV) - versioned
         };
 
         enum {
@@ -22028,6 +22201,153 @@ class MegaApi
          */
 
         void clearRecentActionHistory(MegaTimeStamp until, MegaRequestListener* listener = nullptr);
+
+        /**
+         * @brief Pin a node
+         *
+         * Pinned items are stored in the MegaApi::USER_ATTR_PINNED_ITEMS user attribute, so they
+         * are shared by every session of the account. Changes are reported to the originating and
+         * other sessions through MegaListener::onUsersUpdate or MegaGlobalListener::onUsersUpdate
+         * with MegaUser::CHANGE_TYPE_PINNED_ITEMS.
+         *
+         * A new item is appended after the ones already pinned. Pinning a node that is already
+         * pinned succeeds without writing anything and leaves the existing order untouched.
+         *
+         * While version history links an old and current file handle, either identifies the same
+         * pinned file, so pinning it again is still a no-op.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_SET_ATTR_USER.
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getParamType - Returns MegaApi::USER_ATTR_PINNED_ITEMS
+         * - MegaRequest::getNodeHandle - Returns the handle of the node to pin
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EARGS - @p nodeHandle is not a valid node handle
+         * - MegaError::API_ENOENT - The handle is not already pinned and the node does not exist
+         * - MegaError::API_ETOOMANY - The maximum number of stored pinned-item records has been
+         *   reached
+         * - MegaError::API_EACCESS - There is no logged-in account
+         * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+         *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+         *   response to MegaUser::CHANGE_TYPE_PINNED_ITEMS, call MegaApi::getPinnedItems and use
+         *   the current list to decide whether this operation should be retried.
+         *
+         * @param nodeHandle Handle of the node to pin
+         * @param listener MegaRequestListener to track this request
+         */
+        void pinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
+
+        /**
+         * @brief Unpin a node
+         *
+         * The records of the other pinned items are left intact. Unpinning a node that is not
+         * pinned succeeds without writing anything.
+         *
+         * While version history links them, the handle from MegaPinnedItem::getMegaNode works as
+         * well as MegaPinnedItem::getNodeHandle. Should more than one record identify that file,
+         * all of them are removed.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_SET_ATTR_USER.
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getParamType - Returns MegaApi::USER_ATTR_PINNED_ITEMS
+         * - MegaRequest::getNodeHandle - Returns the handle of the node to unpin
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EARGS - @p nodeHandle is not a valid node handle
+         * - MegaError::API_EACCESS - There is no logged-in account
+         * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+         *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+         *   response to MegaUser::CHANGE_TYPE_PINNED_ITEMS, call MegaApi::getPinnedItems and use
+         *   the current list to decide whether this operation should be retried.
+         *
+         * @param nodeHandle Handle of the node to unpin
+         * @param listener MegaRequestListener to track this request
+         */
+        void unpinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
+
+        /**
+         * @brief Replace the whole set of pinned items
+         *
+         * This is how the order is changed: the position of each item is the position of its
+         * handle in @p orderedHandles. A handle naming a file that is already pinned keeps that
+         * item's timestamp; the rest are timestamped now. Handles left out are unpinned, so an
+         * empty list removes every pinned item.
+         *
+         * While version history links them, the handle from MegaPinnedItem::getMegaNode matches the
+         * same record as MegaPinnedItem::getNodeHandle. Two handles identifying one file count as a
+         * repeat and are rejected.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_SET_ATTR_USER.
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getParamType - Returns MegaApi::USER_ATTR_PINNED_ITEMS
+         * - MegaRequest::getMegaHandleList - Returns the requested order
+         *
+         * A handle naming a file that is already pinned is kept even when its node is no longer
+         * reachable, so that a list holding an inaccessible item can be reordered without losing
+         * it. Any other handle must refer to a node that exists.
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EARGS - @p orderedHandles is null, or contains an invalid handle, or a
+         * handle repeated either literally or by naming a file another handle in the list names
+         * - MegaError::API_ENOENT - A handle that names no already pinned file does not refer to
+         *   an existing node
+         * - MegaError::API_ETOOMANY - More handles were given than may be pinned at a time
+         * - MegaError::API_EACCESS - There is no logged-in account
+         * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+         *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+         *   response to MegaUser::CHANGE_TYPE_PINNED_ITEMS, call MegaApi::getPinnedItems, then
+         *   reconcile the current list and submit a new order if needed. Do not blindly retry the
+         *   same order because it was based on stale state and could discard concurrent changes.
+         *
+         * @param orderedHandles Handles to pin, in the order they should be shown
+         * @param listener MegaRequestListener to track this request
+         */
+        void resetPinnedItems(const MegaHandleList* orderedHandles,
+                              MegaRequestListener* listener = NULL);
+
+        /**
+         * @brief Returns the pinned items, in the order chosen by the user
+         *
+         * The SDK keeps a copy in memory, so in the ordinary case the list is already there and
+         * no request is sent to the API. It is not there while a refreshed value is on its way,
+         * and then this waits for it rather than answering that the list is unknown.
+         *
+         * Read the list whenever you need it:
+         *
+         * - to fill it the first time, no earlier than the MegaApi::fetchNodes completion. No
+         *   notification precedes that, so do not wait for one;
+         * - in response to MegaListener::onUsersUpdate or MegaGlobalListener::onUsersUpdate
+         *   carrying MegaUser::CHANGE_TYPE_PINNED_ITEMS;
+         * - on MegaListener::onNodesUpdate or MegaGlobalListener::onNodesUpdate. The node each
+         *   item stands for is read from the node tree when the list is built, so
+         *   MegaPinnedItem::getMegaNode and MegaPinnedItem::isAccessible are snapshots that a
+         *   change to the node makes stale. Such a change produces <b>no</b>
+         *   MegaUser::CHANGE_TYPE_PINNED_ITEMS of its own.
+         *
+         * This reports the list as it stands when the request runs, not later changes to it, so
+         * read it again on each of the updates above.
+         *
+         * An empty list means that nothing is pinned.
+         *
+         * When a stored handle names an older version of its file, the SDK may asynchronously
+         * update the attribute with the current handle. This does not affect the list reported
+         * here. A successful update is reported through MegaUser::CHANGE_TYPE_PINNED_ITEMS.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_GET_ATTR_USER
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getParamType - Returns the value MegaApi::USER_ATTR_PINNED_ITEMS
+         *
+         * Valid data in the MegaRequest object received in onRequestFinish when the error code
+         * is MegaError::API_OK:
+         * - MegaRequest::getMegaPinnedItemList - Returns the list of pinned items. The request
+         * owns it, so use MegaPinnedItemList::copy to keep it past the callback.
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EACCESS - There is no logged-in account
+         *
+         * @param listener MegaRequestListener to track this request
+         */
+        void getPinnedItems(MegaRequestListener* listener);
 
         /**
          * @brief Process a node tree using a MegaTreeProcessor implementation

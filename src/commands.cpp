@@ -4658,6 +4658,7 @@ bool CommandGetUserData::procresult(Result r, JSON& json)
     string s4container, s4containerVersion;
     string devOpt, devOptVersion;
     string rcts, rctsVersion;
+    string pin, pinVersion;
     string lastPurgeAcknowledged, versionLastPurgeAcknowledged;
 
     bool uspw = false;
@@ -5112,6 +5113,12 @@ bool CommandGetUserData::procresult(Result r, JSON& json)
         case makeNameid("*!rcts"):
         {
             parseUserAttribute(json, rcts, rctsVersion);
+            break;
+        }
+
+        case makeNameid("*!pin"):
+        {
+            parseUserAttribute(json, pin, pinVersion);
             break;
         }
 
@@ -5625,6 +5632,11 @@ bool CommandGetUserData::procresult(Result r, JSON& json)
                                                                rcts,
                                                                rctsVersion,
                                                                ATTR_RECENT_CLEAR_TIMESTAMP);
+
+                // "*!pin" comes back with the login response, cache it directly without a separate
+                // `uga`.
+                changes |=
+                    updatePrivateEncryptedUserAttribute(u, pin, pinVersion, ATTR_PINNED_ITEMS);
 
                 if (!lastPurgeAcknowledged.empty() || !versionLastPurgeAcknowledged.empty())
                 {

@@ -36,6 +36,7 @@ set(SDKLIB_HEADERS
     include/mega/autocomplete.h
     include/mega/serialize64.h
     include/mega/nodemanager.h
+    include/mega/pinned_items.h
     include/mega/setandelement.h
     include/mega/testhooks.h
     include/mega/share.h
@@ -142,6 +143,7 @@ set(SDKLIB_SOURCES
     src/megaclientprefs.cpp
     src/node.cpp
     src/pendingcontactrequest.cpp
+    src/pinned_items.cpp
     src/textchat.cpp
     src/proxy.cpp
     src/pubkeyaction.cpp

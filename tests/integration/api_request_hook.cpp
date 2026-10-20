@@ -5,6 +5,7 @@
 #include "mega.h"
 
 #include <algorithm>
+#include <mutex>
 #include <utility>
 
 using namespace mega;
@@ -65,49 +66,49 @@ std::string commandStringArg(const std::string& command, const std::string& argN
     return command.substr(valueStart, valueEnd - valueStart);
 }
 
-ScopedHttpReqPostHook::ScopedHttpReqPostHook(Hook hook):
-    mHook{std::move(hook)},
-    mPrev{globalMegaTestHooks.onHttpReqPost}
+ScopedHttpReqPostHook::ScopedHttpReqPostHook(Hook hook)
 {
-    globalMegaTestHooks.onHttpReqPost = [this](HttpReq* req)
+    // The SDK threads read the hook under this lock.
+    std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+    mPrev = globalMegaTestHooks.onHttpReqPost;
+    globalMegaTestHooks.onHttpReqPost = [prev = mPrev, hook = std::move(hook)](HttpReq* req)
     {
-        return (mPrev && mPrev(req)) || (mHook && mHook(req));
+        return (prev && prev(req)) || (hook && hook(req));
     };
 }
 
 ScopedHttpReqPostHook::~ScopedHttpReqPostHook()
 {
+    std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
     globalMegaTestHooks.onHttpReqPost = std::move(mPrev);
 }
 
 ScopedApiErrorInjector::ScopedApiErrorInjector(const error e,
                                                std::optional<ExtraInfo> extraInfo,
                                                CommandPredicate accept):
-    mError{e},
-    mExtraInfo{std::move(extraInfo)},
-    mAccept{std::move(accept)},
-    mHook{[this](HttpReq* req)
+    mState{new State{e, std::move(extraInfo), std::move(accept)}},
+    mHook{[state = mState](HttpReq* req)
           {
-              return injectError(req);
+              return injectError(*state, req);
           }}
 {}
 
-bool ScopedApiErrorInjector::injectError(HttpReq* const req)
+bool ScopedApiErrorInjector::injectError(State& state, HttpReq* const req)
 {
     if (!req || req->type != REQ_JSON || !req->out)
         return false;
 
     const auto commands = splitApiCommands(*req->out);
-    if (!mAccept || std::none_of(commands.begin(), commands.end(), mAccept))
+    if (!state.accept || std::none_of(commands.begin(), commands.end(), state.accept))
         return false;
 
     // An error with extra info is an object; a bare one is just its code. Command::checkError
     // reads both, per command.
-    const std::string answer = mExtraInfo ?
-                                   "{\"err\":" + std::to_string(static_cast<int>(mError)) +
-                                       ",\"u\":" + std::to_string(mExtraInfo->userStatus) +
-                                       ",\"l\":" + std::to_string(mExtraInfo->linkStatus) + "}" :
-                                   std::to_string(static_cast<int>(mError));
+    const std::string answer =
+        state.extraInfo ? "{\"err\":" + std::to_string(static_cast<int>(state.error)) +
+                              ",\"u\":" + std::to_string(state.extraInfo->userStatus) +
+                              ",\"l\":" + std::to_string(state.extraInfo->linkStatus) + "}" :
+                          std::to_string(static_cast<int>(state.error));
 
     std::string reply{"["};
     for (size_t i = 0; i < commands.size(); ++i)
@@ -118,7 +119,7 @@ bool ScopedApiErrorInjector::injectError(HttpReq* const req)
     }
     reply += ']';
 
-    LOG_info << "SIMULATING ERROR " << mError << " for an API request with " << commands.size()
+    LOG_info << "SIMULATING ERROR " << state.error << " for an API request with " << commands.size()
              << " command(s): " << reply;
 
     req->in = std::move(reply);
@@ -126,7 +127,7 @@ bool ScopedApiErrorInjector::injectError(HttpReq* const req)
     req->contentlength = static_cast<m_off_t>(req->in.size());
     req->bufpos = req->contentlength;
     req->status = REQ_SUCCESS;
-    mFired = true;
+    state.fired = true;
     return true;
 }
 

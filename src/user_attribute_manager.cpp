@@ -50,11 +50,11 @@ bool UserAttributeManager::setIfNewVersion(attr_t at, const string& value, const
             /*
              * In case we previously has marked an attr as expired, due to a version mismatch, and
              * we later receive the same attr version that we keep with expired status, we should
-             * restore it's valid status.
+             * restore its valid status and value in case the local copy is no longer readable.
              *
              * This prevent that an expired attr get stucked with expired status.
              */
-            attr.setValid();
+            set(at, value, version);
             return true;
         }
         return false;

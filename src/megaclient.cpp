@@ -5509,6 +5509,7 @@ void MegaClient::locallogout(bool removecaches, [[maybe_unused]] bool keepSyncsC
     mAuthRings.clear();
     mAuthRingsTemp.clear();
     mPendingContactKeys.clear();
+    mPinnedItems.clear();
 
     reportLoggedInChanges();
     mLastLoggedInReportedState = NOTLOGGEDIN;
@@ -7774,6 +7775,7 @@ void MegaClient::sc_userattr(JSON& json)
                                     case ATTR_DISABLE_VERSIONS:
                                     case ATTR_STORAGE_STATE:
                                     case ATTR_RECENT_CLEAR_TIMESTAMP:
+                                    case ATTR_PINNED_ITEMS:
                                     {
                                         if ((type == ATTR_AUTHRING || type == ATTR_AUTHCU255) &&
                                             mKeyManager.generation())
@@ -17123,6 +17125,69 @@ void MegaClient::initializekeys()
         clearKeys();
         return;
     }
+}
+
+const PinnedItems* MegaClient::pinnedItems()
+{
+    User* const u = ownuser();
+    if (!isClientType(ClientType::DEFAULT) || !u)
+    {
+        // Only a logged-in full client can have pinned items; otherwise, return a settled empty
+        // list rather than an unknown result.
+        mPinnedItems.clear();
+        return &mPinnedItems;
+    }
+
+    // Never fetched before, or a change elsewhere made the cached value stale. Whatever is to
+    // replace it is fetched elsewhere; until it arrives there is no answer to give.
+    const UserAttribute* const attribute = u->getAttribute(ATTR_PINNED_ITEMS);
+    if (!attribute || attribute->isExpired())
+    {
+        mPinnedItems.clear();
+        return nullptr;
+    }
+
+    // The attribute does not exist, so nothing is pinned. Return an empty list, not null.
+    if (attribute->isNotExisting())
+    {
+        mPinnedItems.clear();
+        return &mPinnedItems;
+    }
+
+    // There's already a decoded copy from this version, return it directly.
+    if (mPinnedItems.isDecodedFrom(attribute->version()))
+    {
+        return &mPinnedItems;
+    }
+
+    // The attribute exists but holds no records, return the empty list and also mark the
+    // version so the next call will return directly from the above check.
+    if (attribute->value().empty())
+    {
+        mPinnedItems.clearFrom(attribute->version());
+        return &mPinnedItems;
+    }
+
+    // A version that has not been decoded yet. Decode it now and return it accordingly.
+    const std::unique_ptr<string_map> records{tlv::containerToRecords(attribute->value(), key)};
+    if (!records)
+    {
+        // This value cannot be decoded. Every path that caches a value from the API validates
+        // it first, so it can only have come from the state cache on disk. Expiring it is what
+        // lets a later read, or a write queued behind one, fetch a replacement; the value that
+        // arrives takes the damaged one's place and raises the change itself.
+        LOG_err << "Cannot extract TLV records for " << User::attr2string(ATTR_PINNED_ITEMS);
+        u->setAttributeExpired(ATTR_PINNED_ITEMS);
+        mPinnedItems.clear();
+        return nullptr;
+    }
+
+    if (!mPinnedItems.decodeFrom(*records, attribute->version()))
+    {
+        LOG_warn << "Some pinned items could not be read";
+    }
+
+    return &mPinnedItems;
 }
 
 void MegaClient::loadAuthrings()
