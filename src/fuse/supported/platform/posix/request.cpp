@@ -16,21 +16,18 @@ void Request::reply(T&& responder)
     // Sanity.
     assert(mRequest);
 
-    while (true)
+    // libfuse releases the request whether or not the reply could be sent,
+    // so a reply must never be attempted twice: a second attempt would use
+    // a request that has already been freed.
+    auto result = responder(mRequest);
+
+    if (!result)
     {
-        auto result = responder(mRequest);
-
-        if (result == -EINTR)
-            continue;
-
-        if (!result)
-        {
-            FUSEDebugF("Response sent for request: %p", mRequest);
-            return;
-        }
-
-        FUSEErrorF("Unable to send response for request: %p: %s", mRequest, std::strerror(-result));
+        FUSEDebugF("Response sent for request: %p", mRequest);
+        return;
     }
+
+    FUSEErrorF("Unable to send response for request: %p: %s", mRequest, std::strerror(-result));
 }
 
 Request::Request(fuse_req_t request):
