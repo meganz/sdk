@@ -2407,6 +2407,25 @@ private:
     CompletionCallback mCompletion;
 };
 
+class MEGA_API CommandGetS4TransferUsage: public Command
+{
+public:
+    using CompletionCallback = std::function<void(const Error& /*e*/,
+                                                  std::map<std::string, int64_t>&& /*daily*/,
+                                                  std::optional<int64_t> /*used*/,
+                                                  int64_t /*maximumAllowance*/)>;
+    CommandGetS4TransferUsage(MegaClient*,
+                              int fromDate,
+                              int toDate,
+                              bool overallUsage,
+                              CompletionCallback&& completion);
+    bool procresult(Result, JSON&) override;
+
+private:
+    CompletionCallback mCompletion;
+    bool mOverallUsage;
+};
+
 } // namespace
 
 #endif

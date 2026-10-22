@@ -21725,6 +21725,110 @@ TEST_F(SdkTest, CreateNodeTreeWithOneDirectoryAndS4Attribute)
     ASSERT_STREQ(s4AttributeValue.c_str(), directoryNode->getS4());
 }
 
+/**
+ * @brief MegaApi::getS4TransferUsage: local argument check and server round trip
+ */
+TEST_F(SdkTest, GetS4TransferUsage)
+{
+    LOG_info << "___TEST GetS4TransferUsage";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    const auto query = [this](int fromDate, int toDate, bool overallUsage)
+    {
+        auto tracker = std::make_unique<RequestTracker>(megaApi[0].get());
+        megaApi[0]->getS4TransferUsage(fromDate, toDate, overallUsage, tracker.get());
+        tracker->waitForResult();
+        return tracker;
+    };
+
+    // fromDate after toDate is rejected before reaching the API
+    {
+        const auto tracker = query(20261014, 20261001, false);
+        EXPECT_EQ(API_EARGS, tracker->result);
+    }
+
+    // a date that isn't a real calendar date is rejected before reaching the API
+    {
+        const auto tracker = query(20261399, 0, false);
+        EXPECT_EQ(API_EARGS, tracker->result);
+    }
+
+    // without S4 the API answers EACCESS, otherwise today's usage
+    const bool s4Enabled = megaApi[0]->isS4Enabled();
+    {
+        const auto tracker = query(0, 0, true);
+        ASSERT_TRUE(tracker->request);
+        EXPECT_EQ(MegaRequest::TYPE_GET_S4_TRANSFER_USAGE, tracker->request->getType());
+        EXPECT_TRUE(tracker->request->getFlag());
+
+        // S4 transfer quota is only consumed by downloads through an S4 link, and S4 cannot
+        // currently be enabled or disabled for Pro accounts through the SDK, so s4Enabled is
+        // always false. Update this test once the s4r and s4a commands are integrated to
+        // deactivate and activate S4.
+        if (!s4Enabled)
+        {
+            EXPECT_EQ(API_EACCESS, tracker->result);
+            EXPECT_EQ(-1, tracker->request->getNumber());
+            EXPECT_EQ(-1, tracker->request->getTotalBytes());
+            return;
+        }
+
+        ASSERT_EQ(API_OK, tracker->result);
+        EXPECT_GE(tracker->request->getNumber(), 0);
+        EXPECT_GT(tracker->request->getTotalBytes(), 0);
+
+        const MegaStringIntegerMap* daily = tracker->request->getMegaStringIntegerMap();
+        ASSERT_THAT(daily, ::testing::NotNull());
+        ASSERT_EQ(1, daily->size()) << "only today was requested";
+
+        std::unique_ptr<MegaStringList> keys{daily->getKeys()};
+        const std::string date{keys->get(0)};
+        EXPECT_EQ(8u, date.size()) << date;
+        EXPECT_TRUE(std::all_of(date.begin(),
+                                date.end(),
+                                [](unsigned char c)
+                                {
+                                    return std::isdigit(c);
+                                }))
+            << date;
+
+        std::unique_ptr<MegaIntegerList> bytes{daily->get(date.c_str())};
+        ASSERT_EQ(1, bytes->size());
+        EXPECT_GE(bytes->get(0), 0);
+    }
+
+    // without overall usage the number keeps its -1 default
+    {
+        const auto tracker = query(0, 0, false);
+        ASSERT_EQ(API_OK, tracker->result);
+        EXPECT_FALSE(tracker->request->getFlag());
+        EXPECT_EQ(-1, tracker->request->getNumber());
+    }
+}
+
+/**
+ * @brief MegaApi::getS4TransferUsage: rejected locally when not logged in
+ */
+TEST_F(SdkTest, GetS4TransferUsageNotLoggedIn)
+{
+    LOG_info << "___TEST GetS4TransferUsageNotLoggedIn";
+
+    // A MegaApi that never logs in (cache idx 91, away from the fixture accounts)
+    MegaApiTestPointer api = newMegaApi(APP_KEY.c_str(),
+                                        megaApiCacheFolder(91).c_str(),
+                                        USER_AGENT.c_str(),
+                                        unsigned(THREADS_PER_MEGACLIENT));
+    ASSERT_NE(api.get(), nullptr);
+
+    RequestTracker tracker{api.get()};
+    api->getS4TransferUsage(0, 0, true, &tracker);
+    ASSERT_EQ(API_EACCESS, tracker.waitForResult());
+    ASSERT_TRUE(tracker.request);
+    EXPECT_EQ(MegaRequest::TYPE_GET_S4_TRANSFER_USAGE, tracker.request->getType());
+    EXPECT_EQ(-1, tracker.request->getNumber());
+    EXPECT_EQ(-1, tracker.request->getTotalBytes());
+}
+
 template <typename T>
 std::time_t timePointToTimeT(T timePoint)
 {

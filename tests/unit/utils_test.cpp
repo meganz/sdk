@@ -1262,6 +1262,26 @@ TEST(JSON, stripWhitespace)
     ASSERT_EQ(computed, expected);
 }
 
+TEST(Utils, isValidYyyymmdd)
+{
+    EXPECT_TRUE(isValidYyyymmdd(20261019));
+    EXPECT_TRUE(isValidYyyymmdd(19700101));
+    EXPECT_TRUE(isValidYyyymmdd(20240229)); // leap year
+    EXPECT_TRUE(isValidYyyymmdd(20000229)); // divisible by 400
+    EXPECT_TRUE(isValidYyyymmdd(20261231));
+
+    EXPECT_FALSE(isValidYyyymmdd(0));
+    EXPECT_FALSE(isValidYyyymmdd(123));
+    EXPECT_FALSE(isValidYyyymmdd(-20261019));
+    EXPECT_FALSE(isValidYyyymmdd(19691231)); // before 1970
+    EXPECT_FALSE(isValidYyyymmdd(20230229)); // not a leap year
+    EXPECT_FALSE(isValidYyyymmdd(19000229)); // divisible by 100, not 400
+    EXPECT_FALSE(isValidYyyymmdd(20261300)); // month 13
+    EXPECT_FALSE(isValidYyyymmdd(20260000)); // month 0
+    EXPECT_FALSE(isValidYyyymmdd(20260431)); // April has 30 days
+    EXPECT_FALSE(isValidYyyymmdd(20261000)); // day 0
+}
+
 TEST(Utils, replace_char)
 {
     ASSERT_EQ(Utils::replace(string(""), '*', '@'), "");

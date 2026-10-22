@@ -12891,6 +12891,41 @@ public class MegaApiJava {
     }
 
     /**
+     * @brief Get the per-day S4 transfer usage of the account
+     * <p>
+     * Dates are integers in YYYYMMDD format (UTC). Pass 0 for today.
+     * <p>
+     * The associated request type with this request is MegaRequest::TYPE_GET_S4_TRANSFER_USAGE
+     * Valid data in the MegaRequest object received on callbacks:
+     * - MegaRequest::getFlag - Returns overallUsage
+     * <p>
+     * Valid data in the MegaRequest object received in onRequestFinish when the error code
+     * is MegaError::API_OK:
+     * - MegaRequest::getMegaStringIntegerMap - Returns a map of date (YYYYMMDD) to bytes used
+     * that day. Days with no usage are 0; dates before account creation or after today are omitted.
+     * - MegaRequest::getNumber - Returns the bytes used since the start of the active quota
+     * period, or -1 if overallUsage is false
+     * - MegaRequest::getTotalBytes - Returns the maximum S4 transfer allowance in bytes, or
+     * -1 if the server didn't return it
+     * <p>
+     * On the onRequestFinish error, the error code associated to the MegaError can be:
+     * - MegaError::API_EACCESS - Not logged in, S4 is not enabled, or there is no active
+     * transfer quota
+     * - MegaError::API_EARGS - Invalid dates, fromDate is after toDate, or fromDate is in the
+     * future
+     *
+     * @param fromDate     Start of the range (YYYYMMDD), or 0 for today
+     * @param toDate       End of the range (YYYYMMDD), or 0 for today
+     * @param overallUsage True to also get the usage of the active quota period
+     * @param listener     MegaRequestListener to track this request
+     */
+    public void getS4TransferUsage(int fromDate, int toDate, boolean overallUsage,
+                                   MegaRequestListenerInterface listener) {
+        megaApi.getS4TransferUsage(fromDate, toDate, overallUsage,
+                                   createDelegateRequestListener(listener));
+    }
+
+    /**
      * @brief Get the options for reclaiming storage used by MEGA's file services.
      *
      * The returned options are a snapshot of the current state of the file service reclaim

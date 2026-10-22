@@ -662,4 +662,195 @@ TEST(Commands, CommandGetUserQuota_balanceWithoutCurrencyIsSkipped)
     EXPECT_STREQ("EUR", details->balances[0].currency);
 }
 
+struct S4UsageReply
+{
+    bool parsed = false;
+    std::optional<error> e;
+    std::map<std::string, int64_t> daily;
+    std::optional<int64_t> used;
+    int64_t maximumAllowance = 0;
+};
+
+// Feeds an s4pqu reply to the command and returns what reached the completion.
+S4UsageReply s4UsageReply(const Command::Result& result,
+                          const char* reply,
+                          bool overallUsage = false)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+
+    S4UsageReply out;
+    CommandGetS4TransferUsage command(client.get(),
+                                      0,
+                                      0,
+                                      overallUsage,
+                                      [&out](const Error& e,
+                                             std::map<std::string, int64_t>&& daily,
+                                             std::optional<int64_t> used,
+                                             int64_t maximumAllowance)
+                                      {
+                                          out.e = static_cast<error>(e);
+                                          out.daily = std::move(daily);
+                                          out.used = used;
+                                          out.maximumAllowance = maximumAllowance;
+                                      });
+    command.client = client.get();
+
+    JSON json;
+    json.pos = reply;
+    // The framework enters the reply object before calling procresult(CmdObject).
+    if (result.hasJsonObject() && !json.enterobject())
+        return out;
+
+    out.parsed = command.procresult(result, json);
+    return out;
+}
+
+TEST(Commands, CommandGetS4TransferUsage_parsesDailyUsageAndOverallUsage)
+{
+    const auto r = s4UsageReply(
+        Command::Result(Command::CmdObject),
+        R"({"s4dl":{"20260829":0,"20260830":12345,"20260831":0},"s4xfer":197912092999680,"used":12345})",
+        true);
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_OK}, r.e);
+    const std::map<std::string, int64_t> expected{{"20260829", 0},
+                                                  {"20260830", 12345},
+                                                  {"20260831", 0}};
+    EXPECT_EQ(expected, r.daily);
+    EXPECT_EQ(std::optional<int64_t>{12345}, r.used);
+    EXPECT_EQ(197912092999680, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_usedIsAbsentWhenNotReturned)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject),
+                                R"({"s4dl":{"20261013":42},"unknown":1})");
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_OK}, r.e);
+    EXPECT_EQ((std::map<std::string, int64_t>{{"20261013", 42}}), r.daily);
+    EXPECT_FALSE(r.used.has_value());
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_missingRequestedUsedIsInternalError)
+{
+    const auto r =
+        s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{"20261013":42}})", true);
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_FALSE(r.used.has_value());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_errorReachesCompletion)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdError, Error(API_EACCESS)), "]");
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_EACCESS}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+    EXPECT_FALSE(r.used.has_value());
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_bareOkReplyIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdError, Error(API_OK)), "]", true);
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+    EXPECT_FALSE(r.used.has_value());
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_nonObjectReplyIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdItem), "5]");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_nonNumericBytesIsInternalError)
+{
+    const auto r =
+        s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{"20261013":"abc"}})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_negativeDailyBytesIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{"20261013":-5}})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_arrayDailyUsageIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":[]})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_negativeUsedIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{},"used":-1})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_FALSE(r.used.has_value());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_negativeMaximumAllowanceIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{},"s4xfer":-1})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_nonNumericMaximumAllowanceIsInternalError)
+{
+    const auto r =
+        s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{},"s4xfer":"unlimited"})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_sendsOnlyGivenArguments)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    const auto noop =
+        [](const Error&, std::map<std::string, int64_t>&&, std::optional<int64_t>, int64_t) {};
+
+    CommandGetS4TransferUsage all(client.get(), 20261001, 20261014, true, noop);
+    const std::string allJson = all.getJSON(client.get());
+    EXPECT_NE(std::string::npos, allJson.find(R"("a":"s4pqu")"));
+    EXPECT_NE(std::string::npos, allJson.find(R"("fd":20261001)"));
+    EXPECT_NE(std::string::npos, allJson.find(R"("td":20261014)"));
+    EXPECT_NE(std::string::npos, allJson.find(R"("ou":1)"));
+
+    // 0 dates and no overall usage leave the server defaults (today, no total)
+    CommandGetS4TransferUsage none(client.get(), 0, 0, false, noop);
+    const std::string noneJson = none.getJSON(client.get());
+    EXPECT_EQ(std::string::npos, noneJson.find("\"fd\""));
+    EXPECT_EQ(std::string::npos, noneJson.find("\"td\""));
+    EXPECT_EQ(std::string::npos, noneJson.find("\"ou\""));
+}
+
 } // anonymous

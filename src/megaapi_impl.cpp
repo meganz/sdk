@@ -5519,6 +5519,8 @@ const char *MegaRequestPrivate::getRequestString() const
             return "TYPE_ADD_SYNC_PREVALIDATION";
         case TYPE_GET_MAX_CONNECTIONS:
             return "GET_MAX_CONNECTIONS";
+        case TYPE_GET_S4_TRANSFER_USAGE:
+            return "TYPE_GET_S4_TRANSFER_USAGE";
     }
     return "UNKNOWN";
 }
@@ -9333,6 +9335,69 @@ bool MegaApiImpl::isS4Enabled()
 MegaHandle MegaApiImpl::getS4Container()
 {
     return client->mS4Container.load().as8byte();
+}
+
+void MegaApiImpl::getS4TransferUsage(int fromDate,
+                                     int toDate,
+                                     bool overallUsage,
+                                     MegaRequestListener* listener)
+{
+    MegaRequestPrivate* request =
+        new MegaRequestPrivate(MegaRequest::TYPE_GET_S4_TRANSFER_USAGE, listener);
+    request->setFlag(overallUsage);
+    request->setNumber(-1);
+
+    request->performRequest = [this, request, fromDate, toDate]()
+    {
+        // requires a logged-in full account; whether S4 is available is checked by the server
+        if (client->loggedin() != FULLACCOUNT)
+        {
+            return API_EACCESS;
+        }
+
+        if ((fromDate && !isValidYyyymmdd(fromDate)) || (toDate && !isValidYyyymmdd(toDate)) ||
+            (fromDate && toDate && fromDate > toDate))
+        {
+            return API_EARGS;
+        }
+
+        client->getS4TransferUsage(
+            fromDate,
+            toDate,
+            request->getFlag(),
+            [this, tag = request->getTag()](const Error& e,
+                                            std::map<std::string, int64_t>&& daily,
+                                            std::optional<int64_t> used,
+                                            int64_t maximumAllowance)
+            {
+                auto it = requestMap.find(tag);
+                if (it == requestMap.end() || !it->second ||
+                    it->second->getType() != MegaRequest::TYPE_GET_S4_TRANSFER_USAGE)
+                {
+                    return;
+                }
+                MegaRequestPrivate* request = it->second;
+
+                if (!e)
+                {
+                    MegaStringIntegerMapPrivate usage;
+                    for (const auto& [date, bytes]: daily)
+                    {
+                        usage.set(date, bytes);
+                    }
+                    request->setMegaStringIntegerMap(&usage);
+                    request->setNumber(used.value_or(-1));
+                    request->setTotalBytes(maximumAllowance);
+                }
+
+                fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(e));
+            });
+
+        return API_OK;
+    };
+
+    requestQueue.push(request);
+    waiter->notify();
 }
 
 void MegaApiImpl::setNodeLabel(MegaNode *node, int label, MegaRequestListener *listener)

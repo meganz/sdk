@@ -1666,6 +1666,12 @@ public:
     void getDiscountCodeInformation(const std::string& code,
                                     CommandDiscountCodeGetInfo::CompletionCallback completion);
 
+    // per-day s4 transfer usage; fromDate/toDate are YYYYMMDD (0 = server default today)
+    void getS4TransferUsage(int fromDate,
+                            int toDate,
+                            bool overallUsage,
+                            CommandGetS4TransferUsage::CompletionCallback completion);
+
     // enumerate Pro account purchase options
     // Optional countryCode to set the desired currency
     void purchase_enumeratequotaitems(const std::optional<std::string>& countryCode = std::nullopt);
