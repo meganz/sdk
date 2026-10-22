@@ -2173,11 +2173,15 @@ try
         // The content keeps being discarded before the request can execute.
         if (verifying->mAttempts >= MAX_VERIFY_ATTEMPTS)
         {
+            // Let the caller know first: should logging fail, the caller has
+            // already been answered.
+            verifying->complete(std::move(result));
+
             FSErrorF("File is still unverified after %zu verifications, failing %s request",
                      verifying->mAttempts,
                      verifying->mRequest.name());
 
-            return verifying->complete(std::move(result));
+            return;
         }
 
         // Make sure our context's still alive.
@@ -2215,7 +2219,24 @@ try
             return verifying->complete(FILE_CANCELLED);
 
         // Execute the request.
-        self->executeOrQueue(std::move(request));
+        //
+        // This callback is internal: an exception escaping it would be
+        // swallowed and the caller would never hear back, so fail the
+        // caller's request here instead.
+        try
+        {
+            self->executeOrQueue(std::move(request));
+        }
+        catch (...)
+        {
+            // Answer the caller first: should logging fail, nobody is left
+            // waiting.
+            verifying->complete(FILE_FAILED);
+
+            FSErrorF("Unable to queue %s request: %s",
+                     verifying->mRequest.name(),
+                     exceptionMessage().c_str());
+        }
     }; // verified
 
     // Fetch and verify the file's content, overlapping whatever is executing.
@@ -2223,13 +2244,14 @@ try
 }
 catch (...)
 {
+    // Fail the request unless it's already been completed. Do so before
+    // logging: should logging fail, nobody is left waiting.
+    verifying->complete(FILE_FAILED);
+
     FSErrorF("Unable to execute %s request: %s: %s",
              verifying->mRequest.name(),
              toString(mInfo->id()).c_str(),
              exceptionMessage().c_str());
-
-    // Fail the request unless it's already been completed.
-    verifying->complete(FILE_FAILED);
 }
 
 void FileContext::removeRanges(const FileRange& range, Transaction& transaction)
@@ -2800,19 +2822,36 @@ void FileContext::fetchVerified(FileFetchRequest request)
     // Instantiate a context for our verification.
     auto context = std::make_shared<VerifyContext>(*this, std::move(request));
 
+    // Fetch the file's content, downloading only what isn't already on disk.
+    //
+    // Built before the context is published so that a context is never left
+    // in place without a fetch to complete it.
+    FileFetchRequest fetch{
+        std::bind(&VerifyContext::fetched, context.get(), context, std::placeholders::_1)};
+
+    fetch.mReadTag = NormalReadTag{};
+
     // Remember that a verification is now in progress.
     mVerifyContext = context;
 
     // Release verify context lock.
     lock.unlock();
 
-    // Fetch the file's content, downloading only what isn't already on disk.
-    FileFetchRequest fetch{
-        std::bind(&VerifyContext::fetched, context.get(), context, std::placeholders::_1)};
+    try
+    {
+        executeOrQueue(std::move(fetch));
+    }
+    catch (...)
+    {
+        // Complete the verification, and everyone waiting for it, so that
+        // later verifications don't join a context that will never complete.
+        // Do so before logging: should logging fail, nobody is left waiting.
+        context->fetched(context, FILE_FAILED);
 
-    fetch.mReadTag = NormalReadTag{};
-
-    executeOrQueue(std::move(fetch));
+        FSErrorF("Unable to fetch file for verification: %s: %s",
+                 toString(mInfo->id()).c_str(),
+                 exceptionMessage().c_str());
+    }
 }
 
 void FileContext::fetchBarrier(FileFetchBarrierCallback callback, FileContextPtr)
@@ -3623,63 +3662,89 @@ void FileContext::VerifyContext::fetched(VerifyContextPtr& context, FileResult r
     // Acquire verify context lock.
     std::unique_lock lock(mContext.mVerifyContextLock);
 
-    // Couldn't fetch the file's content.
-    if (result != FILE_SUCCESS)
-        return completed(std::move(context), std::move(lock), result);
-
-    // Verification's been cancelled.
-    if (mCancelToken.isCancelled())
-        return completed(std::move(context), std::move(lock), FILE_CANCELLED);
-
-    // Convenience.
-    auto& info = *mContext.mInfo;
-
-    // Locally modified content can't be verified against the node's MAC as
-    // the two no longer describe the same data. The fetch itself succeeded
-    // and that's all we can offer.
-    if (info.dirty())
-        return completed(std::move(context), std::move(lock), FILE_SUCCESS);
-
-    // Content that's already been verified needn't be verified again.
-    if (info.verification() == FileVerification::VERIFIED)
-        return completed(std::move(context), std::move(lock), FILE_SUCCESS);
-
-    // Convenience.
-    const auto size = info.size();
-
-    // Make sure all of the file's content is actually on disk.
-    if (size)
+    // This runs within the completion of our internal fetch, where an
+    // exception would be swallowed: make sure the verification completes
+    // whatever happens, or it, and everyone waiting for it, would wait
+    // forever.
+    try
     {
-        // Make sure no one is messing with our range set.
-        std::lock_guard guard(mContext.mLock);
+        // Couldn't fetch the file's content.
+        if (result != FILE_SUCCESS)
+            return completed(context, std::move(lock), result);
 
-        // Which range on disk contains the start of the file?
-        auto range = mContext.mOnDisk.contains(0);
+        // Verification's been cancelled.
+        if (mCancelToken.isCancelled())
+            return completed(context, std::move(lock), FILE_CANCELLED);
 
-        // The file's content isn't entirely on disk.
-        if (range == mContext.mOnDisk.end() || range->mEnd < size)
+        // Convenience.
+        auto& info = *mContext.mInfo;
+
+        // Locally modified content can't be verified against the node's MAC as
+        // the two no longer describe the same data. The fetch itself succeeded
+        // and that's all we can offer.
+        if (info.dirty())
+            return completed(context, std::move(lock), FILE_SUCCESS);
+
+        // Content that's already been verified needn't be verified again.
+        if (info.verification() == FileVerification::VERIFIED)
+            return completed(context, std::move(lock), FILE_SUCCESS);
+
+        // Convenience.
+        const auto size = info.size();
+
+        // Make sure all of the file's content is actually on disk.
+        if (size)
         {
-            FSErrorF("Fetched file isn't entirely on disk: %s", toString(info.id()).c_str());
+            // Make sure no one is messing with our range set.
+            std::lock_guard guard(mContext.mLock);
 
-            return completed(std::move(context), std::move(lock), FILE_FAILED);
+            // Which range on disk contains the start of the file?
+            auto range = mContext.mOnDisk.contains(0);
+
+            // The file's content isn't entirely on disk.
+            if (range == mContext.mOnDisk.end() || range->mEnd < size)
+            {
+                FSErrorF("Fetched file isn't entirely on disk: %s", toString(info.id()).c_str());
+
+                return completed(context, std::move(lock), FILE_FAILED);
+            }
         }
-    }
 
-    // Empty files have no content to verify.
-    if (!size)
+        // Empty files have no content to verify.
+        if (!size)
+        {
+            mContext.markVerified();
+
+            return completed(context, std::move(lock), FILE_SUCCESS);
+        }
+
+        // Release verify context lock.
+        lock.unlock();
+
+        // Verify the file's content right here, on this worker: we must not
+        // return until we're done or the internal fetch would release the read
+        // state that keeps the file stable while its MAC is computed.
+        verify(context);
+    }
+    catch (...)
     {
-        mContext.markVerified();
+        // Reacquire the verify context lock if necessary.
+        if (!lock.owns_lock())
+            lock.lock();
 
-        return completed(std::move(context), std::move(lock), FILE_SUCCESS);
+        // Complete the verification unless completed(...) has already begun
+        // to, at which point we're no longer the file's current context.
+        //
+        // context is never moved from so we're still alive here.
+        if (mContext.mVerifyContext == context)
+            completed(context, std::move(lock), FILE_FAILED);
+
+        // Waiters have been informed: should logging fail, nobody is left
+        // waiting.
+        FSErrorF("Unable to verify file: %s: %s",
+                 toString(mContext.mInfo->id()).c_str(),
+                 exceptionMessage().c_str());
     }
-
-    // Release verify context lock.
-    lock.unlock();
-
-    // Verify the file's content right here, on this worker: we must not
-    // return until we're done or the internal fetch would release the read
-    // state that keeps the file stable while its MAC is computed.
-    verify(context);
 }
 
 void FileContext::VerifyContext::queue(FileFetchRequest request)
@@ -3829,7 +3894,7 @@ void FileContext::VerifyContext::verify(VerifyContextPtr& context)
         mContext.markVerified();
 
     // Let waiters know the verification has completed.
-    completed(std::move(context), std::move(lock), result);
+    completed(context, std::move(lock), result);
 }
 
 void FileContext::FlushContext::bind(BindCallback& bind,
