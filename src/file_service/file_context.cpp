@@ -2727,6 +2727,9 @@ void FileContext::DownloadContext::completed(Error error)
 
         // Remove ourselves from our category's map of downloading ranges.
         mCategory.mInProgress.remove(mIterator);
+
+        // End iterator is a sentinel that this download is no longer in the map.
+        mIterator = mCategory.mInProgress.end();
     }
 
     // Translate SDK error code to a file result.
@@ -2772,13 +2775,13 @@ try
     // Update our download category's average bitrate.
     mCategory.mAverager.update(bitrate);
 
-    // Update service speed if only the range is large enough
-    if (mIterator->first.length() > options.mSpeedStatThreshold)
-        mContext.mService.speed(bitrate);
-
     // Download's been replaced.
     if (replaced())
         return Abort();
+
+    // Update service speed if only the range is large enough
+    if (mIterator->first.length() > options.mSpeedStatThreshold)
+        mContext.mService.speed(bitrate);
 
     // Downloaded data is outside of the file's range.
     if (offset >= mContext.mInfo->size())
