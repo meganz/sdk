@@ -5,3 +5,8 @@ set(VCPKG_CMAKE_SYSTEM_NAME Android)
 set(VCPKG_CMAKE_SYSTEM_VERSION 28)
 set(VCPKG_MAKE_BUILD_TRIPLET "--host=armv7a-linux-androideabi")
 set(VCPKG_CMAKE_CONFIGURE_OPTIONS -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-${VCPKG_CMAKE_SYSTEM_VERSION} -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON)
+
+if(PORT STREQUAL "curl")
+    # curl >= 8.20 disables NTLM by default, keep proxy authentication parity with 8.14.1.
+    list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS -DCURL_ENABLE_NTLM=ON)
+endif()

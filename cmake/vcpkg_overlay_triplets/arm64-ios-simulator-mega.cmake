@@ -12,3 +12,8 @@ set(VCPKG_OSX_SYSROOT iphonesimulator)
 # so configure scripts that branch on *-apple-darwin* (e.g. ICU's platform
 # detection) still match, and rely on the version suffix to differ from --build.
 set(VCPKG_MAKE_BUILD_TRIPLET "--host=aarch64-apple-darwin20")
+
+if(PORT STREQUAL "curl")
+    # curl >= 8.20 disables NTLM by default, keep proxy authentication parity with 8.14.1.
+    list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS -DCURL_ENABLE_NTLM=ON)
+endif()
