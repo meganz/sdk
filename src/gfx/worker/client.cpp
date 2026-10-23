@@ -45,6 +45,45 @@ bool GfxClient::runHello(const std::string& text)
     }
 }
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+bool GfxClient::runAbort()
+{
+    auto endpoint = connect();
+    if (!endpoint)
+    {
+        LOG_err << "runAbort couldn't connect";
+        return false;
+    }
+
+    CommandAbort command;
+    ProtocolWriter writer(endpoint.get());
+    if (!writer.writeCommand(&command, milliseconds(5000)))
+    {
+        LOG_err << "runAbort couldn't send the command";
+        return false;
+    }
+
+    // The worker never replies to ABORT and keeps serving requests for a while before it
+    // aborts. Its end of this connection closes only when the process exits, so a read
+    // that ends before the timeout means the worker is gone. read() can't tell EOF from
+    // a timeout, which is why the elapsed time is checked.
+    constexpr milliseconds exitTimeout{10000};
+    const auto start = std::chrono::steady_clock::now();
+    char byte;
+    if (endpoint->read(&byte, 1, exitTimeout))
+    {
+        LOG_err << "runAbort got an unexpected reply";
+        return false;
+    }
+    if (std::chrono::steady_clock::now() - start >= exitTimeout)
+    {
+        LOG_err << "runAbort timed out waiting for the worker to exit";
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool GfxClient::runShutDown()
 {
     auto endpoint = connect();

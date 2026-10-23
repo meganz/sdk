@@ -1,8 +1,14 @@
 #include "integration/integration_test_utils.h"
+#include "mega/gfx/isolatedprocess.h"
+#include "mega/gfx/worker/client.h"
 #include "sdk_test_utils.h"
 #include "SdkTest_test.h"
 
+#include <chrono>
 #include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace
 {
@@ -45,44 +51,33 @@ int getMetadataCount(const fs::path& image, FREE_IMAGE_FORMAT fif)
     }
 };
 
+std::string thumbnailNameFor(const std::string& sourcePath)
+{
+    return fs::path(sourcePath).filename().string() + "-thumbnail.jpg";
 }
 
-class SdkTestIsolatedGfx : public SdkTest
+std::string previewNameFor(const std::string& sourcePath)
+{
+    return fs::path(sourcePath).filename().string() + "-preview.jpg";
+}
+}
+
+class SdkTestIsolatedGfx: public SdkTest
 {
 protected:
     void SetUp() override;
 
     void TearDown() override;
 
-    static constexpr const char* SOURCE = "test-data/gfx-processing-crash/SNC-2462__17D1439.tif";
-
-    static constexpr const char* CRASH_IMAGE = "crash.tif";
-
-    static constexpr const char* CRASH_THUMBNAIL = "crash_thumbnail.jpg";
-
-    static constexpr const char* CRASH_PREVIEW = "crash_preview.jpg";
+    static constexpr const char* SNC_2462_TIFF = "gfx-processing-crash/SNC-2462__17D1439.tif";
 
     static constexpr const char* INVALID_IMAGE = "invalid.jpg";
 
-    static constexpr const char* INVALID_THUMBNAIL = "invalid_thumbnail.jpg";
-
     static constexpr const char* GOOD_IMAGE = "logo.png";
-
-    static constexpr const char* GOOD_THUMBNAIL = "logo_thumbnail.png";
-
-    static constexpr const char* GOOD_PREVIEW   = "logo_preview.png";
 
     static constexpr const char* TRANSPARENCY_IMAGE = "transparency.png";
 
-    static constexpr const char* TRANSPARENCY_THUMBNAIL = "transparency_thumbnail.png";
-
-    static constexpr const char* TRANSPARENCY_PREVIEW = "transparency_preview.jpg";
-
     static constexpr const char* ORIENTATION_IMAGE = "orientation.jpg";
-
-    static constexpr const char* ORIENTATION_THUMBNAIL = "orientation_thumbnail.jpg";
-
-    static constexpr const char* ORIENTATION_PREVIEW = "orientation_preview.jpg";
 
     // Known-good video, reused from sdk_test_sync_upload_operations_test.cpp's
     // MultimediaFileUpload so the expected properties below stay in sync with that test.
@@ -91,11 +86,11 @@ protected:
     static constexpr int GOOD_VIDEO_HEIGHT_PX = 360;
     static constexpr int GOOD_VIDEO_WIDTH_PX = 640;
 
-    // TODO: no known MediaInfoLib crash reproducer is checked into artifactory yet (unlike
-    // SOURCE above for FreeImage/TIFF). Source one - e.g. from whoever debugged the crashes
-    // discussed for this feature - and upload it as test-data/gfx-processing-crash/<name>, then
-    // point this at it. Until then MediaInfoContinueSuccessfullyAfterCrash below is written
-    // and structured, but its crash step cannot actually crash the worker.
+    // TODO: no known MediaInfoLib crash reproducer is checked into artifactory yet. Source one -
+    // e.g. from whoever debugged the crashes discussed for this feature - and upload it as
+    // test-data/gfx-processing-crash/<name>, then point this at it. Until then
+    // MediaInfoContinueSuccessfullyAfterCrash below is written and structured, but its crash step
+    // cannot actually crash the worker.
     static constexpr const char* CRASH_VIDEO = "test-data/gfx-processing-crash/CHANGEME.mp4";
 };
 
@@ -111,68 +106,166 @@ void SdkTestIsolatedGfx::TearDown()
     SdkTest::TearDown();
 }
 
-/**
- * @brief GfxProcessingContinueSuccessfullyAfterCrash
- *          1. create thumbnail successfully
- *          2. create thumbnail and preview of a image which causes a gfx process crash.
- *          3. create preview still successfully after the crash
- *          4. create thumbnail of a not valid image expects false.
+/*
+ * Acceptance for the gfx pipeline. Thumbnail and preview results must match
+ * expectSuccess. A true entry must produce both images. A false entry must fail
+ * both calls without taking down the gfx worker.
  *
- * @ Note:
- *          Basically a createThumbnail/createPreview might fail due to the following reason:
- *          
- *          1. The GFX process was already crashed (not running), therefore the error is 
- *             the pipe couldn't be connected
- *          2. The GFX process crashed while processing, therefore the error is others.
- *          
- *          For the 1st case, we'll retry so it is handled. For the 2nd case, we don't retry as
- *          we don't want to retry processing bad images which cause a crash. We have problems 
- *          here because gfxworker process uses multiple thread model.        
- *             When it is processing multiple GFX calls and crashes, we don't know which call is 
- *          processing bad images. So simply all calls are not retried.
- *             When the previous call results in a crash, the following immediate call may still
- *             connect to the pipe as the crash takes time to shutdown the whole process. Therefore
- *             the second call is dropped as well though it should be retried.
- *
- *          It has been discussed and we don't want to deal with these known problem at the moment
- *          as we want to start with simple. It happens rarely and the side effect is limited (thumbnail lost).
- *          We'll improve it when we find it is necessary.
+ * The list holds images that are known to be tricky. Valid samples used to crash
+ * the gfx process and must keep decoding. Invalid samples must be rejected cleanly
+ * after a parser fix. The good baseline image also proves the happy path works.
  */
-TEST_F(SdkTestIsolatedGfx, GfxProcessingContinueSuccessfullyAfterCrash)
+TEST_F(SdkTestIsolatedGfx, GfxProcessesImagesSuccessfully)
 {
-    LOG_info << "___TEST GfxProcessingContinueSuccessfullyAfterCrash";
+    LOG_info << "___TEST GfxProcessesImagesSuccessfully";
+
+    struct Image
+    {
+        std::string remotePath;
+        bool expectSuccess;
+    };
+
+    // clang-format off
+    //
+    // Every entry is tagged [PF]:
+    //   P the overlay ships a patch for it
+    //   F artifactory has a sample file that reproduces it
+    //   a blank means that letter does not apply
+    //
+    // Each line ends one of three ways:
+    //   file added     ASAN aborts on the sample so it guards the fix
+    //   patched only   the fix ships but IsolatedGfx cannot see the bug, so no file
+    //   skipped        no fix is needed here, with the reason why
+    //
+    // Top CVSS CVEs:
+    //  [PF]  1. CVE-2024-31570 XPM sprintf overflow. ASAN aborts on the sample so a file is added.
+    //  [PF]  2. CVE-2025-70968 TARGA loadRLE use after free. ASAN aborts on the sample so a file is added.
+    //  [PF]  3. CVE-2020-24292 ICO LoadStandardIcon overflow. ASAN aborts on the sample so a file is added.
+    //  [PF]  4. CVE-2020-24293 PSD psdThumbnail overflow. Reachable through a TIFF that embeds a Photoshop
+    //           thumbnail. Patched and the SNC-2462 TIFF above is the sample that guards it.
+    //  [  ]  5. CVE-2020-24295 PSD ReadImageLine overflow. Skipped, it lives in the PSD body decode that only
+    //           psdParser::Load reaches, and gfxworker never opens a standalone PSD.
+    //  [PF]  6. CVE-2021-40263 tiled TIFF memcpy overflow. ASAN aborts on the sample so a file is added.
+    //  [  ]  7. CVE-2021-40265 JPEG SOF overflow. Skipped, libjpeg-turbo never turns it into a failing decode.
+    //  [  ]  8. CVE-2023-47992 MemoryReadProc overflow. Skipped, IsolatedGfx loads from files and never from memory.
+    //  [  ]  9. CVE-2023-47994 RLE4 BMP malloc overflow. Skipped, it needs a huge bitmap that cannot stay thumbnailable.
+    //  [P ] 10. CVE-2024-28566 AssignPixel overflow. Patched only. The bad write goes through AssignPixel and not memcpy,
+    //           so uninstrumented FreeImage leaves ASAN quiet.
+    //
+    // Top EPSS CVEs:
+    //  [P ]  1. CVE-2019-12211 tiled TIFF memcpy. Patched only. The CVE-2021-40263 patch already clamps the same copy,
+    //           so IsolatedGfx passes without this one.
+    //  [PF]  2. CVE-2019-12213 TIFF SubIFD stack exhaustion. ASAN aborts on the sample so a file is added.
+    //  [  ]  3. CVE-2019-12212 JXR StreamCalcIFDSize recursion. Skipped, JXR is not a gfxworker format and the bug lives in jxrlib.
+    //  [  ]  4. CVE-2015-0852 PCX window underflow. Skipped, FreeImage 3.18.0 already fixes it.
+    //  [  ]  5. CVE-2016-5684 XPM chars per pixel overflow. Skipped, FreeImage 3.18.0 already fixes it.
+    //  [  ]  6. CVE-2019-12214 OpenJPEG j2k_read_ppm_v3 overflow. Skipped, the bug is in OpenJPEG 2.0 to 2.1.0 and
+    //           this tree uses external OpenJPEG 2.5.
+    //  [PF]  7. CVE-2020-24293 PSD psdThumbnail overflow. Same bug as Top CVSS 4.
+    //  [PF]  8. CVE-2020-24292 ICO LoadStandardIcon overflow. Same bug as Top CVSS 3.
+    //  [  ]  9. CVE-2020-24295 PSD ReadImageLine overflow. Same bug as Top CVSS 5.
+    //  [PF] 10. CVE-2021-40263 tiled TIFF memcpy overflow. Same bug as Top CVSS 6.
+    //  [PF] 11. CVE-2020-22524 PFM GetScanLine overflow. Patched to reject a non-positive size as a parse error. The sample
+    //           must fail to load so a file is added.
+    //  [PF] 12. CVE-2021-40266 TIFF ReadPalette null dereference. ASAN aborts on the sample so a file is added.
+    //  [  ] 13. CVE-2023-47997 TIFF separate-planar Bpc zero infinite loop. Skipped, the CVE-2024-28566 patch already returns
+    //           when Bpc is 0 so it cannot loop.
+    //  [  ] 14. CVE-2021-40265 JPEG SOF overflow. Same bug as Top CVSS 7.
+    //  [  ] 15. CVE-2020-24294 PSD UnpackRLE overflow. Skipped, it lives in the PSD body decode that only
+    //           psdParser::Load reaches, and gfxworker never opens a standalone PSD.
+    //  [  ] 16. CVE-2021-40264 FreeImage_CloneTag null dereference. Skipped, IsolatedGfx cannot reach the null path.
+    //  [  ] 17. CVE-2021-40262 PluginRAW Validate stack exhaustion. Skipped, the bug is in LibRawLite and this tree
+    //           uses external LibRaw.
+    //  [  ] 18. CVE-2023-47995 AllocateBitmap excessive size. Skipped, it needs a huge bitmap that cannot stay thumbnailable.
+    //  [  ] 19. CVE-2023-47994 RLE4 BMP malloc overflow. Same bug as Top CVSS 9.
+    //  [  ] 20. CVE-2023-47992 MemoryReadProc overflow. Same bug as Top CVSS 8.
+    //  [PF] 21. CVE-2024-31570 XPM sprintf overflow. Same bug as Top CVSS 1.
+    //  [PF] 22. CVE-2023-47996 jpeg_read_exif_dir thumbnail offset overflow. ASAN aborts on the sample so a file is added.
+    //  [PF] 23. CVE-2023-47993 jpeg_read_exif_dir IFD0 next-offset out of bounds read. ASAN aborts on the sample.
+    //  [PF] 24. CVE-2020-21427 BMP LoadPixelDataRLE8 overflow. Patched to reject RLE8 unless the DIB is 8-bit.
+    //           The sample must fail to load.
+    //  [PF] 25. CVE-2024-9029 IPTC read_iptc_profile over-read. ASAN aborts on the sample so a file is added.
+    //  [PF] 26. CVE-2020-21428 DDS LoadRGB heap overflow. Patched to reject invalid bit counts and clamp reads.
+    //           The sample must fail to load.
+    //
+    // Non-CVE overlay:
+    //  [PF]  1. MNG pHYs/bKGD unguarded memcpy. ASAN aborts on the sample so a file is added.
+    //  [P ]  2. MNG tEXt unterminated value. Patched only. The strlen stays inside the chunk-length malloc, so uninstrumented
+    //           FreeImage leaves ASAN quiet.
+    //  [PF]  3. PluginIFF infinite loop on a truncated chunk list. Patched to bound the chunk walk.
+    //           The sample uses an ANNO chunk with size 0, not BMHD, so Load does not bail out early.
+    //           The sample must fail to load.
+    //  [PF]  4. PluginXBM infinite loop because readChar cannot return EOF. Patched to propagate EOF.
+    //           readLine() in the same file also ignored a short read and wrote the NUL one byte
+    //           past line[MAX_LINE]. That store is not a memcpy, so this test cannot see it.
+    //           The sample must fail to load.
+    //  [P ]  5. PluginXBM raster_length int overflow. Patched only. A wrapped size gives Load() a small buffer
+    //           to read width x height bits from, but it needs a DIB of about 4GB, so no sample is added.
+
+    const std::vector<Image> images{
+        {GOOD_IMAGE,                                             true},
+        {SNC_2462_TIFF,                                          true},
+        {"gfx-processing-crash/FreeImage-CVE-2024-31570.xpm",    true},
+        {"gfx-processing-crash/FreeImage-CVE-2025-70968.tga",    true},
+        {"gfx-processing-crash/FreeImage-CVE-2020-24292.ico",    true},
+        {"gfx-processing-crash/FreeImage-CVE-2021-40263.tif",    true},
+        {"gfx-processing-crash/FreeImage-CVE-2019-12213.tif",    true},
+        {"gfx-processing-crash/FreeImage-CVE-2020-22524.pfm",    false},
+        {"gfx-processing-crash/FreeImage-CVE-2021-40266.tif",    true},
+        {"gfx-processing-crash/FreeImage-CVE-2023-47996.jpg",    true},
+        {"gfx-processing-crash/FreeImage-CVE-2023-47993.jpg",    true},
+        {"gfx-processing-crash/FreeImage-CVE-2020-21427.bmp",    false},
+        {"gfx-processing-crash/FreeImage-CVE-2024-9029.tif",     true},
+        {"gfx-processing-crash/FreeImage-mng-phys-bkgd.mng",     true},
+        {"gfx-processing-crash/FreeImage-CVE-2020-21428.dds",    false},
+        {"gfx-processing-crash/FreeImage-iff-infinite-loop.iff", false},
+        {"gfx-processing-crash/FreeImage-xbm-infinite-loop.xbm", false},
+    };
+    // clang-format on
 
     MegaApi* api = megaApi[0].get();
 
-    // 1. Create a thumbnail successfully
-    ASSERT_TRUE(getFileFromArtifactory(std::string{"test-data/"} + GOOD_IMAGE, GOOD_IMAGE));
-    ASSERT_TRUE(api->createThumbnail(GOOD_IMAGE, GOOD_THUMBNAIL)) << "create thumbnail should succeed";
+    for (const auto& image: images)
+    {
+        SCOPED_TRACE("Processing " + image.remotePath);
 
-    // 2. Create thumbnail and preview of a image which result in a crash
-    // the image is selected by testing, thus not guaranteed. we'd either
-    // find another media file or need another alternative if it couldn't
-    // consistently result in a crash
+        const auto filename = fs::path(image.remotePath).filename().string();
+        if (!getFileFromArtifactory("test-data/" + image.remotePath, fs::path{filename}))
+        {
+            ADD_FAILURE() << "failed to download " << image.remotePath;
+            continue;
+        }
 
-    // Get the test media file
-    fs::path destination{CRASH_IMAGE};
-    ASSERT_TRUE(getFileFromArtifactory(SOURCE, destination));
-    ASSERT_TRUE(fs::exists(destination));
+        EXPECT_EQ(
+            api->createThumbnail(filename.c_str(), thumbnailNameFor(image.remotePath).c_str()),
+            image.expectSuccess);
+        EXPECT_EQ(api->createPreview(filename.c_str(), previewNameFor(image.remotePath).c_str()),
+                  image.expectSuccess);
+    }
 
-    // Gfx process would crash due to the bad media file
-    ASSERT_FALSE(api->createThumbnail(CRASH_IMAGE, CRASH_THUMBNAIL));
-    ASSERT_FALSE(api->createPreview(CRASH_IMAGE, CRASH_PREVIEW));
+    LOG_info << "___TEST GfxProcessesImagesSuccessfully end___";
+}
 
-    // Don't make a call too quickly. Workaround: see note in test case desription
-    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+/*
+ * A genuinely undecodable image must fail cleanly. Processing must return false
+ * and the process must keep serving following calls instead of crashing.
+ */
+TEST_F(SdkTestIsolatedGfx, GfxFailsToProcessInvalidImageWithoutCrashing)
+{
+    LOG_info << "___TEST GfxFailsToProcessInvalidImageWithoutCrashing";
 
-    // 3. Create a preview successfully
-    ASSERT_TRUE(api->createPreview(GOOD_IMAGE, GOOD_PREVIEW)) << "create preview should succeed";
+    MegaApi* api = megaApi[0].get();
 
-    // 4. Create thumbnail of a not valid image
     ASSERT_TRUE(getFileFromArtifactory(std::string{"test-data/"} + INVALID_IMAGE, INVALID_IMAGE));
-    ASSERT_FALSE(api->createThumbnail(INVALID_IMAGE, INVALID_THUMBNAIL)) << "create invalid image's thumbnail should fail";
+    ASSERT_FALSE(api->createThumbnail(INVALID_IMAGE, thumbnailNameFor(INVALID_IMAGE).c_str()))
+        << "create invalid image's thumbnail should fail";
 
-    LOG_info << "___TEST GfxProcessingContinueSuccessfullyAfterCrash end___";
+    // The process stayed healthy, a valid image is still processed successfully
+    ASSERT_TRUE(getFileFromArtifactory(std::string{"test-data/"} + GOOD_IMAGE, GOOD_IMAGE));
+    ASSERT_TRUE(api->createThumbnail(GOOD_IMAGE, thumbnailNameFor(GOOD_IMAGE).c_str()))
+        << "create thumbnail should succeed";
+
+    LOG_info << "___TEST GfxFailsToProcessInvalidImageWithoutCrashing end___";
 }
 
 /**
@@ -248,16 +341,15 @@ TEST_F(SdkTestIsolatedGfx, MediaInfoUnidentifiableFileIsMarkedNotIdentified)
  *          3. upload a media file and check its properties are still correctly extracted,
  *             proving the worker recovered
  *
- * @note Mirrors GfxProcessingContinueSuccessfullyAfterCrash above, which does the equivalent
- * for thumbnails. See that test's comment for why a single crash can also drop a second,
- * unrelated in-flight call.
+ * @note A crash can also drop a second, unrelated call that is in flight. The dying worker
+ * still accepts connections for a short time, so that call is lost as well.
  *
  * @note Unlike thumbnails, there is no createThumbnail-equivalent direct entry point for media
  * info - extraction is only reachable through Transfer::addAnyMissingMediaFileAttributes, so
  * this test drives it through a real upload rather than calling the gfx pipeline directly.
  *
- * @todo DISABLED because CRASH_VIDEO does not exist in artifactory yet. Unlike SOURCE above (a
- * known TIFF that crashes FreeImage), no MediaInfoLib crash reproducer is currently checked in.
+ * @todo DISABLED because CRASH_VIDEO does not exist in artifactory yet. No MediaInfoLib crash
+ * reproducer is currently checked in.
  * Racing the image-crash path against a real upload was tried as a workaround and rejected: gfx
  * jobs run one at a time off a single client-side queue (GfxProc::loop), so a crash loop on
  * another thread does not keep the worker down for the media job's turn - it just adds more
@@ -297,8 +389,7 @@ TEST_F(SdkTestIsolatedGfx, DISABLED_MediaInfoContinueSuccessfullyAfterCrash)
     EXPECT_EQ(crashNode->getWidth(), -1) << "media properties should not be set after a crash";
     EXPECT_EQ(crashNode->getHeight(), -1) << "media properties should not be set after a crash";
 
-    // Don't make a call too quickly. Workaround: see note in
-    // GfxProcessingContinueSuccessfullyAfterCrash.
+    // Don't make a call too quickly. The dying worker can still accept it and drop it.
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
 
     // 3. Upload a media file and check its properties are still correctly extracted, i.e. the
@@ -319,9 +410,11 @@ TEST_F(SdkTestIsolatedGfx, ThumbnailSupportTransparency)
 
     // Thumbnail and preview
     MegaApi* api = megaApi[0].get();
-    ASSERT_TRUE(api->createThumbnail(TRANSPARENCY_IMAGE, TRANSPARENCY_THUMBNAIL))
+    const auto thumbnail = thumbnailNameFor(TRANSPARENCY_IMAGE);
+    const auto preview = previewNameFor(TRANSPARENCY_IMAGE);
+    ASSERT_TRUE(api->createThumbnail(TRANSPARENCY_IMAGE, thumbnail.c_str()))
         << "create thumbnail should succeed";
-    ASSERT_TRUE(api->createPreview(TRANSPARENCY_IMAGE, TRANSPARENCY_PREVIEW))
+    ASSERT_TRUE(api->createPreview(TRANSPARENCY_IMAGE, preview.c_str()))
         << "create preview should succeed";
 
     // Use this to ensure FreeImage library is initialized for once
@@ -330,10 +423,10 @@ TEST_F(SdkTestIsolatedGfx, ThumbnailSupportTransparency)
 
     // Check all are transparency images
     ASSERT_TRUE(isTransparency(fs::path{TRANSPARENCY_IMAGE}, FIF_PNG));
-    ASSERT_EQ(FreeImage_GetFileType(TRANSPARENCY_THUMBNAIL, 0), FIF_PNG);
-    ASSERT_TRUE(isTransparency(fs::path{TRANSPARENCY_THUMBNAIL}, FIF_PNG));
-    ASSERT_EQ(FreeImage_GetFileType(TRANSPARENCY_PREVIEW, 0), FIF_JPEG);
-    ASSERT_FALSE(isTransparency(fs::path{TRANSPARENCY_PREVIEW}, FIF_JPEG));
+    ASSERT_EQ(FreeImage_GetFileType(thumbnail.c_str(), 0), FIF_PNG);
+    ASSERT_TRUE(isTransparency(fs::path{thumbnail}, FIF_PNG));
+    ASSERT_EQ(FreeImage_GetFileType(preview.c_str(), 0), FIF_JPEG);
+    ASSERT_FALSE(isTransparency(fs::path{preview}, FIF_JPEG));
 
     LOG_info << "___TEST ThumbnailSupportTransparency end___";
 }
@@ -348,9 +441,11 @@ TEST_F(SdkTestIsolatedGfx, MetaDataIsRemoved)
 
     // Thumbnail and preview
     MegaApi* api = megaApi[0].get();
-    ASSERT_TRUE(api->createThumbnail(ORIENTATION_IMAGE, ORIENTATION_THUMBNAIL))
+    const auto thumbnail = thumbnailNameFor(ORIENTATION_IMAGE);
+    const auto preview = previewNameFor(ORIENTATION_IMAGE);
+    ASSERT_TRUE(api->createThumbnail(ORIENTATION_IMAGE, thumbnail.c_str()))
         << "create thumbnail should succeed";
-    ASSERT_TRUE(api->createPreview(ORIENTATION_IMAGE, ORIENTATION_PREVIEW))
+    ASSERT_TRUE(api->createPreview(ORIENTATION_IMAGE, preview.c_str()))
         << "create preview should succeed";
 
     // Use this to ensure FreeImage library is initialized for once
@@ -361,8 +456,80 @@ TEST_F(SdkTestIsolatedGfx, MetaDataIsRemoved)
     ASSERT_GT(getMetadataCount(fs::path{ORIENTATION_IMAGE}, FIF_JPEG), 1);
 
     // The thumbnail and preview has none EXIF data
-    ASSERT_EQ(getMetadataCount(fs::path{ORIENTATION_PREVIEW}, FIF_JPEG), 0);
-    ASSERT_EQ(getMetadataCount(fs::path{ORIENTATION_THUMBNAIL}, FIF_JPEG), 0);
+    ASSERT_EQ(getMetadataCount(fs::path{preview}, FIF_JPEG), 0);
+    ASSERT_EQ(getMetadataCount(fs::path{thumbnail}, FIF_JPEG), 0);
 
     LOG_info << "___TEST MetaDataIsRemoved end___";
 }
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+/*
+ * The worker is asked to crash on purpose with a test-only command. A crash used
+ * to be produced only by feeding a malformed image that hit a bug, which is a
+ * fragile approach because fixing the bug removes the crash. The explicit command
+ * is deterministic and does not rely on any bug.
+ *
+ * Genuineness of the test relies on the automatic restart. Without it the second
+ * processing never succeeds because the worker stays dead.
+ */
+TEST(SdkTestIsolatedGfxRestart, WorkerIsRespawnedAfterCrash)
+{
+    using ::mega::GfxDimension;
+    using ::mega::GfxIsolatedProcess;
+    using ::mega::gfx::GfxClient;
+
+#ifdef _WIN32
+    const std::string workerName{"gfxworker.exe"};
+#else
+    const std::string workerName{"gfxworker"};
+#endif
+
+    const std::string endpointName{"gfx_restart_test_" + std::to_string(::mega::getCurrentPid())};
+    const auto executable = (sdk_test::getTestDataDir() / workerName).string();
+    ASSERT_TRUE(fs::exists(executable)) << "gfxworker executable not found: " << executable;
+
+    // A valid image whose successful processing is used as the liveness probe
+    const fs::path image = fs::absolute(fs::path{"gfx_restart_logo.png"});
+    ASSERT_TRUE(getFileFromArtifactory("test-data/logo.png", image));
+
+    const std::vector<GfxDimension> dimensions{
+        {200, 0}, // thumbnail
+        {1000, 1000} // preview
+    };
+
+    // The worker must eventually process the image. It is retried a bounded number of
+    // times to bridge the gap while the worker is starting up or restarting after a crash.
+    // A healthy worker succeeds within the first attempts, a worker that is never restarted
+    // exhausts the attempts and makes the caller fail
+    const auto processesEventually = [&]() -> bool
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            std::vector<std::string> images;
+            if (GfxClient::create(endpointName)
+                    .runGfxTask(image.filename().string(), image.string(), dimensions, images) &&
+                images.size() == dimensions.size() && !images[0].empty() && !images[1].empty())
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        }
+        return false;
+    };
+
+    // Starting the isolated process spawns the worker, keeps it alive and restarts it
+    // automatically whenever it exits or crashes
+    GfxIsolatedProcess process{
+        GfxIsolatedProcess::Params{endpointName, executable, std::chrono::seconds{9}}};
+
+    // The worker is up and serving
+    ASSERT_TRUE(processesEventually()) << "worker did not come up";
+
+    // Crash the worker on purpose. runAbort() returns only after the old worker has exited,
+    // so the next probe can't be answered by it while it is still finishing.
+    ASSERT_TRUE(GfxClient::create(endpointName).runAbort()) << "worker did not exit after abort";
+
+    // It must be respawned and serve again
+    ASSERT_TRUE(processesEventually()) << "worker was not respawned after the crash";
+}
+#endif

@@ -1,0 +1,64 @@
+diff --git a/Source/FreeImage/PluginXBM.cpp b/Source/FreeImage/PluginXBM.cpp
+--- a/Source/FreeImage/PluginXBM.cpp
++++ b/Source/FreeImage/PluginXBM.cpp
+@@ -51,14 +51,24 @@
+ */
+ static char* 
+ readLine(char *str, int n, FreeImageIO *io, fi_handle handle) {
+-	char c;
+-	int count, i = 0;
+-	do {
++	char c = 0;
++	int count = 0;
++	int i = 0;
++	// n is the max characters stored. The caller must pass n + 1 bytes for the NUL.
++	// A short read used to keep a stale byte and walk i up to n.
++	while (i < n) {
+ 		count = io->read_proc(&c, 1, 1, handle);
++		if (count != 1) {
++			break;
++		}
+ 		str[i++] = c;
+-	} while((c != '\n') && (i < n));
+-	if(count <= 0)
++		if (c == '\n') {
++			break;
++		}
++	}
++	if (count != 1) {
+ 		return NULL;
++	}
+ 	str[i] = '\0';
+ 	return str;
+ }
+@@ -71,8 +81,10 @@
+ */
+ static int 
+ readChar(FreeImageIO *io, fi_handle handle) {
+-	BYTE c;
+-	io->read_proc(&c, 1, 1, handle);
++	BYTE c = 0;
++	if (io->read_proc(&c, 1, 1, handle) != 1) {
++		return EOF;
++	}
+ 	return c;
+ }
+ 
+@@ -87,7 +99,7 @@
+ */
+ static const char* 
+ readXBMFile(FreeImageIO *io, fi_handle handle, int *widthP, int *heightP, char **dataP) {
+-	char line[MAX_LINE], name_and_type[MAX_LINE];
++	char line[MAX_LINE + 1], name_and_type[MAX_LINE];
+ 	char* ptr;
+ 	char* t;
+ 	int version = 0;
+@@ -113,7 +125,7 @@
+ 			eof = TRUE;
+ 		}
+ 		else {
+-			if( strlen( line ) == MAX_LINE - 1 )
++			if( strlen( line ) >= MAX_LINE - 1 )
+ 				return( ERR_XBM_LINE );
+ 			if( sscanf(line, "#define %s %d", name_and_type, &v) == 2 ) {
+ 				if( ( t = strrchr( name_and_type, '_' ) ) == NULL )

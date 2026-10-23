@@ -10,31 +10,47 @@ std::unique_ptr<ICommand> ICommand::factory(CommandType type)
 {
     switch (type)
     {
-    case CommandType::NEW_GFX:
-        return std::make_unique<CommandNewGfx>();
-    case CommandType::NEW_GFX_RESPONSE:
-        return std::make_unique<CommandNewGfxResponse>();
-    case CommandType::SHUTDOWN:
-        return std::make_unique<CommandShutDown>();
-    case CommandType::SHUTDOWN_RESPONSE:
-        return std::make_unique<CommandShutDownResponse>();
-    case CommandType::HELLO:
-        return std::make_unique<CommandHello>();
-    case CommandType::HELLO_RESPONSE:
-        return std::make_unique<CommandHelloResponse>();
-    case CommandType::SUPPORT_FORMATS:
-        return std::make_unique<CommandSupportFormats>();
-    case CommandType::SUPPORT_FORMATS_RESPONSE:
-        return std::make_unique<CommandSupportFormatsResponse>();
-    case CommandType::MEDIA_INFO:
-        return std::make_unique<CommandMediaInfo>();
-    case CommandType::MEDIA_INFO_RESPONSE:
-        return std::make_unique<CommandMediaInfoResponse>();
-    default:
-        assert(false);
-        return nullptr;
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        case CommandType::ABORT:
+            return std::make_unique<CommandAbort>();
+#endif
+        case CommandType::NEW_GFX:
+            return std::make_unique<CommandNewGfx>();
+        case CommandType::NEW_GFX_RESPONSE:
+            return std::make_unique<CommandNewGfxResponse>();
+        case CommandType::SHUTDOWN:
+            return std::make_unique<CommandShutDown>();
+        case CommandType::SHUTDOWN_RESPONSE:
+            return std::make_unique<CommandShutDownResponse>();
+        case CommandType::HELLO:
+            return std::make_unique<CommandHello>();
+        case CommandType::HELLO_RESPONSE:
+            return std::make_unique<CommandHelloResponse>();
+        case CommandType::SUPPORT_FORMATS:
+            return std::make_unique<CommandSupportFormats>();
+        case CommandType::SUPPORT_FORMATS_RESPONSE:
+            return std::make_unique<CommandSupportFormatsResponse>();
+        case CommandType::MEDIA_INFO:
+            return std::make_unique<CommandMediaInfo>();
+        case CommandType::MEDIA_INFO_RESPONSE:
+            return std::make_unique<CommandMediaInfoResponse>();
+        default:
+            assert(false);
+            return nullptr;
     }
 }
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+std::string CommandAbort::serialize() const
+{
+    return "";
+}
+
+bool CommandAbort::unserialize(const std::string& /*data*/)
+{
+    return true;
+}
+#endif
 
 std::string CommandShutDown::serialize() const
 {
