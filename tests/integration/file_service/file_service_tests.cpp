@@ -4931,11 +4931,21 @@ TEST_F(FileServiceTests, remove_local_succeeds)
     auto file = mClient->fileOpen(id);
     ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_FILE_DOESNT_EXIST);
 
-    // Make sure storage space has been recovered.
+    // Make sure storage space has been recovered. The file's storage is only
+    // released when its last reference is dropped, which may happen on a
+    // worker thread shortly after we release ours.
     auto usedAfter = mClient->fileService().storageUsed();
 
-    ASSERT_EQ(usedAfter.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
-    ASSERT_LT(*usedAfter, *usedBefore);
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            usedAfter = mClient->fileService().storageUsed();
+            return usedAfter && *usedAfter < *usedBefore;
+        },
+        mDefaultTimeout))
+        << (usedAfter ? "storage used " + std::to_string(*usedAfter) + " not below " +
+                            std::to_string(*usedBefore) :
+                        std::string("storageUsed() failed: ") + toString(usedAfter.error()));
 }
 
 TEST_F(FileServiceTests, remove_cloud_succeeds)
@@ -5004,11 +5014,21 @@ TEST_F(FileServiceTests, remove_cloud_succeeds)
     auto file = mClient->fileOpen(*handle);
     ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_FILE_DOESNT_EXIST);
 
-    // Make sure storage space has been recovered.
+    // Make sure storage space has been recovered. The file's storage is only
+    // released when its last reference is dropped, which may happen on a
+    // worker thread shortly after we release ours.
     auto usedAfter = mClient->fileService().storageUsed();
 
-    ASSERT_EQ(usedAfter.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
-    ASSERT_LT(*usedAfter, *usedBefore);
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            usedAfter = mClient->fileService().storageUsed();
+            return usedAfter && *usedAfter < *usedBefore;
+        },
+        mDefaultTimeout))
+        << (usedAfter ? "storage used " + std::to_string(*usedAfter) + " not below " +
+                            std::to_string(*usedBefore) :
+                        std::string("storageUsed() failed: ") + toString(usedAfter.error()));
 }
 
 TEST_F(FileServiceTests, stream_filedescriptor_succeeds)
