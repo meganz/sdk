@@ -50,7 +50,8 @@ struct MEGA_API FileAttributeFetchChannel
     void dispatch();
 
     // parse fetch result and remove completed attributes from pending
-    void parse(int, bool);
+    // returns false if the server sent a record over the size limit
+    bool parse(int, bool);
 
     // notify app of nodes that failed to receive their requested attribute
     void failed();
