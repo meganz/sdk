@@ -28801,9 +28801,12 @@ void MegaApiImpl::updatePinnedItemsForReplacedNodes(const vector<NewNode>& nn)
 
     for (const NewNode& newNode: nn)
     {
+        const NodeHandle replaced =
+            newNode.ovhandle.isUndef() ? newNode.mSyncDisplacedHandle : newNode.ovhandle;
+
         // With versioning off nothing in the node tree leads from the replaced node to the one
         // that took its place, and with versioning on this gets there before the next read does.
-        if (newNode.ovhandle.isUndef() || newNode.mAddedHandle == UNDEF)
+        if (replaced.isUndef() || newNode.mAddedHandle == UNDEF)
         {
             continue;
         }
@@ -28812,15 +28815,14 @@ void MegaApiImpl::updatePinnedItemsForReplacedNodes(const vector<NewNode>& nn)
         // being pinned. It cannot say whether the file is pinned, so the repair is queued rather
         // than skipped: the operation reads the attribute before it decides, while skipping would
         // lose the record for good once the replaced node is deleted.
-        if (pinnedItems && !pinnedItems->contains(newNode.ovhandle))
+        if (pinnedItems && !pinnedItems->contains(replaced))
         {
             continue;
         }
 
         LOG_debug << "Pinned items: queueing a handle replacement for an overwritten file, to "
                   << toHandle(newNode.mAddedHandle);
-        queuePinnedItemsReplaceHandle(newNode.ovhandle,
-                                      NodeHandle().set6byte(newNode.mAddedHandle));
+        queuePinnedItemsReplaceHandle(replaced, NodeHandle().set6byte(newNode.mAddedHandle));
     }
 }
 
