@@ -11123,11 +11123,12 @@ bool Sync::resolve_upsync(SyncRow& row,
 
                 const NodeHandle displaceHandle =
                     row.cloudNode ? row.cloudNode->handle : NodeHandle();
-                const bool uploadSentToClientQueue =
-                    row.syncNode->queueClientUpload(upload,
-                                                    UseLocalVersioningFlag,
-                                                    nodeName == ".megaignore",
-                                                    displaceHandle);
+                const bool uploadSentToClientQueue = row.syncNode->queueClientUpload(
+                    upload,
+                    UseLocalVersioningFlag,
+                    nodeName == ".megaignore",
+                    displaceHandle); // we'll take care of versioning ourselves ( we take over the
+                                     // putnodes step below)
 
                 if (uploadSentToClientQueue)
                 {
@@ -11181,8 +11182,9 @@ bool Sync::resolve_upsync(SyncRow& row,
             threadSafeState->addExpectedUpload(parentRow.cloudNode->handle, existingUpload->name, existingUpload);
 
             NodeHandle displaceHandle = row.cloudNode ? row.cloudNode->handle : NodeHandle();
-            string displaceName = row.cloudNode ? row.cloudNode->name : string();
-            const bool caseInsensitive = mCaseInsensitive;
+            auto isInshare = inshare;
+
+            std::function<void(MegaClient&)> signalPutnodesBegin;
 
             if (parentRow.cloudNode &&
                 existingUpload->h != parentRow.cloudNode->handle)
@@ -11191,42 +11193,41 @@ bool Sync::resolve_upsync(SyncRow& row,
                 existingUpload->h = parentRow.cloudNode->handle;
             }
 
-            const NodeHandle targetHandle = existingUpload->h;
-            const string uploadName = existingUpload->name;
-
+            bool canChangeVault = threadSafeState->mCanChangeVault;
             syncs.queueClient(
-                [existingUpload,
-                 displaceHandle,
-                 displaceName,
-                 targetHandle,
-                 uploadName,
-                 caseInsensitive](MegaClient& mc, TransferDbCommitter&)
+                [existingUpload, displaceHandle, isInshare, signalPutnodesBegin, canChangeVault](
+                    MegaClient& mc,
+                    TransferDbCommitter&)
                 {
                     std::shared_ptr<Node> displaceNode = mc.nodeByHandle(displaceHandle);
-
-                    // Another client may have moved or renamed it since the sync thread picked it,
-                    // and with versioning off the API deletes whatever `ov` names. Names compare
-                    // the way the row matched them, so a case-only rename is still the same node.
-                    if (displaceNode && (displaceNode->parentHandle() != targetHandle ||
-                                         compareUtf(displaceName,
-                                                    true,
-                                                    string(displaceNode->displayname()),
-                                                    true,
-                                                    caseInsensitive) != 0))
+                    existingUpload->previousNode = displaceNode;
+                    if (displaceNode && mc.versions_disabled)
                     {
-                        LOG_warn << "The node to replace is no longer the one this row matched, "
-                                    "sending putnodes without ov. Uploading "
-                                 << uploadName << " into " << targetHandle << "; " << displaceHandle
-                                 << " was " << displaceName << " and is now "
-                                 << displaceNode->displayname() << " in "
-                                 << displaceNode->parentHandle();
-                        displaceNode.reset();
+                        MegaClient* c = &mc;
+                        mc.movetosyncdebris(
+                            displaceNode.get(),
+                            isInshare,
+
+                            // after the old node is out of the way, we wll putnodes
+                            [c, existingUpload, signalPutnodesBegin](NodeHandle, Error)
+                            {
+                                if (signalPutnodesBegin)
+                                    signalPutnodesBegin(*c);
+
+                                existingUpload->sendPutnodesOfUpload(c, NodeHandle());
+                            },
+                            canChangeVault);
+
+                        // putnodes will be executed after or simultaneous with the
+                        // move to sync debris
+                        return;
                     }
 
-                    existingUpload->previousNode = displaceNode;
+                    // the case where we are making versions, or not displacing something with the
+                    // same name
+                    if (signalPutnodesBegin)
+                        signalPutnodesBegin(mc);
 
-                    // With `ov` in the same putnodes there is never a moment when the folder holds
-                    // no node for this name, and a failed putnodes changes nothing in the cloud.
                     existingUpload->sendPutnodesOfUpload(&mc, displaceNode ? displaceNode->nodeHandle() : NodeHandle());
                 });
 
