@@ -3916,6 +3916,118 @@ TEST_F(SdkHttpServerTest, LocalLinkTokenSubtitlesSupport)
 }
 
 /**
+ * The name segment of a local link cannot select a node the link does not serve.
+ *
+ * A name that differs from the served node is only ever taken as a subtitles file next to a served
+ * file. Without that limit a name that merely starts like the served one reached a sibling folder
+ * or file, for reading and for WEBDAV changes alike.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkNameCannotSelectSibling)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    api->httpServerEnableFileServer(true);
+    api->httpServerEnableFolderServer(true);
+    api->httpServerEnableSubtitlesSupport(true);
+
+    std::unique_ptr<MegaNode> parent = createFolder(0, "name_alias_parent");
+    ASSERT_NE(parent, nullptr);
+    std::unique_ptr<MegaNode> served = createFolder(0, "Shared", parent.get());
+    ASSERT_NE(served, nullptr);
+    std::unique_ptr<MegaNode> privateFolder = createFolder(0, "SharedPrivate", parent.get());
+    ASSERT_NE(privateFolder, nullptr);
+    std::unique_ptr<MegaNode> deleteTarget = createFolder(0, "SharedDeleteTarget", parent.get());
+    ASSERT_NE(deleteTarget, nullptr);
+    const std::string canary = "outside canary";
+    ASSERT_NE(uploadFile(0, "canary.txt", canary, privateFolder.get()), nullptr);
+    std::unique_ptr<MegaNode> readme = uploadFile(0, "README", "served file", parent.get());
+    ASSERT_NE(readme, nullptr);
+    ASSERT_NE(uploadFile(0, "README_private", canary, parent.get()), nullptr);
+    std::unique_ptr<MegaNode> dotFile = uploadFile(0, ".env", "served dot file", parent.get());
+    ASSERT_NE(dotFile, nullptr);
+    ASSERT_NE(uploadFile(0, ".netrc", canary, parent.get()), nullptr);
+    std::unique_ptr<MegaNode> clip = uploadFile(0, "Clip.mp4", "clip", parent.get());
+    ASSERT_NE(clip, nullptr);
+    std::unique_ptr<MegaNode> clipFolder = createFolder(0, "Clip.srt", parent.get());
+    ASSERT_NE(clipFolder, nullptr);
+    std::unique_ptr<MegaNode> album = createFolder(0, "Album.2024", parent.get());
+    ASSERT_NE(album, nullptr);
+    ASSERT_NE(uploadFile(0, "Album.txt", canary, parent.get()), nullptr);
+    std::unique_ptr<MegaNode> video = uploadFile(0, "Movie.mp4", "video", parent.get());
+    ASSERT_NE(video, nullptr);
+    const std::string subtitlesContent = "subtitles";
+    ASSERT_NE(uploadFile(0, "Movie.srt", subtitlesContent, parent.get()), nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    // Replaces the name segment, the last one of a link, keeping the token and the handle.
+    const auto withName = [](const std::string& link, const std::string& name)
+    {
+        return link.substr(0, link.rfind('/') + 1) + name;
+    };
+
+    std::unique_ptr<char[]> folderLink(api->httpServerGetLocalWebDavLink(served.get()));
+    ASSERT_NE(folderLink, nullptr);
+    const std::string folderUrl = folderLink.get();
+    ASSERT_EQ(200, HttpClient::get(folderUrl).statusCode);
+
+    // A sibling folder whose name starts like the served one is neither listed nor read.
+    auto privateListing = HttpClient::get(withName(folderUrl, "SharedPrivate"));
+    EXPECT_EQ(404, privateListing.statusCode);
+    EXPECT_EQ(privateListing.body.find("canary.txt"), std::string::npos);
+    auto privateFile = HttpClient::get(withName(folderUrl, "SharedPrivate") + "/canary.txt");
+    EXPECT_EQ(404, privateFile.statusCode);
+    EXPECT_NE(canary, privateFile.body);
+
+    // Nor is it deleted through the WEBDAV link of the served folder.
+    auto deleteResponse =
+        HttpClient::request(withName(folderUrl, "SharedDeleteTarget"), "DELETE", {}, "", true);
+    EXPECT_EQ(404, deleteResponse.statusCode);
+    std::unique_ptr<MegaNode> stillThere(api->getNodeByHandle(deleteTarget->getHandle()));
+    EXPECT_NE(stillThere, nullptr) << "The sibling folder was deleted through the served link";
+
+    // A file without an extension does not reach a sibling whose name only starts like it.
+    std::unique_ptr<char[]> readmeLink(api->httpServerGetLocalLink(readme.get()));
+    ASSERT_NE(readmeLink, nullptr);
+    auto readmeAlias = HttpClient::get(withName(readmeLink.get(), "README_private"));
+    EXPECT_EQ(404, readmeAlias.statusCode);
+    EXPECT_NE(canary, readmeAlias.body);
+
+    // A dot file has no base name, so it does not reach a sibling dot file either.
+    std::unique_ptr<char[]> dotFileLink(api->httpServerGetLocalLink(dotFile.get()));
+    ASSERT_NE(dotFileLink, nullptr);
+    auto dotFileAlias = HttpClient::get(withName(dotFileLink.get(), ".netrc"));
+    EXPECT_EQ(404, dotFileAlias.statusCode);
+    EXPECT_NE(canary, dotFileAlias.body);
+
+    // Subtitles are files. A folder named like subtitles next to a served file is not served.
+    std::unique_ptr<char[]> clipLink(api->httpServerGetLocalLink(clip.get()));
+    ASSERT_NE(clipLink, nullptr);
+    EXPECT_EQ(404, HttpClient::get(withName(clipLink.get(), "Clip.srt")).statusCode)
+        << "A folder was served as the subtitles of a file";
+
+    // Nor does a folder link serve a file whose name matches it like subtitles would.
+    std::unique_ptr<char[]> albumLink(api->httpServerGetLocalLink(album.get()));
+    ASSERT_NE(albumLink, nullptr);
+    auto albumAlias = HttpClient::get(withName(albumLink.get(), "Album.txt"));
+    EXPECT_EQ(404, albumAlias.statusCode) << "A folder link served a sibling file";
+    EXPECT_NE(canary, albumAlias.body);
+
+    // Positive control: subtitles next to a served video are still served, for reading only.
+    std::unique_ptr<char[]> videoLink(api->httpServerGetLocalWebDavLink(video.get()));
+    ASSERT_NE(videoLink, nullptr);
+    const std::string subtitlesUrl = withName(videoLink.get(), "Movie.srt");
+    auto subtitles = HttpClient::get(subtitlesUrl);
+    EXPECT_EQ(200, subtitles.statusCode);
+    EXPECT_EQ(subtitlesContent, subtitles.body);
+    EXPECT_EQ(404, HttpClient::request(subtitlesUrl, "DELETE", {}, "", true).statusCode);
+    std::unique_ptr<MegaNode> subtitlesNode(api->getChildNode(parent.get(), "Movie.srt"));
+    EXPECT_NE(subtitlesNode, nullptr) << "The subtitles file was deleted through the video link";
+}
+
+/**
  * A local link expires after a period of inactivity, while active use keeps it alive.
  *
  * The link lifetime is shortened through MegaApi::httpServerSetLinkTtl so the idle timeout can be

@@ -122,6 +122,25 @@ bool isNodeOutsideServedSubtree(MegaApiImpl* megaApi, MegaNode* node, MegaHandle
     return node && !megaApi->isNodeWithinSubtree(node, servedHandle);
 }
 
+// Whether requestedName names a subtitles file for the served file, the way a media player asks for
+// Movie.srt next to Movie.mp4: both names have a base name and an extension, and the base names are
+// equal. A name without an extension would match a sibling that only starts like it, such as a
+// sibling folder, and a name with an empty base name, such as .bashrc, would match every sibling
+// dot file. Either would be served in place of the served file.
+bool isSubtitlesNameFor(std::string_view servedName, std::string_view requestedName)
+{
+    const auto baseNameLength = [](std::string_view name)
+    {
+        const size_t dot = name.find_last_of('.');
+        return dot == std::string_view::npos ? 0 : dot;
+    };
+
+    const size_t servedBase = baseNameLength(servedName);
+    const size_t requestedBase = baseNameLength(requestedName);
+    return servedBase && requestedBase &&
+           servedName.substr(0, servedBase) == requestedName.substr(0, requestedBase);
+}
+
 // Stands in for a secret that must not reach the log.
 constexpr char LOCAL_LINK_REDACTED[] = "[redacted]";
 }
@@ -40348,12 +40367,15 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
         }
     }
 
-    // The node name check below is a convenience and consistency check, not a security control.
-    // When restricted mode is not TCP_SERVER_ALLOW_ALL, access is authorised earlier by validating
-    // the per-link token against the requested handle.
-    // The name is used only to return a helpful 404 for mismatches and to locate sibling subtitle
-    // files. The subtitles branch and the root path branch deliberately bypass an exact match, so
-    // no security decision must ever depend on the name matching the served node.
+    // node is non-null here: the block above either materialized it or returned early. This is the
+    // node the token and the handle authorised. Capture it now, the subtitles support below may
+    // serve a sibling file in its place and the subpath block may set node to null for PUT/MKCOL.
+    const MegaHandle servedHandle = node->getHandle();
+
+    // The node name check below is a consistency check, not what authorises the request. When
+    // restricted mode is not TCP_SERVER_ALLOW_ALL, access is authorised earlier by validating the
+    // per-link token against the requested handle. A name that differs from the node only ever
+    // selects a subtitles file next to a served file, so it cannot reach any other kind of node.
     if (node && httpctx->nodename != node->getName())
     {
         if (parser->method == HTTP_PROPFIND)
@@ -40370,36 +40392,30 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
         }
         else
         {
-            //Subtitles support
+            // Subtitles support: only a file is served in place of the served file, and only for
+            // reading. A folder, or any method that changes the account, would let the name in the
+            // URL pick a node the link never served.
             bool subtitles = false;
 
-            if (httpserver->isSubtitlesSupportEnabled())
+            if (httpserver->isSubtitlesSupportEnabled() && node->isFile() &&
+                (parser->method == HTTP_GET || parser->method == HTTP_HEAD) &&
+                isSubtitlesNameFor(node->getName() ? node->getName() : "", httpctx->nodename))
             {
-                string originalname = node->getName();
-                string::size_type dotpos = originalname.find_last_of('.');
-                if (dotpos != string::npos)
+                LOG_debug << httpctx->getLogName() << "Possible subtitles file";
+                auto parent = makeUniqueFrom(httpctx->megaApi->getParentNode(node));
+                auto child =
+                    parent ?
+                        makeUniqueFrom(httpctx->megaApi->getChildNode(parent.get(),
+                                                                      httpctx->nodename.c_str())) :
+                        nullptr;
+                if (child && child->isFile())
                 {
-                    originalname.resize(dotpos);
-                }
-
-                if (dotpos == httpctx->nodename.find_last_of('.') && !memcmp(originalname.data(), httpctx->nodename.data(), originalname.size()))
-                {
-                    LOG_debug << httpctx->getLogName() << "Possible subtitles file";
-                    MegaNode *parent = httpctx->megaApi->getParentNode(node);
-                    if (parent)
-                    {
-                        MegaNode *child = httpctx->megaApi->getChildNode(parent, httpctx->nodename.c_str());
-                        if (child)
-                        {
-                            LOG_debug << httpctx->getLogName()
-                                      << "Matching file found: " << httpctx->nodename << " - "
-                                      << node->getName();
-                            subtitles = true;
-                            delete node;
-                            node = child;
-                        }
-                        delete parent;
-                    }
+                    LOG_debug << httpctx->getLogName()
+                              << "Matching file found: " << httpctx->nodename << " - "
+                              << node->getName();
+                    subtitles = true;
+                    delete node;
+                    node = child.release();
                 }
             }
 
@@ -40420,9 +40436,6 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
         }
     }
 
-    // node is non-null here: block above either materialized it or returned early.
-    // Capture the URL-root handle now; the subpath block below may set node to null for PUT/MKCOL.
-    const MegaHandle servedHandle = node->getHandle();
     MegaNode* baseNode = NULL;
     if (httpctx->subpathrelative.size())
     {

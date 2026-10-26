@@ -23564,6 +23564,11 @@ class MegaApi
          * handle (except the extension), the node with that handle is allowed to be streamed and
          * this feature is enabled the HTTP proxy server will serve that file.
          *
+         * Only a file is served this way, in place of a served file, and only for GET and HEAD
+         * requests. Both names must have a base name and an extension, so a name like .bashrc is
+         * never matched. Any other name that differs from the served node is answered with a 404
+         * error.
+         *
          * This feature is disabled by default.
          *
          * @param enable True to enable subtitles support, false to disable it
