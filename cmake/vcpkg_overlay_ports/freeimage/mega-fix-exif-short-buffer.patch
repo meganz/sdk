@@ -1,0 +1,67 @@
+diff --git a/Source/Metadata/Exif.cpp b/Source/Metadata/Exif.cpp
+--- a/Source/Metadata/Exif.cpp
++++ b/Source/Metadata/Exif.cpp
+@@ -554,6 +554,12 @@
+ 
+ 	// set the pointer to the first IFD (0th IFD) and follow it were it leads.
+ 
++	// The thumbnail code below reads the IFD0 entry count again, even when the
++	// walk skips IFD0, so check it here once.
++	if((dwOffsetIfd0 > dwLength) || (dwLength - dwOffsetIfd0 < 2)) {
++		return FALSE;
++	}
++
+ 	const BYTE *ifd0th = (BYTE*)tiffp + (size_t)dwOffsetIfd0;
+ 
+ 	const BYTE *ifdp = ifd0th;
+@@ -577,8 +583,12 @@
+ 		}
+ 
+ 		// determine how many entries there are in the current IFD
++		const size_t ifd_off = (size_t)(ifdp - tiffp);
++		if((ifd_off > dwLength) || (dwLength - ifd_off < 2)) {
++			continue;
++		}
+ 		nde = ReadUint16(msb_order, ifdp);
+-		if (((size_t)(ifdp - tiffp) + 12 * nde) > (size_t)dwLength) {
++		if ((ifd_off + 2 + 12 * (size_t)nde) > (size_t)dwLength) {
+ 			// suspicious IFD offset, ignore
+ 			continue;
+ 		}
+@@ -821,6 +831,12 @@
+ 	DWORD dwProfileLength = (DWORD)length;
+ 	BYTE *pbProfile = (BYTE*)data;
+ 
++	// An empty WebP EXIF chunk gives a NULL buffer. The signature and the 8-byte
++	// TIFF header must also fit before they are read.
++	if(!pbProfile || (dwProfileLength < sizeof(exif_signature) + 8)) {
++		return FALSE;
++	}
++
+ 	// verify the identifying string
+ 	if(memcmp(exif_signature, pbProfile, sizeof(exif_signature)) == 0) {
+ 		// This is an Exif profile
+@@ -890,6 +906,11 @@
+     // marker identifying string for Exif = "Exif\0\0"
+     BYTE exif_signature[6] = { 0x45, 0x78, 0x69, 0x66, 0x00, 0x00 };
+ 
++	// An empty WebP EXIF chunk gives a NULL buffer, and the signature must fit.
++	if(!profile || (length < sizeof(exif_signature))) {
++		return FALSE;
++	}
++
+ 	// verify the identifying string
+ 	if(memcmp(exif_signature, profile, sizeof(exif_signature)) != 0) {
+ 		// not an Exif profile
+@@ -1273,6 +1294,11 @@
+ 	DWORD dwProfileLength = (DWORD)length;
+ 	BYTE *pbProfile = (BYTE*)data;
+ 
++	// A PSD Exif resource can be shorter than the 8-byte TIFF header.
++	if(!pbProfile || (dwProfileLength < 8)) {
++		return FALSE;
++	}
++
+ 	// This is an Exif profile
+ 	// should contain a TIFF header with up to 2 IFDs (IFD stands for 'Image File Directory')
+ 	// 0th IFD : the image attributes, 1st IFD : may be used for thumbnail

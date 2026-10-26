@@ -201,6 +201,13 @@ TEST_F(SdkTestIsolatedGfx, GfxProcessesImagesSuccessfully)
     //           The sample must fail to load.
     //  [P ]  5. PluginXBM raster_length int overflow. Patched only. A wrapped size gives Load() a small buffer
     //           to read width x height bits from, but it needs a DIB of about 4GB, so no sample is added.
+    //  [PF]  6. Exif reader NULL dereference. An empty WebP EXIF chunk reaches jpeg_read_exif_profile_raw() and
+    //           jpeg_read_exif_profile() as a NULL buffer. ASAN aborts on the sample so a file is added.
+    //  [P ]  7. jpeg_read_exif_dir() IFD entry count past the Exif buffer. Patched only. ReadUint16() reads the
+    //           bytes directly and not through memcpy, so uninstrumented FreeImage leaves ASAN quiet.
+    //  [PF]  8. psd_read_exif_profile() TIFF header past a short PSD Exif resource. FreeImage picks the loader
+    //           from the content, so the sample is a PSD named .jpg. Its 2-byte resource makes the byte order
+    //           memcmp() read past the buffer. ASAN aborts on the sample so a file is added.
 
     const std::vector<Image> images{
         {GOOD_IMAGE,                                             true},
@@ -220,6 +227,8 @@ TEST_F(SdkTestIsolatedGfx, GfxProcessesImagesSuccessfully)
         {"gfx-processing-crash/FreeImage-CVE-2020-21428.dds",    false},
         {"gfx-processing-crash/FreeImage-iff-infinite-loop.iff", false},
         {"gfx-processing-crash/FreeImage-xbm-infinite-loop.xbm", false},
+        {"gfx-processing-crash/FreeImage-webp-empty-exif.webp",  true},
+        {"gfx-processing-crash/FreeImage-psd-short-exif.jpg",    true},
     };
     // clang-format on
 

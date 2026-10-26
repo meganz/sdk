@@ -29,6 +29,7 @@ vcpkg_from_sourceforge(
         mega-fix-iff-infinite-loop.patch
         mega-fix-xbm-infinite-loop.patch
         mega-fix-xbm-size-overflow.patch
+        mega-fix-exif-short-buffer.patch
         # Top CVSS CVEs
         mega-CVE-2024-31570.patch
         mega-CVE-2025-70968.patch
