@@ -10673,6 +10673,49 @@ public class MegaApiJava {
     }
 
     /**
+     * Returns the per-link token of the local link of a node
+     * <p>
+     * The token is the secret part of the URL that MegaApi::httpServerGetLocalLink returns. An
+     * application that keeps a node served for a long time stores the token and gives it back to
+     * MegaApi::httpServerRestoreLocalLink after the server was started again, so the URL stays the
+     * same. The value is opaque. Store it as-is, as securely as the session.
+     *
+     * @param handle Handle of the node
+     * @return The token of the live local link of the node, or null when the server is not
+     * running or the node has no live local link
+     */
+    @Nullable
+    public String httpServerGetLocalLinkToken(long handle) {
+        return megaApi.httpServerGetLocalLinkToken(handle);
+    }
+
+    /**
+     * Authorises a node again with a token from an earlier server
+     * <p>
+     * Call it after MegaApi::httpServerStart, once the login of the account has completed, and
+     * before generating the link of the node, with a token that
+     * MegaApi::httpServerGetLocalLinkToken returned for the same node and account. A login started
+     * later, MegaApiJava.loginToFolder() included, clears the restored link again. The next local
+     * link of the node then has the same URL as before. Only the form of the token is
+     * checked, so restore only tokens that MegaApi::httpServerGetLocalLinkToken returned.
+     * <p>
+     * Possible return values for this function are:
+     * - MegaError::API_OK if the node is authorised with the token
+     * - MegaError::API_EARGS if the token is null or not in the form the server issues. Drop the
+     * stored token, get a new link for the node and store its token.
+     * - MegaError::API_EEXIST if the token is bound to another node, or the node already has
+     * another live local link. Get the link of the node and store its token.
+     * - MegaError::API_EACCESS if the server is not running
+     *
+     * @param handle Handle of the node
+     * @param token  Token that MegaApi::httpServerGetLocalLinkToken returned for this node
+     * @return MegaError::API_OK if the node is authorised with the token, otherwise an error
+     */
+    public int httpServerRestoreLocalLink(long handle, String token) {
+        return megaApi.httpServerRestoreLocalLink(handle, token);
+    }
+
+    /**
      * Set the maximum buffer size for the internal buffer
      * <p>
      * The HTTP proxy server has an internal buffer to store the data received from MEGA

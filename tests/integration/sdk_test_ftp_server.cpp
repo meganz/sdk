@@ -1133,6 +1133,58 @@ TEST_F(SdkFtpServerTest, LocalLinkTokensDoNotSurviveServerRestart)
     EXPECT_EQ(CURLE_OK, ftpAccess(freshLink.get(), CURLFTPMETHOD_NOCWD));
 }
 
+/**
+ * The FTP counterpart of the HTTP restore test. A stored token keeps the URL of a link working
+ * across a server restart. The checks on the token itself are shared with the HTTP server, so
+ * only one of the refusals is repeated here.
+ */
+TEST_F(SdkFtpServerTest, LocalLinkRestoredAfterServerRestart)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> nodeA = uploadFile(0, "test_ftp_restore_a.txt", "ftp restore test");
+    ASSERT_NE(nodeA, nullptr);
+    std::unique_ptr<MegaNode> nodeB = uploadFile(0, "test_ftp_restore_b.txt", "other node");
+    ASSERT_NE(nodeB, nullptr);
+    const MegaHandle handleA = nodeA->getHandle();
+    const MegaHandle handleB = nodeB->getHandle();
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(nodeA.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+    const int port = api->ftpServerIsRunning();
+    ASSERT_GT(port, 0);
+
+    std::unique_ptr<char[]> token(api->ftpServerGetLocalLinkToken(handleA));
+    ASSERT_NE(token, nullptr);
+    EXPECT_EQ(linkToken(url), token.get());
+    const std::string tokenA = token.get();
+
+    api->ftpServerStop();
+    ASSERT_TRUE(api->ftpServerStart(true, port));
+    EXPECT_NE(CURLE_OK, ftpAccess(url, CURLFTPMETHOD_NOCWD));
+
+    EXPECT_EQ(MegaError::API_EARGS, api->ftpServerRestoreLocalLink(handleA, "short"));
+    ASSERT_EQ(MegaError::API_OK, api->ftpServerRestoreLocalLink(handleA, tokenA.c_str()));
+    EXPECT_EQ(CURLE_OK, ftpAccess(url, CURLFTPMETHOD_NOCWD));
+    std::unique_ptr<char[]> linkAgain(api->ftpServerGetLocalLink(nodeA.get()));
+    ASSERT_NE(linkAgain, nullptr);
+    EXPECT_EQ(url, linkAgain.get());
+
+    EXPECT_EQ(MegaError::API_EEXIST, api->ftpServerRestoreLocalLink(handleB, tokenA.c_str()));
+
+    api->ftpServerRemoveAllowedNode(handleA);
+    EXPECT_NE(CURLE_OK, ftpAccess(url, CURLFTPMETHOD_NOCWD));
+
+    api->ftpServerStop();
+    EXPECT_EQ(MegaError::API_EACCESS, api->ftpServerRestoreLocalLink(handleA, tokenA.c_str()));
+}
+
 bool isFtpAllowedNode(MegaApi* api, MegaHandle nodeHandle)
 {
     std::unique_ptr<MegaNodeList> nodes(api->ftpServerGetAllowedNodes());
@@ -1229,12 +1281,19 @@ TEST_F(SdkFtpServerTest, LocalLinkTokensDoNotSurviveLogout)
     EXPECT_EQ(CURLE_OK, ftpAccess(url, CURLFTPMETHOD_NOCWD));
     EXPECT_TRUE(isFtpAllowedNode(api, nodeHandle));
 
+    std::unique_ptr<char[]> token(api->ftpServerGetLocalLinkToken(nodeHandle));
+    ASSERT_NE(token, nullptr);
+
     std::unique_ptr<char[]> session(api->dumpSession());
     ASSERT_NE(session, nullptr);
 
-    // The served set is the direct observable here: an FTP refusal alone would not say whether the
-    // authorisation was dropped or the node simply stopped resolving for a logged out client.
+    // Neither the served set nor an FTP refusal can tell here whether the logout dropped the
+    // link, because a logged out client resolves no node. The token is looked up by handle alone,
+    // so it can. It has to be checked now: resuming the session logs in, and that clears the links
+    // on its own.
     locallogout(0);
+    std::unique_ptr<char[]> tokenAfterLogout(api->ftpServerGetLocalLinkToken(nodeHandle));
+    EXPECT_EQ(tokenAfterLogout, nullptr) << "The local link outlived the logout";
     EXPECT_FALSE(isFtpAllowedNode(api, nodeHandle));
     EXPECT_NE(CURLE_OK, ftpAccess(url, CURLFTPMETHOD_NOCWD));
 

@@ -12036,6 +12036,34 @@ void MegaApiImpl::httpServerRemoveAllowedNode(MegaHandle handle)
     }
 }
 
+char* MegaApiImpl::httpServerGetLocalLinkToken(MegaHandle handle)
+{
+    SdkMutexGuard g(sdkMutex);
+    if (!httpServer)
+    {
+        return nullptr;
+    }
+
+    const string token = httpServer->getLocalLinkToken(handle);
+    return token.empty() ? nullptr : MegaApi::strdup(token.c_str());
+}
+
+int MegaApiImpl::httpServerRestoreLocalLink(MegaHandle handle, const char* token)
+{
+    SdkMutexGuard g(sdkMutex);
+    if (!httpServer)
+    {
+        return API_EACCESS;
+    }
+
+    if (!token)
+    {
+        return API_EARGS;
+    }
+
+    return httpServer->restoreLocalLinkToken(handle, token);
+}
+
 void MegaApiImpl::httpServerSetMaxBufferSize(int bufferSize)
 {
     SdkMutexGuard g(sdkMutex);
@@ -12389,6 +12417,34 @@ void MegaApiImpl::ftpServerRemoveAllowedNode(MegaHandle handle)
     {
         ftpServer->removeAllowedHandle(handle);
     }
+}
+
+char* MegaApiImpl::ftpServerGetLocalLinkToken(MegaHandle handle)
+{
+    SdkMutexGuard g(sdkMutex);
+    if (!ftpServer)
+    {
+        return nullptr;
+    }
+
+    const string token = ftpServer->getLocalLinkToken(handle);
+    return token.empty() ? nullptr : MegaApi::strdup(token.c_str());
+}
+
+int MegaApiImpl::ftpServerRestoreLocalLink(MegaHandle handle, const char* token)
+{
+    SdkMutexGuard g(sdkMutex);
+    if (!ftpServer)
+    {
+        return API_EACCESS;
+    }
+
+    if (!token)
+    {
+        return API_EARGS;
+    }
+
+    return ftpServer->restoreLocalLinkToken(handle, token);
 }
 
 void MegaApiImpl::ftpServerRemoveAllowedNodes()
@@ -38054,13 +38110,13 @@ void MegaTCPServer::registerLocalLinkToken(const std::string& token, handle h)
     tokensByHandle.emplace(h, token);
 }
 
-std::string MegaTCPServer::getOrCreateLocalLinkToken(handle h)
+MegaTCPServer::AllowedLinkToken* MegaTCPServer::findLiveTokenForHandle(handle h,
+                                                                       std::string& outToken)
 {
-    std::string bestToken;
     AllowedLinkToken* bestEntry = nullptr;
 
     auto range = tokensByHandle.equal_range(h);
-    for (auto it = range.first; it != range.second; ++it)
+    for (auto it = range.first; it != range.second; it++)
     {
         AllowedLinkToken* entry = findLiveToken(it->second);
         if (!entry)
@@ -38070,21 +38126,80 @@ std::string MegaTCPServer::getOrCreateLocalLinkToken(handle h)
 
         if (!bestEntry || entry->lastAccess > bestEntry->lastAccess)
         {
-            bestToken = it->second;
+            outToken = it->second;
             bestEntry = entry;
         }
     }
 
-    if (bestEntry)
+    return bestEntry;
+}
+
+std::string MegaTCPServer::getOrCreateLocalLinkToken(handle h)
+{
+    string token;
+    if (AllowedLinkToken* entry = findLiveTokenForHandle(h, token))
     {
-        bestEntry->lastAccess = std::chrono::steady_clock::now();
-        return bestToken;
+        entry->lastAccess = std::chrono::steady_clock::now();
+        return token;
     }
 
     expireIdleHandleLocked(h);
-    const string token = generateLocalLinkToken();
+    token = generateLocalLinkToken();
     registerLocalLinkToken(token, h);
     return token;
+}
+
+std::string MegaTCPServer::getLocalLinkToken(handle h)
+{
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    string token;
+    findLiveTokenForHandle(h, token);
+    return token;
+}
+
+error MegaTCPServer::restoreLocalLinkToken(handle h, const std::string& token)
+{
+    // Only the exact form generateLocalLinkToken() produces is accepted, which keeps out a token
+    // that is too short or not valid base64. The form says nothing about how the bytes were made,
+    // so a caller can still pass weak ones. The caller is trusted to restore only tokens it got
+    // from getLocalLinkToken().
+    if (token.size() != LOCAL_LINK_TOKEN_B64_LEN)
+    {
+        return API_EARGS;
+    }
+    const string tokenBytes = Base64::atob(token);
+    if (tokenBytes.size() != LOCAL_LINK_TOKEN_BYTES || Base64::btoa(tokenBytes) != token)
+    {
+        return API_EARGS;
+    }
+
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    expireIdleHandleLocked(h);
+
+    auto range = tokensByHandle.equal_range(h);
+    for (auto it = range.first; it != range.second; it++)
+    {
+        if (it->second != token && findLiveToken(it->second))
+        {
+            return API_EEXIST;
+        }
+    }
+
+    auto existing = allowedTokens.find(token);
+    if (existing != allowedTokens.end())
+    {
+        if (existing->second.nodeHandle != h)
+        {
+            return API_EEXIST;
+        }
+        existing->second.lastAccess = std::chrono::steady_clock::now();
+    }
+    else
+    {
+        registerLocalLinkToken(token, h);
+    }
+
+    return API_OK;
 }
 
 void MegaTCPServer::unregisterLocalLinkTokens(handle h)

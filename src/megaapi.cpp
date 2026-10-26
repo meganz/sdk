@@ -5309,6 +5309,16 @@ void MegaApi::httpServerRemoveAllowedNode(MegaHandle handle)
     pImpl->httpServerRemoveAllowedNode(handle);
 }
 
+char* MegaApi::httpServerGetLocalLinkToken(MegaHandle handle)
+{
+    return pImpl->httpServerGetLocalLinkToken(handle);
+}
+
+int MegaApi::httpServerRestoreLocalLink(MegaHandle handle, const char* token)
+{
+    return pImpl->httpServerRestoreLocalLink(handle, token);
+}
+
 void MegaApi::httpServerSetMaxBufferSize(int bufferSize)
 {
     pImpl->httpServerSetMaxBufferSize(bufferSize);
@@ -5408,6 +5418,16 @@ MegaNodeList *MegaApi::ftpServerGetAllowedNodes()
 void MegaApi::ftpServerRemoveAllowedNode(MegaHandle handle)
 {
     pImpl->ftpServerRemoveAllowedNode(handle);
+}
+
+char* MegaApi::ftpServerGetLocalLinkToken(MegaHandle handle)
+{
+    return pImpl->ftpServerGetLocalLinkToken(handle);
+}
+
+int MegaApi::ftpServerRestoreLocalLink(MegaHandle handle, const char* token)
+{
+    return pImpl->ftpServerRestoreLocalLink(handle, token);
 }
 
 void MegaApi::ftpServerRemoveAllowedNodes()

@@ -3430,6 +3430,94 @@ TEST_F(SdkHttpServerTest, LocalLinkTokensDoNotSurviveServerRestart)
 }
 
 /**
+ * An application that keeps a node served across a server restart stores the token of its link and
+ * restores it after the restart, so the URL it handed out keeps working. The restore is refused for
+ * anything that would let it mint or take over a credential.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkRestoredAfterServerRestart)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string content = "http restore token test";
+    std::unique_ptr<MegaNode> nodeA = uploadFile(0, "test_http_restore_a.txt", content);
+    ASSERT_NE(nodeA, nullptr);
+    std::unique_ptr<MegaNode> nodeB = uploadFile(0, "test_http_restore_b.txt", "other node");
+    ASSERT_NE(nodeB, nullptr);
+    const MegaHandle handleA = nodeA->getHandle();
+    const MegaHandle handleB = nodeB->getHandle();
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(nodeA.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+    const int port = api->httpServerIsRunning();
+    ASSERT_GT(port, 0);
+
+    std::unique_ptr<char[]> token(api->httpServerGetLocalLinkToken(handleA));
+    ASSERT_NE(token, nullptr);
+    EXPECT_EQ(linkToken(url), token.get());
+    std::unique_ptr<char[]> noLinkToken(api->httpServerGetLocalLinkToken(handleB));
+    EXPECT_EQ(noLinkToken, nullptr) << "A node without a local link has no token";
+
+    api->httpServerStop();
+    ASSERT_TRUE(api->httpServerStart(true, port));
+    EXPECT_EQ(403, HttpClient::get(url).statusCode);
+    std::unique_ptr<char[]> tokenAfterRestart(api->httpServerGetLocalLinkToken(handleA));
+    EXPECT_EQ(tokenAfterRestart, nullptr) << "The restart must have dropped the token";
+
+    // Tokens not in the form the server issues are refused as bad arguments.
+    const std::string tokenA = token.get();
+    std::string nonCanonical = tokenA;
+    nonCanonical.back() = nonCanonical.back() == 'B' ? 'C' : 'B';
+    EXPECT_EQ(MegaError::API_EARGS, api->httpServerRestoreLocalLink(handleA, nullptr));
+    EXPECT_EQ(MegaError::API_EARGS, api->httpServerRestoreLocalLink(handleA, "short"));
+    EXPECT_EQ(MegaError::API_EARGS,
+              api->httpServerRestoreLocalLink(handleA, std::string(tokenA.size(), '!').c_str()));
+    EXPECT_EQ(MegaError::API_EARGS, api->httpServerRestoreLocalLink(handleA, nonCanonical.c_str()));
+    EXPECT_EQ(403, HttpClient::get(url).statusCode);
+
+    // The stored token brings the same URL back, through both getters.
+    ASSERT_EQ(MegaError::API_OK, api->httpServerRestoreLocalLink(handleA, tokenA.c_str()));
+    auto restoredResponse = HttpClient::get(url);
+    EXPECT_EQ(200, restoredResponse.statusCode);
+    EXPECT_EQ(content, restoredResponse.body);
+    std::unique_ptr<char[]> linkAgain(api->httpServerGetLocalLink(nodeA.get()));
+    ASSERT_NE(linkAgain, nullptr);
+    EXPECT_EQ(url, linkAgain.get());
+    std::unique_ptr<char[]> webDavLink(api->httpServerGetLocalWebDavLink(nodeA.get()));
+    ASSERT_NE(webDavLink, nullptr);
+    EXPECT_EQ(url, webDavLink.get());
+    EXPECT_EQ(MegaError::API_OK, api->httpServerRestoreLocalLink(handleA, tokenA.c_str()))
+        << "Restoring the token a node already has must be harmless";
+
+    // A token bound to one node cannot be moved to another. That is a conflict, not a bad token.
+    EXPECT_EQ(MegaError::API_EEXIST, api->httpServerRestoreLocalLink(handleB, tokenA.c_str()));
+    std::unique_ptr<char[]> linkB(api->httpServerGetLocalLink(nodeB.get()));
+    ASSERT_NE(linkB, nullptr);
+    EXPECT_EQ(403, HttpClient::get(linkWithToken(linkB.get(), tokenA)).statusCode);
+
+    // A node that has a live link does not take a second token, even one that is free again.
+    const std::string tokenB = linkToken(linkB.get());
+    api->httpServerRemoveAllowedNode(handleB);
+    EXPECT_EQ(MegaError::API_EEXIST, api->httpServerRestoreLocalLink(handleA, tokenB.c_str()));
+    EXPECT_EQ(403, HttpClient::get(linkWithToken(url, tokenB)).statusCode);
+
+    // A restored link is revoked like any other.
+    api->httpServerRemoveAllowedNode(handleA);
+    EXPECT_EQ(403, HttpClient::get(url).statusCode);
+
+    // Nothing is restored while the server is not running.
+    api->httpServerStop();
+    EXPECT_EQ(MegaError::API_EACCESS, api->httpServerRestoreLocalLink(handleA, tokenA.c_str()));
+    std::unique_ptr<char[]> tokenWhileStopped(api->httpServerGetLocalLinkToken(handleA));
+    EXPECT_EQ(tokenWhileStopped, nullptr);
+}
+
+/**
  * Logging out must drop every local link the server issued, even when the server itself keeps
  * running across the logout.
  *
@@ -3724,8 +3812,9 @@ TEST_F(SdkHttpServerTest, WebDavLocationRemovedIsRevoked)
  *
  * Dropping every authorisation at once has to take the WEBDAV set with it, not just the handles
  * and the tokens, so a folder shared over WEBDAV under one account is not still served under the
- * next one. The check that matters is made after the session is resumed: while logged out no
- * handle resolves to a node, so the served list reads empty whether or not it was cleared.
+ * next one. While logged out no handle resolves to a node, so the served list reads empty whether
+ * or not it was cleared. The token is looked up by handle alone, so it shows the logout itself.
+ * The permission is checked once the session is resumed, through a new plain link of the node.
  */
 TEST_F(SdkHttpServerTest, WebDavPermissionsDoNotSurviveLogout)
 {
@@ -3747,11 +3836,17 @@ TEST_F(SdkHttpServerTest, WebDavPermissionsDoNotSurviveLogout)
     EXPECT_EQ(200, HttpClient::get(webDavUrl).statusCode);
     ASSERT_TRUE(isServedThroughWebDav(api, nodeHandle));
 
+    std::unique_ptr<char[]> token(api->httpServerGetLocalLinkToken(nodeHandle));
+    ASSERT_NE(token, nullptr);
+
     std::unique_ptr<char[]> session(api->dumpSession());
     ASSERT_NE(session, nullptr);
 
-    // The server deliberately keeps running across the logout.
+    // The server deliberately keeps running across the logout. Resuming the session logs in, and
+    // that clears the links on its own, so the logout is checked before it.
     locallogout(0);
+    std::unique_ptr<char[]> tokenAfterLogout(api->httpServerGetLocalLinkToken(nodeHandle));
+    EXPECT_EQ(tokenAfterLogout, nullptr) << "The WEBDAV link outlived the logout";
 
     resumeSession(session.get(), 0);
     ASSERT_NO_FATAL_FAILURE(fetchnodes(0, maxTimeout));
@@ -3761,6 +3856,17 @@ TEST_F(SdkHttpServerTest, WebDavPermissionsDoNotSurviveLogout)
     EXPECT_FALSE(isServedThroughWebDav(api, nodeHandle))
         << "The WEBDAV permission outlived the logout";
     EXPECT_EQ(403, HttpClient::get(webDavUrl).statusCode);
+
+    // A plain link of the node reads, but does not write.
+    std::unique_ptr<MegaNode> nodeAgain(api->getNodeByHandle(nodeHandle));
+    ASSERT_NE(nodeAgain, nullptr);
+    std::unique_ptr<char[]> plainLink(api->httpServerGetLocalLink(nodeAgain.get()));
+    ASSERT_NE(plainLink, nullptr);
+    EXPECT_EQ(200, HttpClient::get(plainLink.get()).statusCode);
+    EXPECT_EQ(405, HttpClient::request(plainLink.get(), "DELETE").statusCode)
+        << "A plain link got the WEBDAV permission from before the logout";
+    std::unique_ptr<MegaNode> nodeAfterDelete(api->getNodeByHandle(nodeHandle));
+    EXPECT_NE(nodeAfterDelete, nullptr);
 }
 
 /**

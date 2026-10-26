@@ -5524,6 +5524,8 @@ public:
         void httpServerRemoveWebDavAllowedNode(MegaHandle handle);
         void httpServerRemoveWebDavAllowedNodes();
         void httpServerRemoveAllowedNode(MegaHandle handle);
+        char* httpServerGetLocalLinkToken(MegaHandle handle);
+        int httpServerRestoreLocalLink(MegaHandle handle, const char* token);
         void httpServerSetMaxBufferSize(int bufferSize);
         int httpServerGetMaxBufferSize();
         void httpServerSetMaxOutputSize(int outputSize);
@@ -5563,6 +5565,8 @@ public:
         MegaStringList *ftpServerGetLinks();
         MegaNodeList *ftpServerGetAllowedNodes();
         void ftpServerRemoveAllowedNode(MegaHandle handle);
+        char* ftpServerGetLocalLinkToken(MegaHandle handle);
+        int ftpServerRestoreLocalLink(MegaHandle handle, const char* token);
         void ftpServerRemoveAllowedNodes();
         void ftpServerSetMaxBufferSize(int bufferSize);
         int ftpServerGetMaxBufferSize();
@@ -6857,6 +6861,10 @@ protected:
     // Whether the node holds a token that has not expired yet. Assumes allowedLinksMutex is already
     // held.
     bool hasLiveTokenLocked(handle h);
+    // Finds the live token of the handle that was used last, or nullptr when the handle has none.
+    // outToken receives the token. Leaves the idle deadline alone. Assumes allowedLinksMutex is
+    // already held by the caller.
+    AllowedLinkToken* findLiveTokenForHandle(handle h, std::string& outToken);
     // Returns a live token for the handle, minting and registering one only when none exists yet.
     // Refreshes the idle deadline of a reused token. Assumes allowedLinksMutex is already held.
     std::string getOrCreateLocalLinkToken(handle h);
@@ -6976,6 +6984,14 @@ public:
     // refreshes its idle deadline the same way acceptToken() does. Only for a path that carries
     // the token but not the handle yet. Nothing may be served on the strength of this alone.
     bool acceptTokenForAnyNode(const std::string& token);
+    // Returns the live token of the handle, or an empty string when the handle has none. Leaves
+    // the idle deadline alone, so reading the token is not taken as use of the link.
+    std::string getLocalLinkToken(handle h);
+    // Authorises the handle again with a token that an earlier server issued for it, so the
+    // links the caller kept stay valid across a restart. Returns API_EARGS for a token that is
+    // not in the form the server issues, and API_EEXIST for a token bound to another handle or a
+    // handle that has another live token already.
+    error restoreLocalLinkToken(handle h, const std::string& token);
     // Strips the per-link token from a path before it is handed to an FTP transfer listener through
     // MegaTransfer::getPath(), so transfer callbacks never carry the credential. The token is
     // recognised by comparing against the one the session validated, because a node name of the

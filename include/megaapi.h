@@ -23698,6 +23698,10 @@ class MegaApi
          * The HTTP server must be running before using this function, otherwise
          * it will return NULL.
          *
+         * Getting the links counts as using them. It refreshes the idle deadline of each link, see
+         * MegaApi::httpServerSetLinkTtl. A link that has expired is not in the list. Read
+         * MegaApi::httpServerGetLocalLinkToken instead to look at a link without refreshing it.
+         *
          * You take the ownership of the returned value
          *
          * @return URL to the node in the local HTTP server, otherwise NULL
@@ -23753,6 +23757,64 @@ class MegaApi
          * @param handle Handle of the node to stop serving
          */
         void httpServerRemoveAllowedNode(MegaHandle handle);
+
+        /**
+         * @brief Returns the per-link token of the local link of a node
+         *
+         * The token is the secret part of the URL that MegaApi::httpServerGetLocalLink or
+         * MegaApi::httpServerGetLocalWebDavLink returns. An application that keeps a node served
+         * for a long time, for example as a mount, stores the token and gives it back to
+         * MegaApi::httpServerRestoreLocalLink after the server was started again, so the URL it
+         * handed out stays the same.
+         *
+         * The value is opaque. Store it as-is, as securely as the session, and do not build URLs
+         * from it. Reading it does not count as use of the link, so it does not refresh the idle
+         * deadline that MegaApi::httpServerSetLinkTtl sets.
+         *
+         * You take ownership of the returned value. Use delete[] to release the memory.
+         *
+         * @param handle Handle of the node
+         * @return The token of the live local link of the node, or NULL when the server is not
+         * running or the node has no live local link
+         */
+        char* httpServerGetLocalLinkToken(MegaHandle handle);
+
+        /**
+         * @brief Authorises a node again with a token from an earlier server
+         *
+         * The local HTTP server forgets every local link when it is stopped or restarted, on every
+         * login and logout of this MegaApi instance, and when a link expires. A login to a folder
+         * link with MegaApi::loginToFolder counts too, because it also ends the previous session.
+         * This function gives a node back the token that MegaApi::httpServerGetLocalLinkToken
+         * returned before, so the next call to MegaApi::httpServerGetLocalLink or
+         * MegaApi::httpServerGetLocalWebDavLink for the node returns the same URL as before.
+         *
+         * Call it after MegaApi::httpServerStart, once the login of the account has completed, and
+         * before generating the link of the node. A login started later, MegaApi::loginToFolder
+         * included, clears the restored link again. Only restore tokens that were stored for the
+         * same account. The restored link follows the same rules as any other: it expires after the
+         * lifetime MegaApi::httpServerSetLinkTtl sets and it is revoked by
+         * MegaApi::httpServerRemoveAllowedNode.
+         *
+         * Only the form of the token is checked, not how it was made. Restore only tokens that
+         * MegaApi::httpServerGetLocalLinkToken returned, never a value made up by the application.
+         *
+         * Possible return values for this function are:
+         * - MegaError::API_OK if the node is authorised with the token
+         * - MegaError::API_EARGS if the token is NULL or not in the form the server issues. The
+         * stored token is unusable: drop it, get a new link for the node and store its token.
+         * - MegaError::API_EEXIST if the token is bound to another node, or the node already has
+         * another live local link. Nothing was changed: get the link of the node, which may have a
+         * different URL, and store its token.
+         * - MegaError::API_EACCESS if the server is not running
+         *
+         * The token is only checked when the restricted mode is not HTTP_SERVER_ALLOW_ALL.
+         *
+         * @param handle Handle of the node
+         * @param token Token that MegaApi::httpServerGetLocalLinkToken returned for this node
+         * @return MegaError::API_OK if the node is authorised with the token, otherwise an error
+         */
+        int httpServerRestoreLocalLink(MegaHandle handle, const char* token);
 
         /**
          * @brief Set the maximum buffer size for the internal buffer and the size of packets
@@ -24109,6 +24171,10 @@ class MegaApi
          * The FTP server must be running before using this function, otherwise
          * it will return NULL.
          *
+         * Getting the links counts as using them. It refreshes the idle deadline of each link, see
+         * MegaApi::ftpServerSetLinkTtl. A link that has expired is not in the list. Read
+         * MegaApi::ftpServerGetLocalLinkToken instead to look at a link without refreshing it.
+         *
          * You take the ownership of the returned value
          *
          * @return URL to the node in the local FTP server, otherwise NULL
@@ -24137,6 +24203,63 @@ class MegaApi
          * @param handle Handle of the node to stop serving
          */
         void ftpServerRemoveAllowedNode(MegaHandle handle);
+
+        /**
+         * @brief Returns the per-link token of the local link of a node
+         *
+         * The token is the secret part of the URL that MegaApi::ftpServerGetLocalLink
+         * returns. An application that keeps a node served for a long time, for example as a
+         * mount, stores the token and gives it back to MegaApi::ftpServerRestoreLocalLink after
+         * the server was started again, so the URL it handed out stays the same.
+         *
+         * The value is opaque. Store it as-is, as securely as the session, and do not build URLs
+         * from it. Reading it does not count as use of the link, so it does not refresh the idle
+         * deadline that MegaApi::ftpServerSetLinkTtl sets.
+         *
+         * You take ownership of the returned value. Use delete[] to release the memory.
+         *
+         * @param handle Handle of the node
+         * @return The token of the live local link of the node, or NULL when the server is not
+         * running or the node has no live local link
+         */
+        char* ftpServerGetLocalLinkToken(MegaHandle handle);
+
+        /**
+         * @brief Authorises a node again with a token from an earlier server
+         *
+         * The local FTP server forgets every local link when it is stopped or restarted, on every
+         * login and logout of this MegaApi instance, and when a link expires. A login to a folder
+         * link with MegaApi::loginToFolder counts too, because it also ends the previous session.
+         * This function gives a node back the token that MegaApi::ftpServerGetLocalLinkToken
+         * returned before, so the next call to MegaApi::ftpServerGetLocalLink for the node returns
+         * the same URL as before.
+         *
+         * Call it after MegaApi::ftpServerStart, once the login of the account has completed, and
+         * before generating the link of the node. A login started later, MegaApi::loginToFolder
+         * included, clears the restored link again. Only restore tokens that were stored for the
+         * same account. The restored link follows the same rules as any other: it expires after the
+         * lifetime MegaApi::ftpServerSetLinkTtl sets and it is revoked by
+         * MegaApi::ftpServerRemoveAllowedNode.
+         *
+         * Only the form of the token is checked, not how it was made. Restore only tokens that
+         * MegaApi::ftpServerGetLocalLinkToken returned, never a value made up by the application.
+         *
+         * Possible return values for this function are:
+         * - MegaError::API_OK if the node is authorised with the token
+         * - MegaError::API_EARGS if the token is NULL or not in the form the server issues. The
+         * stored token is unusable: drop it, get a new link for the node and store its token.
+         * - MegaError::API_EEXIST if the token is bound to another node, or the node already has
+         * another live local link. Nothing was changed: get the link of the node, which may have a
+         * different URL, and store its token.
+         * - MegaError::API_EACCESS if the server is not running
+         *
+         * The token is only checked when the restricted mode is not TCP_SERVER_ALLOW_ALL.
+         *
+         * @param handle Handle of the node
+         * @param token Token that MegaApi::ftpServerGetLocalLinkToken returned for this node
+         * @return MegaError::API_OK if the node is authorised with the token, otherwise an error
+         */
+        int ftpServerRestoreLocalLink(MegaHandle handle, const char* token);
 
         /**
          * @brief Stops serving all nodes served via ftp.
