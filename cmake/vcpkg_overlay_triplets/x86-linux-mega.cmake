@@ -15,3 +15,8 @@ endif()
 set(VCPKG_C_FLAGS "${VCPKG_C_FLAGS}")
 set(VCPKG_CXX_FLAGS "${VCPKG_CXX_FLAGS}")
 set(VCPKG_LINKER_FLAGS "${VCPKG_LINKER_FLAGS}")
+
+if(PORT STREQUAL "curl")
+    # curl >= 8.20 disables NTLM by default, keep proxy authentication parity with 8.14.1.
+    list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS -DCURL_ENABLE_NTLM=ON)
+endif()
