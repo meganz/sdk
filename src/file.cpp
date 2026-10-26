@@ -798,6 +798,11 @@ void SyncUpload_inClient::sendPutnodesOfUpload(MegaClient* client, NodeHandle ov
                              client->sendevent(99494, "Existing .gitignore file modified");
     }
 
+    // With no 'ov' nothing in the command names the node this one replaces. Taken now because the
+    // sync may drop this upload before the putnodes completes.
+    const NodeHandle displacedHandle =
+        ovHandle.isUndef() && previousNode ? previousNode->nodeHandle() : NodeHandle();
+
     File::sendPutnodesOfUpload(
         client,
         uploadHandle,
@@ -806,12 +811,13 @@ void SyncUpload_inClient::sendPutnodesOfUpload(MegaClient* client, NodeHandle ov
         fileNodeKey,
         PUTNODES_SYNC,
         ovHandle,
-        [self, stts, client, fromInshare = fromInsycShare](const Error& e,
-                                                           targettype_t t,
-                                                           vector<NewNode>& nn,
-                                                           bool targetOverride,
-                                                           int ownTag,
-                                                           const map<string, string>& fileHandles)
+        [self, stts, client, fromInshare = fromInsycShare, displacedHandle](
+            const Error& e,
+            targettype_t t,
+            vector<NewNode>& nn,
+            bool targetOverride,
+            int ownTag,
+            const map<string, string>& fileHandles)
         {
             // Is the originating transfer still alive?
             if (auto s = self.lock())
@@ -847,6 +853,11 @@ void SyncUpload_inClient::sendPutnodesOfUpload(MegaClient* client, NodeHandle ov
                                                         true,
                                                         nullptr);
                 }
+            }
+
+            if (!nn.empty())
+            {
+                nn.front().mSyncDisplacedHandle = displacedHandle;
             }
 
             // since we used a completion function, putnodes_result is not called.
