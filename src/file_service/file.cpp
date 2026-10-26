@@ -76,6 +76,7 @@ File& File::operator=(File&& rhs)
 void File::append(const ApplicationData& applicationData,
                   const void* buffer,
                   FileAppendCallback callback,
+                  FileAppendFlags flags,
                   std::uint64_t length)
 {
     assert(buffer || !length);
@@ -84,7 +85,7 @@ void File::append(const ApplicationData& applicationData,
 
     return mContext->append(
         mContext,
-        FileAppendRequest{applicationData, buffer, std::move(callback), length});
+        FileAppendRequest{applicationData, buffer, std::move(callback), length, flags});
 }
 
 FileRangeVector File::downloading() const
@@ -101,12 +102,16 @@ AutoFileHandle File::dupFileDescriptor()
     return mContext->dupFileDescriptor();
 }
 
-void File::fetch(FileFetchCallback callback)
+void File::fetch(FileFetchCallback callback, FileFetchFlags flags)
 {
     assert(callback);
     assert(mContext);
 
-    mContext->fetch(mContext, FileFetchRequest{std::move(callback)});
+    FileFetchRequest request{std::move(callback)};
+
+    request.mFlags = flags;
+
+    mContext->fetch(mContext, std::move(request));
 }
 
 void File::fetchBarrier(FileFetchBarrierCallback callback)
@@ -139,20 +144,24 @@ FileRangeVector File::ranges() const
     return mContext->ranges();
 }
 
-void File::read(FileReadCallback callback, std::uint64_t offset, std::uint64_t length, ReadTag tag)
+void File::read(FileReadCallback callback,
+                FileReadFlags flags,
+                std::uint64_t offset,
+                std::uint64_t length,
+                ReadTag tag)
 {
     assert(callback);
     assert(mContext);
 
-    read(std::move(callback), FileRange(offset, offset + length), tag);
+    read(std::move(callback), flags, FileRange(offset, offset + length), tag);
 }
 
-void File::read(FileReadCallback callback, const FileRange& range, ReadTag tag)
+void File::read(FileReadCallback callback, FileReadFlags flags, const FileRange& range, ReadTag tag)
 {
     assert(callback);
     assert(mContext);
 
-    mContext->read(mContext, FileReadRequest{std::move(callback), range, tag});
+    mContext->read(mContext, FileReadRequest{std::move(callback), range, tag, flags});
 }
 
 void File::reclaim(FileReclaimCallback callback)
@@ -181,12 +190,14 @@ void File::remove(FileRemoveCallback callback, bool serviceOnly)
 
 void File::touch(const ApplicationData& applicationData,
                  FileTouchCallback callback,
+                 FileTouchFlags flags,
                  std::int64_t modified)
 {
     assert(callback);
     assert(mContext);
 
-    mContext->touch(mContext, FileTouchRequest{applicationData, std::move(callback), modified});
+    mContext->touch(mContext,
+                    FileTouchRequest{applicationData, std::move(callback), modified, flags});
 }
 
 void File::truncate(const ApplicationData& applicationData,

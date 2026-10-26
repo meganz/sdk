@@ -21,4 +21,5 @@ target_sources(SDKlib PRIVATE
                       mount_result.cpp
                       service.cpp
                       service_context.cpp
+                      utility.cpp
 )

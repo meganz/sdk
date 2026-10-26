@@ -111,6 +111,7 @@ TEST_F(FUSEFileServiceTests, perceives_file_service_touch_succeeds)
             {
                 notifier->set_value(result);
             },
+            0,
             modified);
 
         return notifier->get_future();

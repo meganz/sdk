@@ -46065,6 +46065,11 @@ bool MegaMountFlagsPrivate::getEnableAtStartup() const
     return mFlags.mEnableAtStartup;
 }
 
+bool MegaMountFlagsPrivate::getIntegrityMode() const
+{
+    return mFlags.mIntegrityMode;
+}
+
 const fuse::MountFlags& MegaMountFlagsPrivate::getFlags() const
 {
     return mFlags;
@@ -46089,6 +46094,11 @@ void MegaMountFlagsPrivate::setEnableAtStartup(bool enable)
 {
     mFlags.mEnableAtStartup = enable;
     mFlags.mPersistent |= true;
+}
+
+void MegaMountFlagsPrivate::setIntegrityMode(bool enable)
+{
+    mFlags.mIntegrityMode = enable;
 }
 
 void MegaMountFlagsPrivate::setName(const char* name)

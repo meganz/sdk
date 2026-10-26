@@ -1,6 +1,7 @@
 #pragma once
 
 #include <mega/file_service/application_data.h>
+#include <mega/file_service/file_append_flags.h>
 #include <mega/file_service/file_append_request_forward.h>
 #include <mega/file_service/file_callbacks.h>
 #include <mega/file_service/file_request_tags.h>
@@ -34,6 +35,9 @@ struct FileAppendRequest
 
     // How much data does the user want to append?
     std::uint64_t mLength;
+
+    // Flags controlling this append's behavior.
+    FileAppendFlags mFlags{0};
 }; // FileAppendRequest
 
 } // file_service

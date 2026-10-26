@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cassert>
 #include <map>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace mega
@@ -25,6 +27,7 @@ static void downgrade32(Query& query);
 static void downgrade43(Query& query);
 static void downgrade54(Query& query);
 static void downgrade65(Query& query);
+static void downgrade76(Query& query);
 
 static void upgrade01(Query& query);
 static void upgrade12(Query& query);
@@ -32,6 +35,61 @@ static void upgrade23(Query& query);
 static void upgrade34(Query& query);
 static void upgrade45(Query& query);
 static void upgrade56(Query& query);
+static void upgrade67(Query& query);
+
+// A mount as stored by database versions 3 and 4.
+//
+// The migrations between those versions used to (de)serialize rows through
+// MountInfo. That tied them to the current layout of MountFlags: any field
+// added to MountFlags later would make those migrations bind parameters or
+// read columns that don't exist in the old tables. This type freezes the
+// layout they operate on.
+struct LegacyMount
+{
+    static LegacyMount deserialize(Query& query)
+    {
+        LegacyMount mount;
+
+        mount.mEnableAtStartup = query.field("enable_at_startup").get<bool>();
+        mount.mHandle = query.field("id").get<NodeHandle>();
+        mount.mName = query.field("name").get<std::string>();
+        mount.mPersistent = query.field("persistent").get<bool>();
+        mount.mReadOnly = query.field("read_only").get<bool>();
+
+        if (!query.field("path").null())
+            mount.mPath = query.field("path").get<LocalPath>();
+
+        return mount;
+    }
+
+    void serialize(Query& query) const
+    {
+        query.param(":enable_at_startup").set(mEnableAtStartup);
+        query.param(":id").set(mHandle);
+        query.param(":name").set(mName);
+        query.param(":path").set(nullptr);
+        query.param(":persistent").set(mPersistent);
+        query.param(":read_only").set(mReadOnly);
+
+        if (!mPath.empty())
+            query.param(":path").set<LocalPath>(mPath);
+    }
+
+    bool mEnableAtStartup = false;
+    NodeHandle mHandle;
+    std::string mName;
+    NormalizedPath mPath;
+    bool mPersistent = false;
+    bool mReadOnly = false;
+}; // LegacyMount
+
+struct LegacyMountPathLess
+{
+    bool operator()(const LegacyMount& lhs, const LegacyMount& rhs) const
+    {
+        return lhs.mPath < rhs.mPath;
+    }
+}; // LegacyMountPathLess
 
 const DatabaseVersionVector& DatabaseBuilder::versions() const
 {
@@ -42,6 +100,7 @@ const DatabaseVersionVector& DatabaseBuilder::versions() const
         {&downgrade43, &upgrade34},
         {&downgrade54, &upgrade45},
         {&downgrade65, &upgrade56},
+        {&downgrade76, &upgrade67},
     }; // versions
 
     return versions;
@@ -114,7 +173,7 @@ void downgrade32(Query& query)
 void downgrade43(Query& query)
 {
     // Tracks which mounts we're migrating.
-    MountInfoSet<MountInfoPathLess> mounts;
+    std::set<LegacyMount, LegacyMountPathLess> mounts;
 
     // Mounts become keyed on path rather than name.
     //
@@ -151,7 +210,7 @@ void downgrade43(Query& query)
     {
         // Add a mount to the set only if it has a path.
         if (!query.field("path").null())
-            mounts.emplace(MountInfo::deserialize(query));
+            mounts.emplace(LegacyMount::deserialize(query));
     }
 
     // Add mounts back into the database.
@@ -175,6 +234,52 @@ void downgrade43(Query& query)
         // Add the mount.
         query.execute();
     }
+
+    // Replace the old mounts table with our new one.
+    query = "drop table mounts";
+    query.execute();
+
+    query = "alter table mounts_new rename to mounts";
+    query.execute();
+}
+
+void downgrade76(Query& query)
+{
+    // Recreate the mounts table without the integrity_mode column.
+    query = "create table mounts_new ( "
+            "  enable_at_startup integer "
+            "  constraint nn_mounts_enable_at_startup "
+            "             not null, "
+            "  id integer "
+            "  constraint nn_mounts_id "
+            "             not null, "
+            "  name text "
+            "  constraint nn_mounts_name "
+            "             not null, "
+            "  path text, "
+            "  persistent integer "
+            "  constraint nn_mounts_persistent "
+            "             not null, "
+            "  read_only integer "
+            "  constraint nn_mounts_read_only "
+            "             not null, "
+            "  constraint pk_mounts "
+            "             primary key (name) "
+            ")";
+
+    query.execute();
+
+    // Migrate existing mounts to the new mounts table.
+    query = "insert into mounts_new "
+            "select enable_at_startup "
+            "     , id "
+            "     , name "
+            "     , path "
+            "     , persistent "
+            "     , read_only "
+            "  from mounts";
+
+    query.execute();
 
     // Replace the old mounts table with our new one.
     query = "drop table mounts";
@@ -465,7 +570,7 @@ void upgrade34(Query& query)
     query.execute();
 
     // Tracks the mounts we are migrating.
-    std::vector<MountInfo> mounts;
+    std::vector<LegacyMount> mounts;
 
     // Tracks how many times a given name has been used.
     std::map<std::string, std::size_t> occurances;
@@ -476,10 +581,10 @@ void upgrade34(Query& query)
     for (query.execute(); query; ++query)
     {
         // Latch the mount's description.
-        mounts.emplace_back(MountInfo::deserialize(query));
+        mounts.emplace_back(LegacyMount::deserialize(query));
 
         // Convenience.
-        auto& name = mounts.back().mFlags.mName;
+        auto& name = mounts.back().mName;
 
         // Remember that we've seen this mount's name.
         auto i = occurances.emplace(name, 0u);
@@ -576,6 +681,18 @@ void upgrade45(Query& query)
     query.execute();
 
     query = "alter table inodes_new rename to inodes";
+    query.execute();
+}
+
+void upgrade67(Query& query)
+{
+    // Whether a mount is in integrity mode.
+    query = "alter table mounts "
+            "  add column integrity_mode integer "
+            "  constraint nn_mounts_integrity_mode "
+            "             not null "
+            "  default 0";
+
     query.execute();
 }
 

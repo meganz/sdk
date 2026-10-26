@@ -836,6 +836,7 @@ TEST_F(FUSEMountTests, flags_succeeds)
     ASSERT_EQ(mount.mFlags, *flags0);
 
     flags0->mEnableAtStartup = true;
+    flags0->mIntegrityMode = true;
     flags0->mName = "t";
     flags0->mReadOnly = true;
     flags0->mPersistent = true;
@@ -1063,6 +1064,7 @@ TEST_F(FUSEMountTests, persistent_mounts_are_persistent)
 
     mount.mHandle = *handle;
     mount.name("s");
+    mount.mFlags.mIntegrityMode = true;
     mount.mFlags.mPersistent = true;
     mount.mPath = client->storagePath() / "s";
 

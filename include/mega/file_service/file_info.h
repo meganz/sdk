@@ -7,6 +7,7 @@
 #include <mega/file_service/file_info_forward.h>
 #include <mega/file_service/file_service_context_badge_forward.h>
 #include <mega/file_service/file_structure_mutex_forward.h>
+#include <mega/file_service/file_verification.h>
 
 #include <cstdint>
 #include <optional>
@@ -102,6 +103,9 @@ public:
 
     // Retrieve a reference to this file's structure mutex.
     FileStructureMutex& structureMutex() const;
+
+    // Has this file's content been verified against its node's MAC?
+    FileVerification verification() const;
 
     // Invoke function while holding a lock on this file's info.
     template<typename Function,

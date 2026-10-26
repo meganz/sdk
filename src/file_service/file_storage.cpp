@@ -66,6 +66,33 @@ FileStorage::FileStorage(const UserStoragePath& userStoragePath):
 
 FileStorage::~FileStorage() = default;
 
+FileAccessPtr FileStorage::openFileForMacRead(FileID id) const
+{
+    // So we can access the filesystem.
+    auto file = mFilesystem->newfileaccess(false);
+
+    // Sanity: We should always be able to create a file access instance.
+    assert(file);
+
+    // Should never happen but hey, just in case.
+    if (!file)
+        return nullptr;
+
+    // Where is the file stored?
+    auto path = userFilePath(id);
+
+    // Couldn't open the file for reading.
+    if (!file->fopenForMacRead(path, FSLogging::logOnError))
+    {
+        FSWarningF("Couldn't open file for MAC computation: %s", path.toPath(false).c_str());
+
+        return nullptr;
+    }
+
+    // Return the file to our caller.
+    return file;
+}
+
 LocalPath FileStorage::databasePath() const
 {
     const auto name = LocalPath::fromRelativePath("metadata");

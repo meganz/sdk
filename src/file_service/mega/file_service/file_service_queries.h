@@ -40,6 +40,7 @@ struct FileServiceQueries
     common::Query mSetFileRemoved;
     common::Query mSetFileSize;
     common::Query mSetFileSizeAndModificationTime;
+    common::Query mSetFileVerified;
     common::Query mSetNextFileID;
 }; // FileServiceQueries
 

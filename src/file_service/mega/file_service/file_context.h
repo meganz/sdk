@@ -94,11 +94,15 @@ class FileContext final: public std::enable_shared_from_this<FileContext>
     // Tracks state necessary for reclaim.
     class ReclaimContext;
 
+    // Tracks state necessary for verification.
+    class VerifyContext;
+
     // Convenience.
     using FetchContextPtr = std::shared_ptr<FetchContext>;
     using FlushContextPtr = std::shared_ptr<FlushContext>;
     using FlushContextWeakPtr = std::weak_ptr<FlushContext>;
     using ReclaimContextPtr = std::shared_ptr<ReclaimContext>;
+    using VerifyContextPtr = std::shared_ptr<VerifyContext>;
 
     // Max depth of user callback in chain to avoid infinite stack growth
     static constexpr unsigned short MAX_CALLBACK_DEPTH{5};
@@ -220,6 +224,9 @@ class FileContext final: public std::enable_shared_from_this<FileContext>
     // Called to fail all read requests within range.
     void failed(const FileRange& range, FileResult result);
 
+    // Fetch all of this file's data and verify it against the node's MAC.
+    void fetchVerified(FileFetchRequest request);
+
     // Increase this file's size.
     auto grow(const FileTruncateRequest& request)
         -> std::pair<std::unique_lock<std::recursive_mutex>, std::int64_t>;
@@ -241,6 +248,22 @@ class FileContext final: public std::enable_shared_from_this<FileContext>
     // Return an error if this request should be rejected.
     template<typename Request>
     auto reject(const Request& request) -> std::enable_if_t<IsFileRequestV<Request>, FileResult>;
+
+    // Is the file's content clean but not yet verified?
+    bool unverified() const;
+
+    // Execute a request that requires the file's content to be verified first.
+    //
+    // The content is verified before the request is queued, so that the
+    // verification overlaps whatever is executing. Should the request find the
+    // content unverified when it executes, it completes with FILE_UNVERIFIED
+    // and is verified and queued again, a bounded number of times.
+    template<typename Request>
+    auto executeVerified(Request request) -> std::enable_if_t<IsFileRequestV<Request>>;
+
+    // One attempt at verifying the file's content and executing a request.
+    template<typename Verifying>
+    void executeVerifiedAttempt(std::shared_ptr<Verifying> verifying);
 
     // Remove zero or more ranges from the database.
     void removeRanges(const FileRange& range, common::Transaction& transaction);
@@ -293,6 +316,12 @@ class FileContext final: public std::enable_shared_from_this<FileContext>
                            std::int64_t modified,
                            std::uint64_t size,
                            common::Transaction& transaction);
+
+    // Update the file's verification state in the database.
+    void updateVerified(bool verified, common::Transaction& transaction);
+
+    // Remember that this file's content has been verified.
+    void markVerified();
 
     // Logs instance lifetime.
     common::InstanceLogger<FileContext> mInstanceLogger;
@@ -374,6 +403,12 @@ class FileContext final: public std::enable_shared_from_this<FileContext>
     // Serializes access to mRequests.
     mutable std::mutex mRequestsLock;
 
+    // Tracks any verification in progress.
+    VerifyContextPtr mVerifyContext;
+
+    // Serializes access to mVerifyContext.
+    std::recursive_mutex mVerifyContextLock;
+
     // The service that manages this context.
     FileServiceContext& mService;
 
@@ -395,6 +430,11 @@ public:
 
     // Append data to the end of this file.
     void append(FileContextPtr context, FileAppendRequest request);
+
+    // Cancel any verification that's currently in progress.
+    //
+    // Requests waiting on the verification complete with FILE_CANCELLED.
+    void cancelVerifyInProgress();
 
     // Duplicate OS file descriptor of storage file, return an unset AutoFileHandle on errors
     AutoFileHandle dupFileDescriptor();

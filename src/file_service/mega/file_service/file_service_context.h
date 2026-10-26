@@ -306,6 +306,9 @@ public:
     // Open a file for reading or writing.
     auto open(FileID id) -> FileServiceResultOr<File>;
 
+    // Open a file's storage for read-only MAC computation.
+    FileAccessPtr openFileForMacRead(FileID id) const;
+
     // Return a reference to this service's queries.
     FileServiceQueries& queries();
 

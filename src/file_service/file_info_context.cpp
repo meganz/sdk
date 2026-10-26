@@ -46,7 +46,8 @@ FileInfoContext::FileInfoContext(std::int64_t accessed,
                                  std::int64_t modified,
                                  std::uint64_t reportedSize,
                                  FileServiceContext& service,
-                                 std::uint64_t size):
+                                 std::uint64_t size,
+                                 bool verified):
     mInstanceLogger("FileInfoContext", *this, logger()),
     mAccessed(accessed),
     mActivity(std::move(activity)),
@@ -62,7 +63,8 @@ FileInfoContext::FileInfoContext(std::int64_t accessed,
     mReportedSize(reportedSize),
     mService(service),
     mSize(size),
-    mStructureMutex(ConcurrentExecutionPolicy(mService.executor()))
+    mStructureMutex(ConcurrentExecutionPolicy(mService.executor())),
+    mVerification(verified ? FileVerification::VERIFIED : FileVerification::UNVERIFIED)
 {
     // Sanity: If the file's duration is specified, it must not be zero.
     assert(!mDuration || *mDuration);
@@ -138,6 +140,9 @@ void FileInfoContext::flushed(NodeHandle handle)
             // Update the file's node handle.
             mHandle = handle;
 
+            // The new node's MAC was computed from exactly this content.
+            mVerification = FileVerification::VERIFIED;
+
             return FileFlushEvent{handle, mID};
         }());
 }
@@ -180,6 +185,9 @@ void FileInfoContext::modified(std::int64_t accessed,
 
             // Mark file as having been locally modified.
             mDirty = true;
+
+            // Modified content can't be verified against the node's MAC.
+            mVerification = FileVerification::UNVERIFIED;
 
             // Update the file's access time.
             mAccessed = std::max(accessed, mAccessed);
@@ -256,6 +264,9 @@ void FileInfoContext::truncated(const ApplicationData& applicationData,
             // Mark file as having been locally modified.
             mDirty = true;
 
+            // Modified content can't be verified against the node's MAC.
+            mVerification = FileVerification::UNVERIFIED;
+
             // Update the file's access time.
             mAccessed = std::max(mAccessed, modified);
 
@@ -282,6 +293,16 @@ void FileInfoContext::unlock_shared() const
     mLock.unlock_shared();
 }
 
+void FileInfoContext::verification(FileVerification verification)
+{
+    set(&FileInfoContext::mVerification, verification);
+}
+
+FileVerification FileInfoContext::verification() const
+{
+    return get(&FileInfoContext::mVerification);
+}
+
 void FileInfoContext::written(const ApplicationData& applicationData,
                               std::int64_t modified,
                               const FileRange& range)
@@ -295,6 +316,9 @@ void FileInfoContext::written(const ApplicationData& applicationData,
 
             // Mark file as having been locally modified.
             mDirty = true;
+
+            // Modified content can't be verified against the node's MAC.
+            mVerification = FileVerification::UNVERIFIED;
 
             // Update the file's access time.
             mAccessed = std::max(mAccessed, modified);

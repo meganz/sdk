@@ -52,6 +52,11 @@ public:
     // regardless of its current size on disk.
     FileAccessPtr getFile(FileID id, std::uint64_t expectedSize, const bool force);
 
+    // Open a file from our storage area for read-only MAC computation.
+    //
+    // Returns nullptr if the file couldn't be opened.
+    FileAccessPtr openFileForMacRead(FileID id) const;
+
     // Remove a file from our storage area.
     bool removeFile(FileID id, std::nothrow_t);
     void removeFile(FileID id);
