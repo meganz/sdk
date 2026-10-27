@@ -3034,6 +3034,8 @@ TEST_F(FileServiceTests, fetch_verified_succeeds)
     ASSERT_EQ(*result, mFileContent);
 }
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
 TEST_F(FileServiceTests, fetch_verified_empty_file_succeeds)
 {
     // Upload an empty file.
@@ -3148,6 +3150,8 @@ TEST_F(FileServiceTests, fetch_verified_coalesces_concurrent_requests)
     ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
 }
 
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
 TEST_F(FileServiceTests, fetch_verified_skips_verification_when_dirty)
 {
     // Upload content so we have a file we can safely modify.
@@ -3248,6 +3252,8 @@ TEST_F(FileServiceTests, fetch_verified_reset_by_touch)
     ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
     ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
 }
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
 
 TEST_F(FileServiceTests, fetch_verified_reverifies_after_reclaim)
 {
@@ -3496,6 +3502,8 @@ TEST_F(FileServiceTests, fetch_verified_fails_on_mac_mismatch)
     ASSERT_EQ(client->logout(false), API_OK);
 }
 
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
 TEST_F(FileServiceTests, fetch_verified_recovers_from_corrupted_cache)
 {
     // Upload content so we have a file whose cache we can safely corrupt.
@@ -3613,6 +3621,8 @@ TEST_F(FileServiceTests, read_verified_fetches_and_verifies_first)
     ASSERT_FALSE(file->info().dirty());
 }
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
 TEST_F(FileServiceTests, read_verified_reverifies_after_reclaim)
 {
     // Open a file for reading.
@@ -3643,6 +3653,8 @@ TEST_F(FileServiceTests, read_verified_reverifies_after_reclaim)
     ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, mFileContent.size())));
     ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
 }
+
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
 
 TEST_F(FileServiceTests, read_verified_fails_on_mac_mismatch)
 {
