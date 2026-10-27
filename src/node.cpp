@@ -1248,23 +1248,18 @@ bool Node::applykey()
                         continue;
                     }
                 }
-                else // check at new keys repository and, if not found, at the root node of share
+                else // no ^!keys (e.g. logged into a folder link): check at the root node of share
                 {
-                    auto it = client->mNewKeyRepository.find(NodeHandle().set6byte(h));
-                    if (it == client->mNewKeyRepository.end())
+                    // Skip subkeys of shares we have no key for. Needed for folder links, where
+                    // the API sends the subkeys of every share containing the node, and only the
+                    // one for the link root (h == me) can be decrypted with the folder key.
+                    shared_ptr<Node> n;
+                    if (!(n = client->nodebyhandle(h)) || !n->sharekey)
                     {
-                        shared_ptr<Node> n;
-                        if (!(n = client->nodebyhandle(h)) || !n->sharekey)
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        sc = n->sharekey.get();
-                    }
-                    else
-                    {
-                        sc = client->getRecycledTemporaryNodeCipher(it->second.data());
-                    }
+                    sc = n->sharekey.get();
                 }
 
                 // this key will be rewritten when the node leaves the outbound share
@@ -1329,8 +1324,7 @@ bool Node::applykey()
         // This can happen due to a race condition between the creation / destruction of shares
         // the retrieval keys using "pk" and the update of the "^!keys" attribute.
         // If a folder is shared / unshared / shared, it's possible to reach this code with the old
-        // share key, that could be in "mNewKeyRepository" (not in n->sharekey because
-        // Node::testShareKey is used to prevent it).
+        // share key (not in n->sharekey because Node::testShareKey is used to prevent it).
     }
 
     return applied;

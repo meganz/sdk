@@ -457,35 +457,18 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
     // n was no shared or it was shared but sharekey has changed
     if (s->have_key && (!n->sharekey || memcmp(s->key, n->sharekey->key, SymmCipher::KEYLENGTH)))
     {
-        // setting an outbound sharekey requires node authentication
+        // setting an outbound sharekey requires the node to be ours
         // unless coming from a trusted source (the local cache)
         bool auth = true;
 
-        if (s->outgoing > 0)
+        if (s->outgoing > 0 && !checkaccess(n.get(), OWNERPRELOGIN))
         {
-            // Once secure=true, the "ha" for shares are ignored or set to 0, so
-            // comparing against "ha" values is not needed.
-            if (!checkaccess(n.get(), OWNERPRELOGIN))
-            {
-                LOG_warn << "Attempt to create dislocated outbound share foiled: " << toNodeHandle(s->h);
-                auth = false;
-            }
-            else if (!mKeyManager.generation())
-            {
-                byte buf[SymmCipher::KEYLENGTH];
-
-                handleauth(s->h, buf);
-
-                if (memcmp(buf, s->auth, sizeof buf))
-                {
-                    LOG_warn << "Attempt to create forged outbound share foiled: " << toNodeHandle(s->h);
-                    auth = false;
-                }
-            }
+            LOG_warn << "Attempt to create dislocated outbound share foiled: "
+                     << toNodeHandle(s->h);
+            auth = false;
         }
 
-        // if authentication token is received...
-        // and the sharekey can decrypt encrypted node's attributes (if still encrypted)...
+        // if the sharekey can decrypt encrypted node's attributes (if still encrypted)...
         if (auth && n->testShareKey(s->key))
         {
             std::string newShareKey((const char *)s->key, SymmCipher::KEYLENGTH);
@@ -690,8 +673,8 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
             else
             {
                 LOG_debug << "Merging share without peer information.";
-                // Outgoing shares received during fetchnodes are merged in two steps:
-                // 1. From readok(), a NewShare is created with the 'sharekey'
+                // Outgoing shares are merged in two steps:
+                // 1. From ^!keys (KeyManager::loadShareKeys), a NewShare is created with the key
                 // 2. From readoutshares(), a NewShare is created with the 'peer' information
             }
         }
@@ -5773,7 +5756,7 @@ void MegaClient::sc_procEoo(std::unique_lock<recursive_mutex>& nodeTreeIsChangin
               << " finished.  More to follow: " << insca_notlast;
     mergenewshares(1);
     applykeys();
-    mNewKeyRepository.clear();
+
     // with actionpacket spoonfeeding, just finishing a batch does not mean we
     // are up to date yet - keep going while "ir":1
     if (!statecurrent && !insca_notlast)
@@ -7304,10 +7287,9 @@ handle MegaClient::sc_newnodes(JSON& json)
     }
 }
 
-// share requests come in the following flavours:
-// - n/k (set share key) (always symmetric)
+// share requests come in the following flavours (share keys come only from ^!keys):
 // - n/o/u[/okd] (share deletion)
-// - n/o/u/k/r/ts[/ok][/ha] (share addition) (k can be asymmetric)
+// - n/o/u/r/ts (share addition)
 // returns 0 in case of a share addition or error, 1 otherwise
 bool MegaClient::sc_shares(JSON& json)
 {
@@ -7317,12 +7299,7 @@ bool MegaClient::sc_shares(JSON& json)
     handle p = UNDEF;
     handle ou = UNDEF;
     bool upgrade_pending_to_full = false;
-    const char* sk = NULL;
-    const char* ok = NULL;
     bool okremoved = false;
-    byte ha[SymmCipher::BLOCKSIZE];
-    byte sharekey[SymmCipher::BLOCKSIZE];
-    int have_ha = 0;
     accesslevel_t r = ACCESS_UNKNOWN;
     m_time_t ts = 0;
     int outbound;
@@ -7355,16 +7332,8 @@ bool MegaClient::sc_shares(JSON& json)
                 ou = json.gethandle(USERHANDLE);
                 break;
 
-            case makeNameid("ok"): // owner key
-                ok = json.getvalue();
-                break;
-
             case makeNameid("okd"):
                 okremoved = (json.getint() == 1); // owner key removed
-                break;
-
-            case makeNameid("ha"): // outgoing share signature
-                have_ha = Base64::atob(json.getvalue(), ha, sizeof ha) == sizeof ha;
                 break;
 
             case makeNameid("r"): // share access level
@@ -7373,10 +7342,6 @@ bool MegaClient::sc_shares(JSON& json)
 
             case makeNameid("ts"): // share timestamp
                 ts = json.getint();
-                break;
-
-            case makeNameid("k"): // share key
-                sk = json.getvalue();
                 break;
 
             case EOO:
@@ -7400,14 +7365,7 @@ bool MegaClient::sc_shares(JSON& json)
                     return false;
                 }
 
-                // am I the owner of the share? use ok, otherwise k.
-                if (ok && oh == me)
-                {
-                    sk = ok;
-                }
-
-                if (!sk ||
-                    mKeyManager.generation()) // Same logic as below but without using the key
+                if (mKeyManager.generation())
                 {
                     if (!(!ISUNDEF(oh) && (!ISUNDEF(uh) || !ISUNDEF(p))))
                     {
@@ -7479,54 +7437,17 @@ bool MegaClient::sc_shares(JSON& json)
                         }
                     }
 
-                    newshares.push_back(new NewShare(h, outbound,
+                    newshares.push_back(new NewShare(h,
+                                                     outbound,
                                                      outbound ? uh : oh,
-                                                     r, ts, NULL, NULL, p,
+                                                     r,
+                                                     ts,
+                                                     NULL,
+                                                     p,
                                                      upgrade_pending_to_full,
                                                      okremoved));
 
                     return r == ACCESS_UNKNOWN;
-                }
-
-                if (sk)
-                {
-                    if (!decryptkey(sk, sharekey, sizeof sharekey, &key, 1, h))
-                    {
-                        return false;
-                    }
-
-                    if (ISUNDEF(oh) && ISUNDEF(uh))
-                    {
-                        // share key update on inbound share
-                        newshares.push_back(new NewShare(h, 0, UNDEF, ACCESS_UNKNOWN, 0, sharekey));
-                        return true;
-                    }
-
-                    if (!ISUNDEF(oh) && (!ISUNDEF(uh) || !ISUNDEF(p)))
-                    {
-                        if (!outbound && statecurrent && !loggedIntoFolder())
-                        {
-                            User* u = finduser(oh);
-                            // only new shares should be notified (skip permissions changes)
-                            bool newShare = u && u->sharing.find(h) == u->sharing.end();
-                            if (newShare)
-                            {
-                                useralerts.add(new UserAlert::NewShare(h, oh, u->email, ts, useralerts.nextId()));
-                                useralerts.ignoreNextSharedNodesUnder(h);  // no need to alert on nodes already in the new share, which are delivered next
-                            }
-                        }
-
-                        // new share - can be inbound or outbound
-                        newshares.push_back(new NewShare(h, outbound,
-                                                         outbound ? uh : oh,
-                                                         r, ts, sharekey,
-                                                         have_ha ? ha : NULL,
-                                                         p, upgrade_pending_to_full));
-
-                        //Returns false because as this is a new share, the node
-                        //could not have been received yet
-                        return false;
-                    }
                 }
 
                 return false;
@@ -9770,14 +9691,6 @@ std::shared_ptr<Node> MegaClient::sc_deltree(JSON& json, bool& moveOperation)
     }
 }
 
-// generate handle authentication token
-void MegaClient::handleauth(handle h, byte* auth)
-{
-    Base64::btoa((byte*)&h, NODEHANDLE, (char*)auth);
-    memcpy(auth + sizeof h, auth, sizeof h);
-    key.ecb_encrypt(auth);
-}
-
 // make attribute string; add magic number prefix
 void MegaClient::makeattr(SymmCipher* key, string* attrstring, const char* json, int l)
 {
@@ -11066,7 +10979,6 @@ int MegaClient::readnode(JSON* j,
         const char* a = NULL;
         const char* nodeKey = nullptr;
         const char* fa = NULL;
-        const char *sk = NULL;
         accesslevel_t rl = ACCESS_UNKNOWN;
         m_off_t s = NEVER;
         m_time_t ts = -1, sts = -1;
@@ -11120,10 +11032,6 @@ int MegaClient::readnode(JSON* j,
                     // inbound share attributes
                 case makeNameid("r"): // share access level
                     rl = (accesslevel_t)j->getint();
-                    break;
-
-                case makeNameid("sk"): // share key
-                    sk = j->getvalue();
                     break;
 
                 case makeNameid("su"): // sharing user
@@ -11230,8 +11138,6 @@ int MegaClient::readnode(JSON* j,
             }
             else
             {
-                vector<byte> buf(SymmCipher::KEYLENGTH);
-
                 if (!ISUNDEF(su))
                 {
                     if (t != FOLDERNODE)
@@ -11247,20 +11153,6 @@ int MegaClient::readnode(JSON* j,
                     if (warnlevel())
                     {
                         su = UNDEF;
-                    }
-                    else
-                    {
-                        if (!mKeyManager.generation())
-                        {
-                            if (sk)
-                            {
-                                decryptkey(sk, buf.data(), static_cast<int>(buf.size()), &key, 1, h);
-                            }
-                        }
-                        else
-                        {
-                            sk = nullptr;
-                        }
                     }
                 }
 
@@ -11312,11 +11204,7 @@ int MegaClient::readnode(JSON* j,
 
                 if (!ISUNDEF(su))   // node represents an incoming share
                 {
-                    newshares.push_back(new NewShare(h, 0, su, rl, sts, sk ? buf.data() : NULL));
-                    if (sk) // only if the key is valid, add it to the repository
-                    {
-                        mNewKeyRepository[NodeHandle().set6byte(h)] = std::move(buf);
-                    }
+                    newshares.push_back(new NewShare(h, 0, su, rl, sts, NULL));
                 }
                 else if (t == FOLDERNODE && !notify && !loggedIntoFolder() && !ISUNDEF(u) &&
                          u != me) // 'notify' is false only while processing fetchnodes command.
@@ -11431,95 +11319,6 @@ void MegaClient::setkey(SymmCipher* c, const char* newKeyB64)
     }
 }
 
-// read outbound share keys
-void MegaClient::readok(JSON* j)
-{
-    if (j->enterarray())
-    {
-        while (j->enterobject())
-        {
-            readokelement(j);
-        }
-
-        j->leavearray();
-    }
-}
-
-// - h/ha/k (outbound sharekeys, always symmetric)
-void MegaClient::readokelement(JSON* j)
-{
-    handle h = UNDEF;
-    byte ha[SymmCipher::BLOCKSIZE];
-    byte auth[SymmCipher::BLOCKSIZE];
-    int have_ha = 0;
-    const char* shareKey = nullptr;
-
-    for (;;)
-    {
-        switch (j->getnameid())
-        {
-            case makeNameid("h"):
-                h = j->gethandle();
-                break;
-
-            case makeNameid("ha"): // share authentication tag
-                have_ha = Base64::atob(j->getvalue(), ha, sizeof ha) == sizeof ha;
-                break;
-
-            case makeNameid("k"): // share key(s)
-                shareKey = j->getvalue();
-                break;
-
-            case EOO:
-                if (ISUNDEF(h))
-                {
-                    LOG_warn << "Missing outgoing share handle in ok element";
-                    return;
-                }
-
-                if (!mKeyManager.generation())   // client not migrated yet
-                {
-                    if (!shareKey)
-                    {
-                        LOG_warn << "Missing outgoing share key in ok element";
-                        return;
-                    }
-
-                    if (!have_ha)
-                    {
-                        LOG_warn << "Missing outbound share signature";
-                        return;
-                    }
-
-                    vector<byte> buf(SymmCipher::BLOCKSIZE);
-                    if (decryptkey(shareKey, buf.data(), static_cast<int>(buf.size()), &key, 1, h))
-                    {
-                        newshares.push_back(new NewShare(h, 1, UNDEF, ACCESS_UNKNOWN, 0, buf.data(), ha));
-                        if (mNewKeyRepository.find(NodeHandle().set6byte(h)) == mNewKeyRepository.end())
-                        {
-                            handleauth(h, auth);
-                            if (!memcmp(auth, ha, buf.size()))
-                            {
-                                mNewKeyRepository[NodeHandle().set6byte(h)] = std::move(buf);
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    LOG_debug << "Ignoring outgoing share keys from `ok0` (secured client with ^!keys already)";
-                }
-                return;
-
-            default:
-                if (!j->storeobject())
-                {
-                    return;
-                }
-        }
-    }
-}
-
 // read outbound shares and pending shares
 void MegaClient::readoutshares(JSON* j)
 {
@@ -11588,7 +11387,7 @@ void MegaClient::readoutshareelement(JSON* j)
                     return;
                 }
 
-                newshares.push_back(new NewShare(h, 1, uh, r, ts, NULL, NULL, p));
+                newshares.push_back(new NewShare(h, 1, uh, r, ts, NULL, p));
                 return;
 
             default:
@@ -17997,7 +17796,6 @@ void MegaClient::purgenodesusersabortsc(bool keepOwnUser)
     }
 
     newshares.clear();
-    mNewKeyRepository.clear();
     usernotify.clear();
     pcrnotify.clear();
     useralerts.clear();

@@ -2153,7 +2153,7 @@ CommandSetShare::CommandSetShare(MegaClient* client, std::shared_ptr<Node> n, Us
 
     if (a != ACCESS_UNKNOWN)
     {
-        // TODO: dummy key/handleauth - FIXME: remove when the server allows it
+        // TODO: dummy owner key/handle auth ("ok"/"ha") - FIXME: remove when the server allows it
         memset(key, 0, sizeof key);
         memset(auth, 0, sizeof auth);
         arg("ok", key, sizeof key);
@@ -7519,17 +7519,12 @@ CommandFetchNodes::CommandFetchNodes(MegaClient* client,
     // End of node versions array
     mFilters.emplace("{[f2", f.first->second);
 
-    // Legacy keys (one by one)
-    mFilters.emplace("{[ok0{", [client](JSON *json)
-    {
-        if (!json->enterobject())
-        {
-            return JSONSplitter::CallbackResult::FAILED;
-        }
-
-        client->readokelement(json);
-        return JSONSplitter::ResultFromBool(json->leaveobject());
-    });
+    // skip legacy keys
+    mFilters.emplace("{[ok0{",
+                     [](JSON* json)
+                     {
+                         return JSONSplitter::ResultFromBool(json->storeobject());
+                     });
 
     // Outgoing shares (one by one)
     f = mFilters.emplace("{[s{", [client](JSON *json)
@@ -7768,11 +7763,6 @@ bool CommandFetchNodes::procresult(Result r, JSON& json)
                     client->app->fetchnodes_result(API_EINTERNAL);
                     return false;
                 }
-                break;
-
-            case makeNameid("ok0"):
-                // outgoing sharekeys
-                client->readok(&json);
                 break;
 
             case makeNameid("s"):

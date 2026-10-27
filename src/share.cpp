@@ -59,9 +59,13 @@ NewShare* Share::unserialize(int direction, handle h,
         // Pending flag exists
         ph = MemAccess::get<handle>(*ptr + sizeof(handle) + sizeof(m_time_t) + 2);
     }
-    auto newShare = new NewShare(h, direction, MemAccess::get<handle>(*ptr),
+    auto newShare = new NewShare(h,
+                                 direction,
+                                 MemAccess::get<handle>(*ptr),
                                  (accesslevel_t)(*ptr)[sizeof(handle) + sizeof(m_time_t)],
-                                 MemAccess::get<m_time_t>(*ptr + sizeof(handle)), key, NULL, ph);
+                                 MemAccess::get<m_time_t>(*ptr + sizeof(handle)),
+                                 key,
+                                 ph);
 
     *ptr += sizeof(handle) + sizeof(m_time_t) + 2;
     if (version_flag >= 1)
@@ -79,9 +83,16 @@ void Share::update(accesslevel_t a, m_time_t t, PendingContactRequest* pending)
     pcr = pending;
 }
 
-// coutgoing: < 0 - don't authenticate, > 0 - authenticate using handle auth
-NewShare::NewShare(handle ch, int coutgoing, handle cpeer, accesslevel_t caccess,
-                   m_time_t cts, const byte* ckey, const byte* cauth, handle cpending,bool cupgrade_pending_to_full, bool okremoved)
+// coutgoing: 0 - inbound, > 0 - outbound (from the network), < 0 - outbound (from a trusted source)
+NewShare::NewShare(handle ch,
+                   int coutgoing,
+                   handle cpeer,
+                   accesslevel_t caccess,
+                   m_time_t cts,
+                   const byte* ckey,
+                   handle cpending,
+                   bool cupgrade_pending_to_full,
+                   bool okremoved)
 {
     h = ch;
     outgoing = coutgoing;
@@ -101,17 +112,6 @@ NewShare::NewShare(handle ch, int coutgoing, handle cpeer, accesslevel_t caccess
     {
         memset(key, 0, sizeof key);
         have_key = 0;
-    }
-
-    if ((outgoing > 0) && cauth)
-    {
-        memcpy(auth, cauth, sizeof auth);
-        have_auth = 1;
-    }
-    else
-    {
-        memset(auth, 0, sizeof auth);
-        have_auth = 0;
     }
 }
 } // namespace
