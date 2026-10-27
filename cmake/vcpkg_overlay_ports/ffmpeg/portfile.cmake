@@ -1,14 +1,20 @@
-# This overlay port is a verbatim copy of the upstream vcpkg ffmpeg port (8.1.2#3, vcpkg baseline
-# 9e593bb18ea69cc5095e012465dcd675a822ed0d) plus one extra patch (0060) that works around a bug in
-# the MSVC v142 toolset (cl 19.29): the global optimizer needs exponential time and memory when
-# compiling codec4_gen_tiles() in libavcodec/sanm.c and fails with fatal error C1002.
-# Once every CI agent builds with the v143 toolset this overlay port can be removed.
+# This overlay port is the upstream vcpkg ffmpeg port 8.1.2#3 (vcpkg baseline
+# 9e593bb18ea69cc5095e012465dcd675a822ed0d) with two changes:
+#
+# 1. REF/SHA512 point at FFmpeg 8.1.3 (release/8.1 maintenance tag, 2026-09-21). vcpkg has no
+#    port for it: upstream vcpkg went from 8.1.2#3 straight to 9.0.x, which is a major ABI break.
+#    8.1.3 carries the HLS demuxer, mbedTLS certificate validation, VVC sh_entry_points and
+#    lcldec/rscc/tiff fixes on top of 8.1.2. The vcpkg patches 0002-0050 apply unchanged.
+# 2. Extra patch 0060 that works around a bug in the MSVC v142 toolset (cl 19.29): the global
+#    optimizer needs exponential time and memory when compiling codec4_gen_tiles() in
+#    libavcodec/sanm.c and fails with fatal error C1002. Drop it once the Windows triplets
+#    move to the v143 toolset.
 
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO ffmpeg/ffmpeg
     REF "n${VERSION}"
-    SHA512 c72f4062aecc16d8b2b1e8678d5efe3af4cfaa0cc7c0997052248f9e499e60c2463acf07877cf3b78b246ce3e8078cb043e8d97e90a6b50d06af32ff7369a788
+    SHA512 8c667090bcdc70796caaa8cdc2cf82e57d7c7f6feedcb0ec7251cefd6a0c63b7cad203a86c800d3e2f69ca91255167aa4e631701060b96d576d1a9666ca7aafe
     HEAD_REF master
     PATCHES
         0002-fix-msvc-link.patch
