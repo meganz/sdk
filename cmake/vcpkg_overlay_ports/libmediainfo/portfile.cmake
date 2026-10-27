@@ -3,12 +3,10 @@ vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO MediaArea/MediaInfoLib
     REF "v${MEDIAINFO_VERSION}"
-    SHA512 31ceaeb9495443c5e87013474d43b1a3f98a5c9d7b203ddc1fafefde623dfa8318a0569f8cd627251b8fb525540eb411f8cd018c1cae113290609c6b09b6b8c8
+    SHA512 861175390962c29e8cc2df6b3bae322db70b6fd068c79b232faf5c2119770ccbdf208abe07e16e69b95340d32bf406058a913d3a4ed986e6bb867b27dc31c8e0
     HEAD_REF master
     PATCHES
         dependencies.diff
-        features.diff
-        fix_aac_uninit_num_window_groups.diff
 )
 file(REMOVE_RECURSE "${SOURCE_PATH}/Source/ThirdParty/tinyxml2")
 
@@ -27,12 +25,6 @@ vcpkg_cmake_configure(
         -DBUILD_ZENLIB=0
         -DBUILD_ZLIB=0
         -DCMAKE_REQUIRE_FIND_PACKAGE_PkgConfig=1
-        # Since 26.05 upstream selects the C++ standard with EnableLatestCXX, which
-        # picks the highest one the compiler supports. That makes the build depend
-        # on the build machine (GCC 13 selects C++23, other compilers differ).
-        # EnableLatestCXX.cmake honours CMAKE_CXX_STANDARD as a documented override;
-        # pin it to match the SDK (cmake/modules/configuration.cmake).
-        -DCMAKE_CXX_STANDARD=17
 )
 vcpkg_cmake_install()
 vcpkg_cmake_config_fixup(PACKAGE_NAME mediainfolib)
@@ -43,4 +35,14 @@ endif()
 
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/include")
 
-vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/LICENSE")
+vcpkg_install_copyright(FILE_LIST
+    "${SOURCE_PATH}/LICENSE"
+    "${SOURCE_PATH}/Source/ThirdParty/aes-gladman/aes.h"
+    "${SOURCE_PATH}/Source/ThirdParty/sha1-gladman/sha1.h"
+    "${SOURCE_PATH}/Source/ThirdParty/sha2-gladman/sha2.h"
+    "${SOURCE_PATH}/Source/ThirdParty/hmac-gladman/hmac.h"
+    "${SOURCE_PATH}/Source/ThirdParty/md5/md5.c"
+    "${SOURCE_PATH}/Source/ThirdParty/tfsxml/tfsxml.h"
+    "${SOURCE_PATH}/Source/ThirdParty/fmt/format.h"
+    "${SOURCE_PATH}/Source/ThirdParty/base64/base64.h"
+)
