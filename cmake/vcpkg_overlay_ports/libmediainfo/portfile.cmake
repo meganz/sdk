@@ -7,6 +7,7 @@ vcpkg_from_github(
     HEAD_REF master
     PATCHES
         dependencies.diff
+        features.diff
 )
 file(REMOVE_RECURSE "${SOURCE_PATH}/Source/ThirdParty/tinyxml2")
 
@@ -25,6 +26,12 @@ vcpkg_cmake_configure(
         -DBUILD_ZENLIB=0
         -DBUILD_ZLIB=0
         -DCMAKE_REQUIRE_FIND_PACKAGE_PkgConfig=1
+        # Since 26.05 upstream selects the C++ standard with EnableLatestCXX, which
+        # picks the highest one the compiler supports. That makes the build depend
+        # on the build machine (GCC 13 selects C++23, other compilers differ).
+        # EnableLatestCXX.cmake honours CMAKE_CXX_STANDARD as a documented override;
+        # pin it to match the SDK (cmake/modules/configuration.cmake).
+        -DCMAKE_CXX_STANDARD=17
 )
 vcpkg_cmake_install()
 vcpkg_cmake_config_fixup(PACKAGE_NAME mediainfolib)
