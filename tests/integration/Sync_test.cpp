@@ -1007,7 +1007,8 @@ private:
     {
         assert(node.dbid);
         assert(node.parent);
-        std::string nodeReportStr{"matchGeneral: " < node.getLocalPath().toPath(false) + ". "};
+        const std::string nodeReportStr{"matchGeneral: " + node.getLocalPath().toPath(false) +
+                                        ". "};
 
         // Is the node in the cache?
         if (!mNodeMap.count(node.dbid))
@@ -3962,6 +3963,11 @@ bool StandardClient::confirmModel(handle backupId, Model::ModelNode* mnode, cons
     {
         return false;
     }
+
+    // The sync thread changes the LocalNode tree while it holds this mutex, and it writes the
+    // state cache before it releases it. So with the mutex, we see a finished sync pass and a
+    // state cache that matches it.
+    std::lock_guard<std::timed_mutex> localNodeGuard(client.syncs.mLocalNodeChangeMutex);
 
     // Get our hands on the sync.
     auto* sync = syncByBackupId(backupId);
