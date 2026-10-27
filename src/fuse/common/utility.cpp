@@ -132,6 +132,11 @@ bool isExecutableName(const std::string& name)
         ".rbw",
         ".tcl",
         ".tk",
+        // Documents whose readers run embedded code.
+        ".docm",
+        ".pdf",
+        ".pptm",
+        ".xlsm",
     }; // extensions
 
     // Try and extract the name's extension.

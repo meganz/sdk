@@ -15,7 +15,9 @@ namespace fuse
 // merely view.
 //
 // The list is deliberately broad: native executables, installers, packages,
-// libraries, shell and interpreted scripts for every platform MEGA runs on.
+// libraries, shell and interpreted scripts for every platform MEGA runs on,
+// and documents such as PDFs and macro-enabled Office files whose readers
+// run code embedded in them.
 // Extensionless binaries (as is common for ELF or Mach-O executables) can't
 // be detected by name.
 bool isExecutableName(const std::string& name);
