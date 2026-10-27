@@ -44,6 +44,15 @@ TEST(FuseUtility, isExecutableNameMatchesScripts)
     EXPECT_TRUE(isExecutableName("Main.class"));
 }
 
+TEST(FuseUtility, isExecutableNameMatchesDocumentsRunningCode)
+{
+    EXPECT_TRUE(isExecutableName("document.pdf"));
+    EXPECT_TRUE(isExecutableName("Report.PDF"));
+    EXPECT_TRUE(isExecutableName("letter.docm"));
+    EXPECT_TRUE(isExecutableName("budget.xlsm"));
+    EXPECT_TRUE(isExecutableName("slides.pptm"));
+}
+
 TEST(FuseUtility, isExecutableNameIgnoresCase)
 {
     EXPECT_TRUE(isExecutableName("Setup.EXE"));
@@ -63,7 +72,6 @@ TEST(FuseUtility, isExecutableNameRejectsOtherNames)
     EXPECT_FALSE(isExecutableName("notes.txt"));
     EXPECT_FALSE(isExecutableName("movie.mp4"));
     EXPECT_FALSE(isExecutableName("photo.jpg"));
-    EXPECT_FALSE(isExecutableName("document.pdf"));
     EXPECT_FALSE(isExecutableName("archive.zip"));
     EXPECT_FALSE(isExecutableName("source.cpp"));
     EXPECT_FALSE(isExecutableName("stream.ts"));
