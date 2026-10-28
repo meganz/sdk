@@ -1,5 +1,5 @@
 diff --git a/Project/CMake/CMakeLists.txt b/Project/CMake/CMakeLists.txt
-index 2496742..8146650 100644
+index 5db8cb6..05c12bf 100644
 --- a/Project/CMake/CMakeLists.txt
 +++ b/Project/CMake/CMakeLists.txt
 @@ -422,6 +422,78 @@ endif()
@@ -78,6 +78,6 @@ index 2496742..8146650 100644
 +  # Disable some "Image" formats
 +  MEDIAINFO_AMIGAICON_NO
 +)
- if(NOT CURL_FOUND)
+ if(NOT CURL_FOUND AND NOT curl_FOUND)
    target_compile_definitions(mediainfo PRIVATE MEDIAINFO_LIBCURL_DLL_RUNTIME)
- else()
+ elseif(TARGET curl::curl_static)
