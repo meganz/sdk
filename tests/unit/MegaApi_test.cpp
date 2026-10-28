@@ -16,6 +16,8 @@
  * program.
  */
 
+#include "utils.h"
+
 #include <gtest/gtest.h>
 #include <mega/mediafileattribute.h>
 #include <mega/types.h>
@@ -834,6 +836,69 @@ TEST(MegaNodePrivate, getShortformat_known_format_returns_index)
                          INVALID_HANDLE);
 
     EXPECT_EQ(node.getShortformat(), 5);
+}
+
+// Another client can store a custom attribute whose name is empty, as the bare key "_"
+TEST(MegaNodePrivate, customAttrWithEmptyNameIsSkippedAndNodeCanBeCopied)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = mt::makeNode(*client, FILENODE, NodeHandle().set6byte(1));
+    node->attrs.map[AttrMap::string2nameid("_")] = "empty name";
+    node->attrs.map[AttrMap::string2nameid("_foo")] = "bar";
+
+    auto megaNode = makeUniqueFrom(MegaNodePrivate::fromNode(node.get()));
+    ASSERT_TRUE(megaNode);
+    auto copy = makeUniqueFrom(megaNode->copy());
+
+    auto names = makeUniqueFrom(megaNode->getCustomAttrNames());
+    ASSERT_EQ(names->size(), 1);
+    EXPECT_STREQ(names->get(0), "foo");
+
+    auto copyNames = makeUniqueFrom(copy->getCustomAttrNames());
+    ASSERT_EQ(copyNames->size(), 1);
+    EXPECT_STREQ(copy->getCustomAttr("foo"), "bar");
+}
+
+TEST(MegaNodePrivate, onlyCustomAttrWithEmptyNameMeansNoCustomAttrs)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = mt::makeNode(*client, FILENODE, NodeHandle().set6byte(1));
+    node->attrs.map[AttrMap::string2nameid("_")] = "empty name";
+
+    auto megaNode = makeUniqueFrom(MegaNodePrivate::fromNode(node.get()));
+    ASSERT_TRUE(megaNode);
+    EXPECT_FALSE(megaNode->hasCustomAttrs());
+
+    auto copy = makeUniqueFrom(megaNode->copy());
+    EXPECT_FALSE(copy->hasCustomAttrs());
+}
+
+// Where char is signed, a non-ASCII name gets a nameid that does not convert back to the same
+// nameid. Where char is unsigned, the name works. In both cases every listed name must be readable
+TEST(MegaNodePrivate, everyListedCustomAttrNameCanBeRead)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = mt::makeNode(*client, FILENODE, NodeHandle().set6byte(1));
+    // The attributes as they come from the API, after the "MEGA{" prefix
+    node->attrs.fromjson("\"_a\xc3\xa9\":\"non-ASCII name\",\"_foo\":\"bar\"}");
+
+    auto megaNode = makeUniqueFrom(MegaNodePrivate::fromNode(node.get()));
+    ASSERT_TRUE(megaNode);
+    auto copy = makeUniqueFrom(megaNode->copy());
+
+    for (MegaNode* n: {megaNode.get(), copy.get()})
+    {
+        auto names = makeUniqueFrom(n->getCustomAttrNames());
+        for (int i = 0; i < names->size(); i++)
+        {
+            EXPECT_NE(n->getCustomAttr(names->get(i)), nullptr)
+                << "Listed name cannot be read: " << Utils::stringToHex(names->get(i));
+        }
+        EXPECT_STREQ(n->getCustomAttr("foo"), "bar");
+    }
 }
 
 // mediats is 0 for anything that is not a photo / video / audio file, so a

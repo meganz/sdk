@@ -282,15 +282,9 @@ MegaNodePrivate::MegaNodePrivate(MegaNode *node)
     }
     this->mNewLinkFormat = np->isNewLinkFormat();
 
-    if (node->hasCustomAttrs())
+    if (np->customAttrs)
     {
-        this->customAttrs = new attr_map();
-        MegaStringList *names = node->getCustomAttrNames();
-        for (int i = 0; i < names->size(); i++)
-        {
-            (*customAttrs)[AttrMap::string2nameid(names->get(i))] = node->getCustomAttr(names->get(i));
-        }
-        delete names;
+        this->customAttrs = new attr_map(*np->customAttrs);
     }
 }
 
@@ -329,13 +323,23 @@ MegaNodePrivate::MegaNodePrivate(Node *node)
         buf[attrlen] = '\0';
         if (buf[0] == '_')
         {
-           if (!customAttrs)
-           {
-               customAttrs = new attr_map();
-           }
+            // getCustomAttr() looks a name up by its nameid, so skip a name it cannot find. That
+            // is an empty name, whose nameid is 0. It is also a name with non-ASCII bytes where
+            // char is signed, because its nameid does not convert back to the same nameid
+            const nameid id = AttrMap::string2nameid(&buf[1]);
+            if (!id || AttrMap::string2nameid(AttrMap::nameid2string(id)) != id)
+            {
+                LOG_debug << "Skipping a custom node attribute whose name cannot be read back"
+                          << " in node " << toNodeHandle(node->nodeHandle());
+                continue;
+            }
 
-           nameid id = AttrMap::string2nameid(&buf[1]);
-           (*customAttrs)[id] = it->second;
+            if (!customAttrs)
+            {
+                customAttrs = new attr_map();
+            }
+
+            (*customAttrs)[id] = it->second;
         }
         else
         {
