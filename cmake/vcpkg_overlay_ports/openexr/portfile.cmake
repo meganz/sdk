@@ -1,9 +1,19 @@
+# This overlay port is a verbatim copy of the upstream vcpkg openexr port (3.4.13, vcpkg baseline
+# 9e593bb18ea69cc5095e012465dcd675a822ed0d) plus a patch for the MSVC v142 toolset on Windows ARM64.
+# OpenEXR 3.4.11 (upstream PR #2344) enabled NEON code for MSVC ARM64 that uses float16x8_t, a type
+# the v142 arm64_neon.h does not provide, so internal_dwa.c fails to compile with the v142 toolset
+# pinned by the arm64-windows-mega triplet. The patch keeps the scalar DWA paths on v142 (the same
+# code 3.3.2 used on Windows ARM64) and leaves v143 and every other platform untouched. Remove this
+# overlay once the vcpkg baseline carries an openexr release with the fix, or once arm64-windows-mega
+# moves to v143.
+
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO AcademySoftwareFoundation/openexr
     REF "v${VERSION}"
     SHA512 da3310f9c3f8b927c7f8fca9edeb381f16e5a492298ae19a3f9d54fa46859542a71ca923a7806ed40a9bbddea34e15cfaa25f9a07a288cc70f0e0fd267a52729
     HEAD_REF main
+    PATCHES msvc-v142-arm64-no-neon.patch
 )
 
 vcpkg_check_features(OUT_FEATURE_OPTIONS OPTIONS
