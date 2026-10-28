@@ -1,0 +1,11 @@
+--- a/Source/FreeImage/PluginRAS.cpp
++++ b/Source/FreeImage/PluginRAS.cpp
+@@ -404,7 +404,7 @@ Load(FreeImageIO *io, fi_handle handle, int page, int flags, void *data) {
+ 		if (header.depth == 1) {
+ 			linelength = (header.width / 8) + (header.width % 8 ? 1 : 0);
+ 		} else {
+-			linelength = header.width;
++			linelength = header.width * (header.depth / 8);
+ 		}
+ 
+ 		fill = (linelength % 2) ? 1 : 0;

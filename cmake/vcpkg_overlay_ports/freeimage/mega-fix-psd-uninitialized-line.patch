@@ -1,0 +1,29 @@
+--- a/Source/FreeImage/PSDParser.cpp
++++ b/Source/FreeImage/PSDParser.cpp
+@@ -1525,6 +1525,9 @@
+ 	BYTE* const dst_first_line = FreeImage_GetScanLine(bitmap, nHeight - 1);//<*** flipped
+ 
+ 	BYTE* line_start = new BYTE[lineSize]; //< fileline cache
++	// A short file or a short RLE row leaves the cache partly unwritten.
++	// Zero it, so that old heap memory does not end up in the image.
++	memset(line_start, 0, lineSize);
+ 
+ 	switch ( nCompression ) {
+ 		case PSDP_COMPRESSION_NONE: // raw data
+@@ -1625,11 +1628,14 @@
+ 
+ 					const DWORD rleLineSize = rleLineSizeList[index];
+ 
+-					io->read_proc(rle_line_start, rleLineSize, 1, handle);
++					// A short file gives fewer bytes than rleLineSize. Unpack
++					// only the bytes that were read, so that old heap memory
++					// does not end up in the image.
++					const unsigned readSize = io->read_proc(rle_line_start, 1, rleLineSize, handle);
+ 
+ 					// - write line to destination -
+ 
+-					UnpackRLE(line_start, rle_line_start, line_start + lineSize, rleLineSize);
++					UnpackRLE(line_start, rle_line_start, line_start + lineSize, readSize);
+ 					ReadImageLine(dst_line_start, line_start, lineSize, dstBpp, bytes);
+ 				}//< h
+ 			}//< ch
