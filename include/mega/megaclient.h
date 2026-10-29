@@ -3087,6 +3087,13 @@ public:
     void discarduser(handle, bool = true);
     void discarduser(const char*);
     void mappcr(handle, unique_ptr<PendingContactRequest>&&);
+    PendingContactRequest* addpcr(handle id,
+                                  const char* oemail,
+                                  const char* temail,
+                                  m_time_t ts,
+                                  m_time_t uts,
+                                  const char* msg,
+                                  bool outgoing);
     bool discardnotifieduser(User *);
 
     PendingContactRequest* findpcr(handle);
