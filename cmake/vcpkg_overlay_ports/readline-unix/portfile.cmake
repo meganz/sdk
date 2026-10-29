@@ -26,4 +26,10 @@ file(REMOVE_RECURSE
     "${CURRENT_PACKAGES_DIR}/tools"
 )
 
+# Install a Find module so SDKlib can locate readline without pkg-config.
+# The ncurses .pc file carries build-time LDFLAGS (e.g. -mmacosx-version-min on macOS)
+# that must not leak into consumers.
+configure_file("${CMAKE_CURRENT_LIST_DIR}/FindReadline-unix.cmake.in" "${CURRENT_PACKAGES_DIR}/share/${PORT}/FindReadline-unix.cmake" @ONLY)
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/vcpkg-cmake-wrapper.cmake" DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
+
 vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/COPYING")
