@@ -138,11 +138,11 @@ To run the example app `megacli`, go to the `examples/megacli` directory in the 
 ### GNU/Linux
 
 - Arch
-- Debian 11
-- Fedora 40
-- OpenSUSE Leap 15.6
+- Debian 12
+- Fedora 43
+- OpenSUSE Leap 16.0
 - Raspberry Pi OS Lite (Debian 12)
-- Ubuntu 20.04 LTS
+- Ubuntu 22.04 LTS
 
 ### iOS
 

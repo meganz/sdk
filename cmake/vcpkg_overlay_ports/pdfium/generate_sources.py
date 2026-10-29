@@ -18,9 +18,9 @@ Windows, macOS and Linux.
 === How to upgrade pdfium =====================================================
 
  1. Pick the revision. pdfium has no releases; use the branch that matches the
-    current Chrome stable: Chrome 131.0.6778.x -> branch chromium/6778. Take the
+    current Chrome stable: Chrome 156.0.8078.x -> branch chromium/8078. Take the
     head commit of that branch from
-        https://pdfium.googlesource.com/pdfium/+/refs/heads/chromium/6778
+        https://pdfium.googlesource.com/pdfium/+/refs/heads/chromium/8078
     (branch heads receive the security fixes merged for that Chrome release).
 
  2. portfile.cmake: set the pdfium REF, then update every pdfium_from_git()
@@ -29,7 +29,7 @@ Windows, macOS and Linux.
     DEPS for new third_party/ entries referenced by the BUILD.gn files: step 6
     reports them as unresolved labels.
 
- 3. vcpkg.json: "version" = branch number (e.g. "6778"), "port-version" = 0.
+ 3. vcpkg.json: "version" = branch number (e.g. "8078"), "port-version" = 0.
 
  4. Get a checkout with the sub-repositories populated. The easiest way is to
     run `vcpkg install pdfium` once (it may fail to compile, that is fine): the
@@ -45,12 +45,11 @@ Windows, macOS and Linux.
 
  6. Check the external dependencies:
         python3 generate_sources.py <that checkout> --external
-    Expected today: //build/config/freetype:freetype, //third_party/icu:icuuc
-    (and //build:chromeos_buildflags, a GN buildflag header pdfium never
-    includes; ignore it). Anything new
+    Expected today: //build/config/freetype:freetype,
+    //third_party/harfbuzz:harfbuzz, //third_party/icu:icuuc. Anything new
     needs a find_package() and target_link_libraries() entry in
     CMakeLists.txt, a find_dependency() in Config.cmake.in and a dependency in
-    vcpkg.json. A label like
+    vcpkg.json (harfbuzz appeared this way in 8078). A label like
     //third_party/foo:bar with no vcpkg port usually means a header-only
     sub-repository that has to be cloned with pdfium_from_git() in the
     portfile, like dragonbox.
@@ -58,12 +57,14 @@ Windows, macOS and Linux.
  7. Check the compile definitions. Compare config("pdfium_public_config") and
     config("pdfium_common_config") in the top-level BUILD.gn of the new
     revision with the add_definitions() lines in CMakeLists.txt; upstream
-    occasionally adds a define that selects a backend.
+    occasionally adds a define that selects a backend (PDF_USE_AGG was added
+    between 6778 and 8078).
 
  8. Patches: try to build; drop every patch in portfile.cmake PATCHES that no
     longer applies or whose fix is now upstream. Upstream only builds with
-    clang (clang-cl on Windows), so MSVC-only breakage is the most likely
-    kind and nothing upstream keeps cl.exe compiling.
+    clang (clang-cl on Windows): msvc-support.patch restores the cl.exe code
+    paths and is the most likely patch to need a refresh, since nothing
+    upstream keeps MSVC compiling.
 
  9. Build on all platforms (Windows x64/x86/arm64, Linux, macOS, the DMS cross
     builds use the same overlay) and run the SdkTestGfx integration tests.
