@@ -17,6 +17,10 @@ vcpkg_make_configure(
     OPTIONS
         --with-curses=yes
         --disable-install-examples
+        # configure probes termcap, tinfo, curses, ncursesw, ncurses in that order and on macOS
+        # it hits the system libcurses first, making readline.pc require a non-existent
+        # ncurses.pc. The vcpkg ncurses port only ships libncursesw, so force it.
+        bash_cv_termcap_lib=libncursesw
 )
 vcpkg_make_install()
 vcpkg_fixup_pkgconfig()
