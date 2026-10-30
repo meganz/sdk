@@ -1,0 +1,21 @@
+diff --git a/config_asm.h b/config_asm.h
+index 71ffb9f..c278aff 100644
+--- a/config_asm.h
++++ b/config_asm.h
+@@ -350,10 +350,13 @@
+ # endif
+ #endif
+ 
+-// Limit the <arm_acle.h> include.
++// Limit the <arm_acle.h> include. MSVC has no <arm_acle.h>, and defines __ARM_ARCH
++// since Visual Studio 2022 (v143): its intrinsics come from <arm_neon.h>.
+ #if !defined(CRYPTOPP_ARM_ACLE_HEADER)
+-# if defined(__aarch32__) || defined(__aarch64__) || (__ARM_ARCH >= 8) || defined(__ARM_ACLE)
+-#  define CRYPTOPP_ARM_ACLE_HEADER 1
++# if !defined(_MSC_VER) || defined(__clang__)
++#  if defined(__aarch32__) || defined(__aarch64__) || (__ARM_ARCH >= 8) || defined(__ARM_ACLE)
++#   define CRYPTOPP_ARM_ACLE_HEADER 1
++#  endif
+ # endif
+ #endif
+ 
