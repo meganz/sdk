@@ -646,14 +646,13 @@ TEST_F(DownloadProjectionTest, AStreamingReadAsksAboutItselfAndTellsTheApp)
     SymmCipher cipher;
     const auto read = [&client = client, &cipher](const m_off_t offset)
     {
-        client->pread(
-            7,
-            &cipher,
-            0 /*iv*/,
-            offset,
-            1000 /*count*/,
-            [](DirectRead::CallbackParam&) {},
-            true /*isPublicHandle*/);
+        client->pread(7,
+                      &cipher,
+                      0 /*iv*/,
+                      offset,
+                      1000 /*count*/,
+                      DirectRead::Callback([](DirectRead::CallbackParam&) {}),
+                      true /*isPublicHandle*/);
     };
 
     read(0);
@@ -711,14 +710,13 @@ TEST_F(DownloadProjectionTest, AStreamStartedWhileTheTimerRunsDoesNotAsk)
     SymmCipher cipher;
     const auto streamNode = [&client = client, &cipher](const handle h)
     {
-        client->pread(
-            h,
-            &cipher,
-            0 /*iv*/,
-            0 /*offset*/,
-            1000 /*count*/,
-            [](DirectRead::CallbackParam&) {},
-            true /*isPublicHandle*/);
+        client->pread(h,
+                      &cipher,
+                      0 /*iv*/,
+                      0 /*offset*/,
+                      1000 /*count*/,
+                      DirectRead::Callback([](DirectRead::CallbackParam&) {}),
+                      true /*isPublicHandle*/);
     };
 
     streamNode(7);
