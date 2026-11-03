@@ -1026,6 +1026,14 @@ bool CommandGetFile::procresult(Result r, JSON& json)
     }
 }
 
+CommandSetAttr::~CommandSetAttr()
+{
+    if (mNode)
+    {
+        mNode->mPendingChanges.erase(this);
+    }
+}
+
 CommandSetAttr::CommandSetAttr(MegaClient*,
                                std::shared_ptr<Node> n,
                                attr_map&& attrMapUpdates,
@@ -1077,25 +1085,19 @@ const char* CommandSetAttr::getJSON(MegaClient* clientOfRequest)
         }
         else
         {
-            h.setUndef();  // dummy command to generate an error, with no effect
-            mNode.reset();
-            generationError = API_EKEY;
+            failGeneration(API_EKEY);
         }
 
         if (at.size() > MAX_NODE_ATTRIBUTE_SIZE)
         {
             clientOfRequest->sendevent(99484, "Node attribute exceed maximun size");
             LOG_err << "Node attribute exceed maximun size";
-            h.setUndef();  // dummy command to generate an error, with no effect
-            mNode.reset();
-            generationError =  API_EARGS;
+            failGeneration(API_EARGS);
         }
     }
     else
     {
-        h.setUndef();  // dummy command to generate an error, with no effect
-        mNode.reset();
-        generationError = API_ENOENT;
+        failGeneration(API_ENOENT);
     }
 
     arg("n", (byte*)&h, MegaClient::NODEHANDLE);
@@ -1107,6 +1109,18 @@ const char* CommandSetAttr::getJSON(MegaClient* clientOfRequest)
     }
 
     return jsonWriter.getstring().c_str();
+}
+
+void CommandSetAttr::failGeneration(error e)
+{
+    if (mNode)
+    {
+        mNode->mPendingChanges.erase(this);
+        mNode.reset();
+    }
+
+    h.setUndef(); // dummy command to generate an error, with no effect
+    generationError = e;
 }
 
 bool CommandSetAttr::procresult(Result r, JSON&)
