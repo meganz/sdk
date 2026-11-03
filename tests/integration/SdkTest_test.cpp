@@ -25116,6 +25116,23 @@ TEST_F(SdkTest, SdkTestGetPricingAndGetDiscountCode)
             << discountCode;
     }
     ASSERT_TRUE(discountCodeFound) << "No discount code found in pricing";
+
+    // A quote, backslash or control character in a code must not break the command batch or add
+    // a command to it: the server must still parse the request and answer that the code is unknown.
+    CASE_info << " Checking malformed discount codes reach the server intact";
+    for (const char* malformed: {"a\"b", "a\\b", "a\nb", "a\x01z", R"(X"},{"a":"uq","x":")"})
+    {
+        RequestTracker tracker{megaApi[index].get()};
+        megaApi[index]->getDiscountCodeInformation(malformed, &tracker);
+        ASSERT_EQ(tracker.waitForResult(), API_ENOENT)
+            << "Malformed discount code was not sent intact: '" << malformed << "'";
+    }
+
+    CASE_info << " Checking an implausibly long discount code is rejected";
+    RequestTracker tooLong{megaApi[index].get()};
+    megaApi[index]->getDiscountCodeInformation(std::string(1025, 'a').c_str(), &tooLong);
+    ASSERT_EQ(tooLong.waitForResult(), API_EARGS) << "Overlong discount code was not rejected";
+
     CASE_info << " Finished";
 }
 

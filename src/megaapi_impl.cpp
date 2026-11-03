@@ -31733,6 +31733,14 @@ void MegaApiImpl::getDiscountCodeInformation(const char* discountCode,
             return API_EARGS;
         }
 
+        // Real codes are short; this is only a sanity bound.
+        constexpr size_t maxCodeLength = 1024;
+        if (strlen(code) > maxCodeLength)
+        {
+            LOG_err << "getDiscountCodeInformation: discount code too long";
+            return API_EARGS;
+        }
+
         client->getDiscountCodeInformation(
             code,
             [this, code, request](const Error& e, DiscountCodeInfoExtended&& info)

@@ -26812,7 +26812,8 @@ class MegaApi
          * - MegaRequest::getMegaDiscountCodeInfo - Returns the discount code information
          *
          * Possible errors:
-         * - MegaError::API_EARGS - If the provided code is nullptr
+         * - MegaError::API_EARGS - If the provided code is nullptr or longer than a sanity
+         *   length, 1024 bytes
          * - MegaError::API_EEXPIRED - If the discount has expired
          * - MegaError::API_ENOENT - If the provided code is not found
          * - MegaError::API_EACCESS - If the discount is for different user
