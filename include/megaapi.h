@@ -16950,6 +16950,9 @@ class MegaApi
          * error code MegaError::API_EARGS and no link is created: a writable link is backed by a
          * share, so it is only available for folders.
          *
+         * If writable is true and the API does not return the write key of the link,
+         * onRequestFinish will be called with the error code MegaError::API_EKEY.
+         *
          * @param node MegaNode to get the public link
          * @param expireTime Unix timestamp until the public link will be valid
          * @param writable if the link should be writable. Only supported for folders

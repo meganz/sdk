@@ -1,8 +1,11 @@
+#include "DefaultedDbTable.h"
+#include "mega/base64.h"
 #include "mega/command.h"
 #include "mega/db.h"
 #include "mega/file.h"
 #include "mega/megaapp.h"
 #include "mega/megaclient.h"
+#include "mega/share.h"
 #include "mega/testhooks.h"
 #include "mega/transfer.h"
 #include "sdk_test_utils.h"
@@ -356,6 +359,176 @@ TEST_F(MegaClientTest, SetPublicLinkDiscardsAuthKeyOfFileNode)
     folder->setpubliclink(1, 2, 3, false, "someAuthKey");
     ASSERT_NE(nullptr, folder->plink);
     EXPECT_EQ("someAuthKey", folder->plink->mAuthKey);
+}
+
+// The API answers a second "w":"1" on a link that already has a write key with an error code in
+// 'w' ({"ph":P,"w":-2} in the response, "w":"-2" in the ph action packet). It is not a key: a
+// folder keeps the key it has, a new link gets none, and the rest of the update still applies.
+TEST_F(MegaClientTest, SetPublicLinkIgnoresApiErrorCodeAsFolderAuthKey)
+{
+    std::shared_ptr<Node> folder = mt::makeNode(*client, FOLDERNODE, NodeHandle().set6byte(45));
+    folder->setpubliclink(1, 2, 0, false, "someAuthKey");
+
+    folder->setpubliclink(1, 2, 3, false, "-2");
+    ASSERT_NE(nullptr, folder->plink);
+    EXPECT_EQ("someAuthKey", folder->plink->mAuthKey);
+    EXPECT_EQ(3, folder->plink->ets);
+
+    folder->setpubliclink(1, 2, 3, false, "-11");
+    EXPECT_EQ("someAuthKey", folder->plink->mAuthKey);
+
+    std::shared_ptr<Node> newFolder = mt::makeNode(*client, FOLDERNODE, NodeHandle().set6byte(46));
+    newFolder->setpubliclink(1, 2, 3, false, "-2");
+    ASSERT_NE(nullptr, newFolder->plink);
+    EXPECT_TRUE(newFolder->plink->mAuthKey.empty());
+
+    // a real key may start with '-' (base64url): it is still a key
+    newFolder->setpubliclink(1, 2, 3, false, "-bcdEFGHijklMNOPqrstuv");
+    EXPECT_EQ("-bcdEFGHijklMNOPqrstuv", newFolder->plink->mAuthKey);
+
+    // no 'w' at all still clears the key: that is how the API reports a read-only link
+    folder->setpubliclink(1, 2, 3, false, "");
+    EXPECT_TRUE(folder->plink->mAuthKey.empty());
+}
+
+// A session can have no key for a folder link that is writable on the server: it drops an error
+// code stored as the key. The cached-link check must then not take a read-only export as already
+// done, or the link keeps its write access. The EXP share tells whether the link is writable.
+TEST_F(MegaClientTest, ExportNodeChecksExportShareBeforeUsingCachedFolderLink)
+{
+    std::shared_ptr<Node> folder = mt::makeNode(*client, FOLDERNODE, NodeHandle().set6byte(47));
+    folder->setpubliclink(1, 2, 0, false, "");
+    folder->outshares.reset(new share_map());
+    (*folder->outshares)[0].reset(new Share(nullptr, FULL, 0)); // EXP share of a writable link
+
+    bool completionCalled = false;
+    auto completion = [&completionCalled](Error, handle, handle, std::string&&)
+    {
+        completionCalled = true;
+    };
+
+    // not answered from the cached link: it gets as far as the access check
+    EXPECT_EQ(API_EACCESS,
+              client->exportnode(folder, 0, 0, false /*writable*/, false, 1, completion));
+    EXPECT_FALSE(completionCalled);
+
+    // and a key does not make a read-only link writable
+    (*folder->outshares)[0]->access = RDONLY;
+    folder->setpubliclink(1, 2, 0, false, "someAuthKey");
+    EXPECT_EQ(API_EACCESS,
+              client->exportnode(folder, 0, 0, true /*writable*/, false, 1, completion));
+    EXPECT_FALSE(completionCalled);
+
+    // when the key and the EXP share agree, the cached link answers
+    folder->setpubliclink(1, 2, 0, false, "");
+    EXPECT_EQ(API_OK, client->exportnode(folder, 0, 0, false /*writable*/, false, 1, completion));
+    EXPECT_TRUE(completionCalled);
+}
+
+// CommandSetPH needs the exported node in the node manager, which needs a DB table.
+class CommandSetPHTest: public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        auto* table = new mt::DefaultedDbTable(mRng);
+        client->sctable.reset(table);
+        client->mNodeManager.setTable(table);
+
+        addNode(ROOTNODE, 1);
+        folder = addNode(FOLDERNODE, 2);
+    }
+
+    void TearDown() override
+    {
+        folder.reset();
+        client.reset();
+    }
+
+    std::shared_ptr<Node> addNode(const nodetype_t type, const handle h)
+    {
+        auto node = mt::makeNode(*client, type, NodeHandle().set6byte(h), nullptr);
+        NodeManager::MissingParentNodes missingParentNodes;
+        client->mNodeManager.addNode(node, false, false, missingParentNodes);
+        return node;
+    }
+
+    // Runs CommandSetPH for a writable export of 'folder' on the reply object of the "l" command,
+    // and returns the error passed to the completion.
+    Error replyToWritableExport(const std::string& reply)
+    {
+        Error result = API_EINTERNAL;
+        bool completionCalled = false;
+        CommandSetPH command(client.get(),
+                             folder.get(),
+                             0 /*del*/,
+                             0 /*ets*/,
+                             true /*writable*/,
+                             false /*megaHosted*/,
+                             1 /*tag*/,
+                             [&result, &completionCalled](Error e, handle, handle, std::string&&)
+                             {
+                                 result = e;
+                                 completionCalled = true;
+                             });
+        command.client = client.get();
+
+        // The framework enters the reply object before calling procresult(CmdObject).
+        JSON json;
+        json.pos = reply.c_str();
+        EXPECT_TRUE(json.enterobject());
+        command.procresult(Command::Result(Command::CmdObject), json);
+
+        EXPECT_TRUE(completionCalled);
+        return result;
+    }
+
+    std::string replyWithKey(const std::string& w) const
+    {
+        const std::string publicHandle{Base64Str<MegaClient::NODEHANDLE>(ph)};
+        return R"({"ph":")" + publicHandle + R"(","w":)" + w + "}";
+    }
+
+    const handle ph = 0x123456;
+    mega::PrnGen mRng;
+    mega::MegaApp app;
+    std::shared_ptr<mega::MegaClient> client = mt::makeClient(app);
+    std::shared_ptr<Node> folder;
+};
+
+// When nothing in the link changes (same expiry, share already "r":2) the reply has seqtag 0 and
+// no ph action packet is sent, so the write key in the reply is the only place it arrives. A
+// session that has no key for the link (e.g. it dropped a stored error code) must take it from
+// there.
+TEST_F(CommandSetPHTest, StoresWriteKeyFromReply)
+{
+    folder->setpubliclink(ph, 1, 0, false, "");
+    ASSERT_NE(nullptr, folder->plink);
+    ASSERT_TRUE(folder->plink->mAuthKey.empty());
+
+    EXPECT_EQ(API_OK, replyToWritableExport(replyWithKey(R"("someAuthKey")")));
+    EXPECT_EQ("someAuthKey", folder->plink->mAuthKey);
+
+    // like a change from an action packet, it is saved to the DB and reported to the app
+    EXPECT_TRUE(folder->changed.publiclink);
+    EXPECT_EQ(1u, client->mNodeManager.nodeNotifySize());
+}
+
+// An error code in the reply's 'w' is not a key: the stored key is kept.
+TEST_F(CommandSetPHTest, IgnoresApiErrorCodeInReply)
+{
+    folder->setpubliclink(ph, 1, 0, false, "someAuthKey");
+    EXPECT_EQ(API_OK, replyToWritableExport(replyWithKey("-2")));
+    EXPECT_EQ("someAuthKey", folder->plink->mAuthKey);
+}
+
+// A writable export must report the write key. When the reply has an error code and this session
+// has no key to keep, it has none to report, so the export fails instead of finishing with API_OK.
+TEST_F(CommandSetPHTest, FailsWithoutWriteKey)
+{
+    folder->setpubliclink(ph, 1, 0, false, "");
+    EXPECT_EQ(API_EKEY, replyToWritableExport(replyWithKey("-2")));
+    EXPECT_TRUE(folder->plink->mAuthKey.empty());
 }
 
 } // namespace

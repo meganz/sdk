@@ -35,6 +35,9 @@
 #include "mega/transfer.h"
 #include "mega/transferslot.h"
 #include "megafs.h"
+
+#include <charconv>
+
 #ifdef __ANDROID__
 #include "mega/android/androidFileSystem.h"
 #endif
@@ -1487,10 +1490,18 @@ bool Node::isbelow(NodeHandle p) const
 
 void Node::setpubliclink(handle ph, m_time_t cts, m_time_t ets, bool takendown, const string &authKey)
 {
+    // Some API versions send an error code (a negative int) in 'w' instead of a key, and one can
+    // also arrive from an old treecache snapshot or the local DB. A real key never parses as an
+    // int. An error code says nothing about the key: keep the one the folder has if any.
+    int errorCode = 0;
+    const char* end = authKey.data() + authKey.size();
+    const auto [p, ec] = std::from_chars(authKey.data(), end, errorCode);
+    const bool isErrorCode = ec == std::errc{} && p == end && errorCode < 0;
+
     // An auth key belongs to a writable link, which only a shared folder can have. A file must
     // never keep one, whatever the API sent - for a plain file link it sends its error code in
     // the 'w' field.
-    const bool keepAuthKey = !authKey.empty() && type != FILENODE;
+    const bool keepAuthKey = !authKey.empty() && !isErrorCode && type != FILENODE;
 
     if (!plink) // creation
     {
@@ -1507,7 +1518,7 @@ void Node::setpubliclink(handle ph, m_time_t cts, m_time_t ets, bool takendown, 
         {
             plink->mAuthKey = authKey;
         }
-        else
+        else if (authKey.empty())
         {
             plink->mAuthKey.clear();
         }

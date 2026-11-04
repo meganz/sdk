@@ -14820,10 +14820,22 @@ error MegaClient::exportnode(
         return API_EARGS;
     }
 
-    if (n->plink && !del && !n->plink->takendown
-            && (ets == n->plink->ets) && !n->plink->isExpired()
-            && ( (writable && n->plink->mAuthKey.size()) || (!writable && !n->plink->mAuthKey.size()) )
-                 )
+    // Reuse the cached link only if it already has the requested access. For a folder that is the
+    // access of its EXP share: FULL for writable, RDONLY for read-only. The write key alone is not
+    // enough: a session drops an error code received from the API as the key, so a writable link
+    // may have no key here.
+    bool linkAccessMatches = n->type == FILENODE; // a file has no EXP share; the key check decides
+    if (!linkAccessMatches && n->outshares)
+    {
+        auto it = n->outshares->find(0); // key 0 is for the EXP share
+        linkAccessMatches =
+            it != n->outshares->end() && it->second->access == (writable ? FULL : RDONLY);
+    }
+
+    if (n->plink && !del && !n->plink->takendown && (ets == n->plink->ets) &&
+        !n->plink->isExpired() &&
+        ((writable && n->plink->mAuthKey.size()) || (!writable && !n->plink->mAuthKey.size())) &&
+        linkAccessMatches)
     {
         if (ststatus == STORAGE_PAYWALL)
         {
