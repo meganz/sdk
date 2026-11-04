@@ -53,6 +53,70 @@ TEST(FuseUtility, isExecutableNameMatchesDocumentsRunningCode)
     EXPECT_TRUE(isExecutableName("slides.pptm"));
 }
 
+TEST(FuseUtility, isExecutableNameMatchesMacroEnabledOfficeFiles)
+{
+    EXPECT_TRUE(isExecutableName("letter.dotm"));
+    EXPECT_TRUE(isExecutableName("budget.xltm"));
+    EXPECT_TRUE(isExecutableName("slides.potm"));
+    EXPECT_TRUE(isExecutableName("show.ppsm"));
+    EXPECT_TRUE(isExecutableName("slide.sldm"));
+    EXPECT_TRUE(isExecutableName("tools.xlam"));
+    EXPECT_TRUE(isExecutableName("tools.ppam"));
+    EXPECT_TRUE(isExecutableName("tools.xll"));
+    EXPECT_TRUE(isExecutableName("sheet.slk"));
+    EXPECT_TRUE(isExecutableName("query.iqy"));
+    EXPECT_TRUE(isExecutableName("manual.chm"));
+}
+
+TEST(FuseUtility, isExecutableNameMatchesShortcutsAndInstallers)
+{
+    EXPECT_TRUE(isExecutableName("link.url"));
+    EXPECT_TRUE(isExecutableName("explorer.scf"));
+    EXPECT_TRUE(isExecutableName("setup.inf"));
+    EXPECT_TRUE(isExecutableName("app.appinstaller"));
+    EXPECT_TRUE(isExecutableName("addin.vsto"));
+    EXPECT_TRUE(isExecutableName("extension.vsix"));
+    EXPECT_TRUE(isExecutableName("sandbox.wsb"));
+    EXPECT_TRUE(isExecutableName("types.ps1xml"));
+    EXPECT_TRUE(isExecutableName("console.psc1"));
+    EXPECT_TRUE(isExecutableName("app.jnlp"));
+    EXPECT_TRUE(isExecutableName("module.mjs"));
+    EXPECT_TRUE(isExecutableName("module.cjs"));
+    EXPECT_TRUE(isExecutableName("driver.ko"));
+    EXPECT_TRUE(isExecutableName("profile.mobileconfig"));
+    EXPECT_TRUE(isExecutableName("settings.terminal"));
+    EXPECT_TRUE(isExecutableName("extension.crx"));
+    EXPECT_TRUE(isExecutableName("extension.xpi"));
+}
+
+TEST(FuseUtility, isExecutableNameMatchesHyphenatedExtensions)
+{
+    EXPECT_TRUE(isExecutableName("app.appref-ms"));
+    EXPECT_TRUE(isExecutableName("Music.library-ms"));
+    EXPECT_TRUE(isExecutableName("search.searchConnector-ms"));
+    EXPECT_TRUE(isExecutableName("panel.SettingContent-ms"));
+}
+
+TEST(FuseUtility, isExecutableNameMatchesLegacyAddInsNotebooksAndDatabases)
+{
+    EXPECT_TRUE(isExecutableName("tools.xla"));
+    EXPECT_TRUE(isExecutableName("tools.ppa"));
+    EXPECT_TRUE(isExecutableName("budget.xlsb"));
+    EXPECT_TRUE(isExecutableName("notes.one"));
+    EXPECT_TRUE(isExecutableName("notes.onepkg"));
+    EXPECT_TRUE(isExecutableName("records.accdb"));
+    EXPECT_TRUE(isExecutableName("records.accde"));
+    EXPECT_TRUE(isExecutableName("records.mdb"));
+    EXPECT_TRUE(isExecutableName("records.mde"));
+}
+
+TEST(FuseUtility, isExecutableNameMatchesDiskImages)
+{
+    EXPECT_TRUE(isExecutableName("disc.iso"));
+    EXPECT_TRUE(isExecutableName("disk.vhd"));
+    EXPECT_TRUE(isExecutableName("disk.vhdx"));
+}
+
 TEST(FuseUtility, isExecutableNameIgnoresCase)
 {
     EXPECT_TRUE(isExecutableName("Setup.EXE"));
