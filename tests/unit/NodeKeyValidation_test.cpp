@@ -20,10 +20,12 @@
 #include "utils.h"
 
 #include <gtest/gtest.h>
+#include <mega/base64.h>
 #include <mega/command.h>
 #include <mega/megaapp.h>
 #include <mega/megaclient.h>
 #include <mega/node.h>
+#include <mega/sharenodekeys.h>
 #include <mega/transfer.h>
 #include <mega/treeproc.h>
 #include <mega/types.h>
@@ -343,6 +345,168 @@ TEST_F(NodeKeyValidationTest, MegaTreeProcCopyFlagsUnappliedKey)
         EXPECT_FALSE(tc.unusableKey);
         EXPECT_EQ(tc.nc, 1u);
     }
+}
+
+// ===================================================================
+// a malicious API can drive a stack-buffer-overflow through
+// ShareNodeKeys::add() with a special node (t > FOLDERNODE, e.g. VAULT) that
+// carries a long, unapplied "k" string. The tests below pin down the guards
+// that close that chain at readnode(), applykey() and ShareNodeKeys.
+// ===================================================================
+
+// A compound node key whose first subkey decodes to a foreign user handle, so
+// applykey() bails out before any decryption, and whose total length matches
+// neither a file key (32) nor a folder key (16). This is the shape of the
+// server-controlled payload that would drive the overflow.
+static std::string makeForeignOverlongKey()
+{
+    const byte foreign[MegaClient::USERHANDLE] = {1, 2, 3, 4, 5, 6, 7, 8};
+    char b64[16];
+    const size_t n = Base64::btoa(foreign, sizeof foreign, b64);
+    std::string key(b64, n);
+    key += ':';
+    key += std::string(100, 'A'); // long garbage tail -> 112-byte key
+    return key;
+}
+
+// Minimal Command used only to observe whether ShareNodeKeys emitted any "cr"
+// data: get() writes into the protected jsonWriter only when it has keys.
+struct ProbeCrCommand: Command
+{
+    bool procresult(Result, JSON&) override
+    {
+        return true;
+    }
+
+    bool emittedCr() const
+    {
+        return !jsonWriter.getstring().empty();
+    }
+};
+
+// applykey() must NOT clear attrstring for a special node that still holds a
+// non-empty, unapplied key. Clearing it unconditionally for type > FOLDERNODE
+// would let the long key slip past ShareNodeKeys::add's attrstring guard.
+TEST_F(NodeKeyValidationTest, ApplyKeyKeepsAttrstringForSpecialNodeWithKey)
+{
+    client->me = 0x999; // local user, different from the foreign handle in the key
+
+    auto node = addNode(VAULTNODE, 70);
+    node->attrstring.reset(new std::string("encrypted-attrs"));
+    node->setKey(makeForeignOverlongKey());
+    ASSERT_FALSE(node->keyApplied());
+    ASSERT_GT(node->nodekeyUnchecked().size(), static_cast<size_t>(FILENODEKEYLENGTH));
+
+    const bool applied = node->applykey();
+    EXPECT_FALSE(applied);
+
+    ASSERT_NE(node->attrstring, nullptr)
+        << "attrstring was cleared for a special node that still holds an unapplied key";
+    EXPECT_FALSE(node->keyApplied());
+}
+
+// A legit special/root node with an EMPTY key must still get its (empty)
+// attrstring cleared, exactly as before. This is the normal fetchnodes and
+// resume-from-cache case.
+TEST_F(NodeKeyValidationTest, ApplyKeyClearsAttrstringForKeylessSpecialNode)
+{
+    auto node = addNode(RUBBISHNODE, 71);
+    node->attrstring.reset(new std::string("")); // root nodes carry an empty attrstring
+    ASSERT_TRUE(node->nodekeyUnchecked().empty());
+
+    node->applykey();
+
+    EXPECT_EQ(node->attrstring, nullptr)
+        << "a keyless special node must still get its empty attrstring cleared";
+}
+
+// readnode() must reject a special node (t = 3) that carries a "k": root/special
+// nodes never carry a node key, so one here is unexpected server data and the
+// record is dropped instead of being created.
+TEST_F(NodeKeyValidationTest, ReadnodeRejectsSpecialNodeCarryingKey)
+{
+    client->me = 0x999;
+
+    const handle h = 0x0A0B0C0D0E0FULL;
+    char hb[16];
+    const std::string hb64(hb, static_cast<size_t>(Base64::btoa((const byte*)&h, 6, hb)));
+
+    std::string payload =
+        "[{\"h\":\"" + hb64 + "\",\"t\":3,\"k\":\"" + makeForeignOverlongKey() + "\"}]";
+
+    JSON json;
+    json.pos = payload.c_str();
+    client->readnodes(&json, 0, PUTNODES_APP, nullptr, false, true);
+
+    EXPECT_EQ(client->nodebyhandle(h), nullptr)
+        << "a special node carrying a node key was accepted by readnode()";
+}
+
+// A keyless special node (a real root node) must still be accepted, and an
+// unknown higher type without a key must stay tolerated (forward compatibility).
+TEST_F(NodeKeyValidationTest, ReadnodeAcceptsKeylessSpecialNode)
+{
+    const handle h = 0x1A1B1C1D1E1FULL;
+    char hb[16];
+    const std::string hb64(hb, static_cast<size_t>(Base64::btoa((const byte*)&h, 6, hb)));
+
+    const std::string payload = "[{\"h\":\"" + hb64 + "\",\"t\":3}]";
+
+    JSON json;
+    json.pos = payload.c_str();
+    client->readnodes(&json, 0, PUTNODES_APP, nullptr, false, true);
+
+    EXPECT_NE(client->nodebyhandle(h), nullptr)
+        << "a legit keyless special (root) node was wrongly rejected by readnode()";
+}
+
+// Root nodes may come with an explicitly empty key ("k":""). getvalue() then
+// returns a pointer to the closing quote, which is not an empty C string, so
+// readnode() must decode the value before deciding the node carries a key.
+TEST_F(NodeKeyValidationTest, ReadnodeAcceptsSpecialNodeWithEmptyKey)
+{
+    const handle h = 0x2A2B2C2D2E2FULL;
+    char hb[16];
+    const std::string hb64(hb, static_cast<size_t>(Base64::btoa((const byte*)&h, 6, hb)));
+
+    const std::string payload = "[{\"h\":\"" + hb64 + "\",\"t\":3,\"a\":\"\",\"k\":\"\"}]";
+
+    JSON json;
+    json.pos = payload.c_str();
+    client->readnodes(&json, 0, PUTNODES_APP, nullptr, false, true);
+
+    auto node = client->nodebyhandle(h);
+    ASSERT_NE(node, nullptr)
+        << "a special (root) node with an empty \"k\" was wrongly rejected by readnode()";
+    EXPECT_TRUE(node->nodekeyUnchecked().empty());
+}
+
+// ShareNodeKeys::add(Node) must never feed an unapplied/oversized key into its
+// fixed 96/32-byte stack buffers. This exercises the real path used by
+// TreeProcShareKeys: a node with a null attrstring but a raw, oversized key.
+TEST_F(NodeKeyValidationTest, ShareNodeKeysRejectsUnappliedKey)
+{
+    client->me = 0x999;
+
+    auto shareNode = addNode(FOLDERNODE, 80);
+    const std::string shareKey(SymmCipher::KEYLENGTH, 'S');
+    shareNode->sharekey.reset(new SymmCipher(reinterpret_cast<const byte*>(shareKey.data())));
+
+    // The exact dangerous state the chain produces: special-typed node, null
+    // attrstring, raw oversized key that keyApplied() rejects.
+    auto victim = addNode(VAULTNODE, 81);
+    victim->attrstring.reset(); // as applykey() would leave it on the unpatched code
+    victim->setKey(makeForeignOverlongKey());
+    ASSERT_EQ(victim->attrstring, nullptr);
+    ASSERT_FALSE(victim->keyApplied());
+
+    ShareNodeKeys snk;
+    snk.add(victim, shareNode, /*includeParentChain=*/false);
+
+    ProbeCrCommand probe;
+    snk.get(&probe);
+    EXPECT_FALSE(probe.emittedCr())
+        << "ShareNodeKeys emitted a key for a node whose key was not applied";
 }
 
 } // anonymous namespace

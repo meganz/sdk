@@ -1196,9 +1196,13 @@ int Node::hasfileattribute(const string *fileattrstring, fatype t)
 // attempt to apply node key - sets nodekey to a raw key if successful
 bool Node::applykey()
 {
-    if (type > FOLDERNODE)
+    if (type > FOLDERNODE && nodekeydata.empty())
     {
-        //Root nodes contain an empty attrstring
+        // Root/special nodes carry no key and an empty attrstring. Only clear
+        // attrstring when the key really is empty: a special-typed node that still
+        // holds a (raw, unapplied) key is not a decrypted root node, and clearing
+        // its attrstring unconditionally would let that oversized key be treated as
+        // applied downstream (e.g. by ShareNodeKeys).
         attrstring.reset();
     }
 
