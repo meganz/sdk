@@ -35,6 +35,7 @@
 #include "megaapi.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <future>
 #include <map>
@@ -5503,6 +5504,7 @@ public:
         // start/stop
         bool httpServerStart(bool localOnly = true, int port = 4443, bool useTLS = false, const char *certificatepath = NULL, const char *keypath = NULL, bool useIPv6 = false);
         void httpServerStop();
+        void clearHttpServerPublicNodesCache();
         int httpServerIsRunning();
 
         // management
@@ -6781,18 +6783,35 @@ public:
     void readData(MegaTCPContext* tcpctx);
 };
 
+// Public nodes are cached by (handle, link key): a request presenting a different key
+// is a miss and goes through getPublicNode(). A node the key can't decrypt is neither
+// cached nor served.
 class PublicNodeCache
 {
 public:
-    PublicNodeCache(std::size_t capacity);
+    PublicNodeCache(std::size_t capacity, std::chrono::steady_clock::duration ttl);
 
-    // Get a copy, nullptr if there is no cached public nodes for h
-    std::unique_ptr<MegaNode> getCopy(handle h);
+    // Get a copy, nullptr if there is no unexpired cached public node for this handle and key
+    std::unique_ptr<MegaNode> getCopy(const std::string& base64Handle,
+                                      const std::string& base64Key);
 
-    void put(handle h, const std::shared_ptr<MegaNode> ptr);
+    // Cache node, keyed by its own handle and key
+    void put(MegaNode& node);
+
+    // Drop every cached node
+    void clear();
 
 private:
-    LRUCache<handle, shared_ptr<MegaNode>> mNodes;
+    struct CacheEntry
+    {
+        std::chrono::steady_clock::time_point mExpiry;
+        shared_ptr<MegaNode> mNode;
+    };
+
+    static std::string cacheKey(const std::string& base64Handle, const std::string& base64Key);
+
+    LRUCache<std::string, CacheEntry> mNodes;
+    const std::chrono::steady_clock::duration mTtl;
     std::mutex mMutex;
 };
 
@@ -6878,9 +6897,7 @@ public:
     m_off_t rangeStart;
     m_off_t rangeEnd;
     m_off_t rangeWritten;
-    MegaNode *node;
-    // Cache public nodes to avoid getting their data from servers on each request
-    static PublicNodeCache publicNodes;
+    MegaNode* node;
     std::string path;
     std::string nodehandle;
     std::string nodekey;
@@ -6934,6 +6951,10 @@ protected:
     bool folderServerEnabled;
     bool offlineAttribute;
     bool subtitlesSupportEnabled;
+
+    // Public nodes resolved by this server, so a link isn't fetched from the API on every
+    // request. Per server: stopping the server, logging in or logging out drops it.
+    PublicNodeCache publicNodes;
 
     //virtual methods:
     virtual void processReceivedData(MegaTCPContext* tcpctx, ssize_t nread, const uv_buf_t* buf);
@@ -6993,6 +7014,11 @@ public:
     bool isSubtitlesSupportEnabled();
     void enableSubtitlesSupport(bool enable);
 
+    // Public node cache, keyed by handle and link key
+    std::unique_ptr<MegaNode> getCachedPublicNode(const std::string& base64Handle,
+                                                  const std::string& base64Key);
+    void cachePublicNode(MegaNode& node);
+    void clearPublicNodesCache();
 };
 
 class MegaFTPContext : public MegaTCPContext

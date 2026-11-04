@@ -73,6 +73,47 @@ std::string extractEndpointFromUrl(const std::string& url)
     return url.substr(0, hostEndPos);
 }
 
+// Counts getPublicNode() requests an API starts, including the HTTP server's own
+class PublicNodeRequestCounter: public MegaRequestListener
+{
+public:
+    explicit PublicNodeRequestCounter(MegaApi* api):
+        mApi{api}
+    {
+        mApi->addRequestListener(this);
+    }
+
+    ~PublicNodeRequestCounter() override
+    {
+        mApi->removeRequestListener(this);
+    }
+
+    PublicNodeRequestCounter(const PublicNodeRequestCounter&) = delete;
+    PublicNodeRequestCounter& operator=(const PublicNodeRequestCounter&) = delete;
+
+    // onRequestStart runs before the server waits for the result, so the count is current
+    // once the HTTP response arrives
+    void onRequestStart(MegaApi*, MegaRequest* request) override
+    {
+        if (request->getType() == MegaRequest::TYPE_GET_PUBLIC_NODE)
+        {
+            ++mCount;
+        }
+    }
+
+    int count() const
+    {
+        return mCount.load();
+    }
+
+private:
+    MegaApi* mApi;
+    std::atomic<int> mCount{0};
+};
+
+// Static: a thread may still be inside log() just after the output class is switched back
+sdk_test::LogCapture gLogCapture{testOutputLogger()};
+
 class SdkHttpServerTest: public SdkServerTest
 {};
 
@@ -187,6 +228,23 @@ protected:
         }
         unique_ptr<MegaSet> exportedSetP(exportedSet);
         return exportedSetURL;
+    }
+
+    unique_ptr<MegaNode> resolvePublicNode(MegaApi* api, const std::string& publicLink)
+    {
+        RequestTracker rt(api);
+        api->getPublicNode(publicLink.c_str(), &rt);
+        if (rt.waitForResult() != API_OK)
+        {
+            return nullptr;
+        }
+        return rt.getPublicMegaNode();
+    }
+
+    std::string localLink(MegaApi* api, MegaNode* node)
+    {
+        std::unique_ptr<char[]> link(api->httpServerGetLocalLink(node));
+        return link ? link.get() : "";
     }
 
     unique_ptr<MegaNode> mFolderNode;
@@ -2313,6 +2371,238 @@ TEST_F(SdkHttpServerLinkTest, NonLoginClientPublicFolderLink)
     ASSERT_FALSE(folderLink.empty());
     auto api = makeNonLoginApi();
     ASSERT_NO_FATAL_FAILURE(runPublicFolderLinkTest(api.get(), folderLink));
+
+    CASE_info << "finished";
+}
+
+TEST_F(SdkHttpServerLinkTest, PublicFileLinkWithWrongKeyIsNotServed)
+{
+    CASE_info << "started";
+
+    const std::string fileLink = createPublicLink(0, mFileNode.get(), 0, maxTimeout, true);
+    ASSERT_FALSE(fileLink.empty());
+
+    auto& api = megaApi[1];
+
+    RequestTracker rt(api.get());
+    api->getPublicNode(fileLink.c_str(), &rt);
+    ASSERT_EQ(API_OK, rt.waitForResult()) << "Public link retrieval failed";
+
+    auto server = scopedHttpServer(api.get());
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(rt.getPublicMegaNode().get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    // the right key populates the cache
+    auto response = HttpClient::get(url, "1-5");
+    ASSERT_EQ(206, response.statusCode);
+    ASSERT_EQ("12345", response.body);
+
+    // <endpoint>/<8 chars handle>!<43 chars key>/<name>
+    const size_t endpointPos = extractEndpointFromUrl(url).size();
+    ASSERT_GT(endpointPos, 0);
+    const size_t keyPos = endpointPos + 1 + 8 + 1;
+    ASSERT_EQ('!', url[keyPos - 1]);
+
+    // change the first key character
+    std::string wrongKeyUrl = url;
+    wrongKeyUrl[keyPos] = (wrongKeyUrl[keyPos] == 'A') ? 'B' : 'A';
+
+    // a wrong key is not served
+    response = HttpClient::get(wrongKeyUrl, "1-5");
+    EXPECT_EQ(404, response.statusCode) << "a wrong key was served";
+    EXPECT_NE("12345", response.body);
+
+    // a wrong key gives an undecryptable node named CRYPTO_ERROR; asking for that name must
+    // not get it served
+    const std::string cryptoErrorUrl =
+        wrongKeyUrl.substr(0, wrongKeyUrl.rfind('/') + 1) + Node::CRYPTO_ERROR;
+    response = HttpClient::get(cryptoErrorUrl, "1-5");
+    EXPECT_EQ(404, response.statusCode) << "a wrong key was served under the CRYPTO_ERROR name";
+
+    // an empty key, or no key at all, is not served from the cache
+    const std::string handlePart = url.substr(0, keyPos - 1);
+    const std::string namePart = url.substr(url.rfind('/'));
+    response = HttpClient::get(handlePart + "!" + namePart, "1-5");
+    EXPECT_EQ(404, response.statusCode) << "an empty key was served";
+    EXPECT_NE("12345", response.body);
+
+    response = HttpClient::get(handlePart + namePart, "1-5");
+    EXPECT_EQ(404, response.statusCode) << "a link without a key was served";
+    EXPECT_NE("12345", response.body);
+
+    // a link without a trailing name is not found
+    response = HttpClient::get(url.substr(0, url.rfind('/')), "1-5");
+    EXPECT_EQ(404, response.statusCode) << "a link without a name was served";
+
+    // the right key keeps working
+    response = HttpClient::get(url, "1-5");
+    ASSERT_EQ(206, response.statusCode);
+    ASSERT_EQ("12345", response.body);
+
+    CASE_info << "finished";
+}
+
+TEST_F(SdkHttpServerLinkTest, PublicNodeCacheIsNotSharedBetweenServers)
+{
+    CASE_info << "started";
+
+    const std::string fileLink = createPublicLink(0, mFileNode.get(), 0, maxTimeout, true);
+    ASSERT_FALSE(fileLink.empty());
+
+    auto* apiA = megaApi[0].get();
+    auto* apiB = megaApi[1].get();
+
+    auto nodeA = resolvePublicNode(apiA, fileLink);
+    ASSERT_TRUE(nodeA);
+    auto nodeB = resolvePublicNode(apiB, fileLink);
+    ASSERT_TRUE(nodeB);
+
+    auto serverA = scopedHttpServer(apiA);
+    ASSERT_TRUE(serverA);
+    auto serverB = scopedHttpServer(apiB);
+    ASSERT_TRUE(serverB);
+
+    const std::string urlA = localLink(apiA, nodeA.get());
+    ASSERT_FALSE(urlA.empty());
+    std::string urlB = localLink(apiB, nodeB.get());
+    ASSERT_FALSE(urlB.empty());
+    ASSERT_NE(urlA, urlB);
+
+    PublicNodeRequestCounter counterA{apiA};
+    PublicNodeRequestCounter counterB{apiB};
+
+    // account A's server resolves and caches the node
+    auto response = HttpClient::get(urlA, "1-5");
+    ASSERT_EQ(206, response.statusCode);
+    ASSERT_EQ("12345", response.body);
+    EXPECT_EQ(1, counterA.count());
+    EXPECT_EQ(0, counterB.count());
+
+    // account B's server doesn't see A's cache and resolves the node itself
+    response = HttpClient::get(urlB, "1-5");
+    ASSERT_EQ(206, response.statusCode);
+    ASSERT_EQ("12345", response.body);
+    EXPECT_EQ(1, counterA.count());
+    EXPECT_EQ(1, counterB.count()) << "account B's server reused account A's cached node";
+
+    // a restarted server starts with an empty cache
+    serverB.reset();
+    auto restartedServerB = scopedHttpServer(apiB);
+    ASSERT_TRUE(restartedServerB);
+    urlB = localLink(apiB, nodeB.get());
+    ASSERT_FALSE(urlB.empty());
+
+    response = HttpClient::get(urlB, "1-5");
+    ASSERT_EQ(206, response.statusCode);
+    ASSERT_EQ("12345", response.body);
+    EXPECT_EQ(2, counterB.count()) << "a restarted server reused the stopped server's cache";
+    EXPECT_EQ(1, counterA.count());
+
+    CASE_info << "finished";
+}
+
+TEST_F(SdkHttpServerLinkTest, PublicNodeCacheAvoidsRepeatedLookups)
+{
+    CASE_info << "started";
+
+    const std::string fileLink = createPublicLink(0, mFileNode.get(), 0, maxTimeout, true);
+    ASSERT_FALSE(fileLink.empty());
+
+    auto* api = megaApi[1].get();
+    auto publicNode = resolvePublicNode(api, fileLink);
+    ASSERT_TRUE(publicNode);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    const std::string url = localLink(api, publicNode.get());
+    ASSERT_FALSE(url.empty());
+
+    PublicNodeRequestCounter counter{api};
+
+    auto response = HttpClient::get(url, "1-5");
+    ASSERT_EQ(206, response.statusCode);
+    ASSERT_EQ("12345", response.body);
+    EXPECT_EQ(1, counter.count());
+
+    // same handle and key, as a player issuing several ranged requests would
+    response = HttpClient::get(url, "1-5");
+    ASSERT_EQ(206, response.statusCode);
+    ASSERT_EQ("12345", response.body);
+
+    response = HttpClient::get(url, "0-9");
+    ASSERT_EQ(206, response.statusCode);
+    ASSERT_EQ("0123456789", response.body);
+
+    EXPECT_EQ(1, counter.count()) << "a cached public node was fetched from the API again";
+
+    CASE_info << "finished";
+}
+
+TEST_F(SdkHttpServerLinkTest, LinkKeysAndAuthTokensAreNotLogged)
+{
+    CASE_info << "started";
+
+    const std::string fileLink = createPublicLink(0, mFileNode.get(), 0, maxTimeout, true);
+    ASSERT_FALSE(fileLink.empty());
+
+    auto* api = megaApi[1].get();
+    auto publicNode = resolvePublicNode(api, fileLink);
+    ASSERT_TRUE(publicNode);
+
+    // a node authorized by a logged-in account carries that account's auth token in its link
+    std::unique_ptr<MegaNode> foreignNode{megaApi[0]->authorizeNode(mFileNode.get())};
+    ASSERT_TRUE(foreignNode);
+    std::unique_ptr<char[]> accountAuth{megaApi[0]->getAccountAuth()};
+    ASSERT_TRUE(accountAuth);
+    const std::string authToken = accountAuth.get();
+    ASSERT_FALSE(authToken.empty());
+
+    const std::string linkKey = std::unique_ptr<char[]>{publicNode->getBase64Key()}.get();
+    ASSERT_FALSE(linkKey.empty());
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    const std::string publicUrl = localLink(api, publicNode.get());
+    ASSERT_NE(publicUrl.find(linkKey), std::string::npos);
+    const std::string foreignUrl = localLink(api, foreignNode.get());
+    ASSERT_NE(foreignUrl.find("!f" + authToken), std::string::npos);
+
+    gLogCapture.start();
+    {
+        auto stopCapture = makeScopedDestructor(
+            []()
+            {
+                gLogCapture.stop();
+            });
+
+        // a cache miss, so the getPublicNode() path is logged too
+        auto response = HttpClient::get(publicUrl, "1-5");
+        EXPECT_EQ(206, response.statusCode);
+        EXPECT_EQ("12345", response.body);
+
+        response = HttpClient::get(foreignUrl, "1-5");
+        EXPECT_EQ(206, response.statusCode);
+        EXPECT_EQ("12345", response.body);
+    }
+
+    ASSERT_GT(gLogCapture.size(), 0u) << "no log messages were captured";
+
+    EXPECT_TRUE(gLogCapture.messagesContaining("(HttpCtx#").size() > 0)
+        << "no HTTP server log messages were captured";
+
+    // the link key is never sent to the API, so it must not appear anywhere
+    EXPECT_EQ(0u, gLogCapture.messagesContaining(linkKey).size())
+        << "the link key was logged in plaintext";
+
+    // the auth token is sent to the API, whose request payload log carries it: only check the
+    // HTTP server's own messages
+    EXPECT_EQ(0u, gLogCapture.messagesContaining(authToken, "(HttpCtx#").size())
+        << "the HTTP server logged an auth token in plaintext";
 
     CASE_info << "finished";
 }
