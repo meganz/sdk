@@ -114,6 +114,31 @@ private:
 // Static: a thread may still be inside log() just after the output class is switched back
 sdk_test::LogCapture gLogCapture{testOutputLogger()};
 
+size_t discardBody(char*, size_t size, size_t nmemb, void*)
+{
+    return size * nmemb;
+}
+
+// Sends a GET to the server of url with target as the request target, exactly as given, such as
+// a path that starts with "//" or an absolute URL. Returns the status code, the body is dropped.
+long getWithRequestTarget(const std::string& url, const std::string& target)
+{
+    sdk_test::EasyCurl easyCurl;
+    CURL* curl = easyCurl.curl();
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_REQUEST_TARGET, target.c_str());
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardBody);
+
+    long status = 0;
+    if (curl_easy_perform(curl) == CURLE_OK)
+    {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    }
+    return status;
+}
+
 class SdkHttpServerTest: public SdkServerTest
 {};
 
@@ -1182,6 +1207,51 @@ TEST_F(SdkHttpServerTest, MalformedUrls)
                     response.statusCode ==
                         403); // BUG: HTTP protocol expects 400 Bad Request or 404 Not Found
     }
+}
+
+/**
+ * A foreign link URL whose type and auth field after the size is short or empty is refused.
+ *
+ * The URL is parsed before any token check, so anything that can reach the port can send it, a web
+ * page in a browser included. An empty field made the auth length negative, and as a size it threw
+ * from the server thread and terminated the application.
+ */
+TEST_F(SdkHttpServerTest, ForeignLinkWithBadAuthFieldIsRefused)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string content = "still serving";
+    std::unique_ptr<MegaNode> node = uploadFile(0, "test_http_bad_auth.txt", content);
+    ASSERT_NE(node, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    // Neither the handle nor the key has to exist, the field is read while the URL is parsed.
+    const std::string sizeField =
+        baseURL(api->httpServerIsRunning()) + "AAAAAAAA!" + std::string(43, 'B') + "!1!";
+    const std::vector<std::string> badUrls{
+        sizeField + "/x", // no type and no auth
+        sizeField + "p/x", // a type with an empty auth
+        sizeField + "f/x", // a private auth, which has no fixed size, that is empty
+        sizeField + "pAAA/x", // a public auth shorter than it is issued
+        sizeField + "cAAAAAAAAAAAA/x", // a chat auth longer than it is issued
+        sizeField + "zAAAAAAAA/x", // a type the server never issues
+    };
+
+    for (const auto& url: badUrls)
+    {
+        EXPECT_EQ(404, HttpClient::get(url).statusCode) << url;
+    }
+
+    // The server is still up and serving.
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(node.get()));
+    ASSERT_NE(link, nullptr);
+    auto response = HttpClient::get(link.get());
+    EXPECT_EQ(200, response.statusCode);
+    EXPECT_EQ(content, response.body);
 }
 
 /**
@@ -2352,6 +2422,231 @@ TEST_F(SdkHttpServerLinkTest, NonLoginClientPublicFileLink)
     CASE_info << "finished";
 }
 
+/**
+ * The local link of a public or foreign node carries the file key right after the handle
+ * (/<token>/<handle>!<key>/<name>). HTTP_SERVER_ALLOW_ALL is the documented way to serve a node
+ * without a per-link token, so such a URL must still be parsed when the token segment is stripped.
+ */
+TEST_F(SdkHttpServerLinkTest, AllowAllServesPublicNodeLinkWithoutToken)
+{
+    CASE_info << "started";
+
+    const std::string fileLink = createPublicLink(0, mFileNode.get(), 0, maxTimeout, true);
+    ASSERT_FALSE(fileLink.empty());
+
+    MegaApi* api = megaApi[1].get();
+
+    RequestTracker rt(api);
+    api->getPublicNode(fileLink.c_str(), &rt);
+    ASSERT_EQ(API_OK, rt.waitForResult()) << "Public link retrieval failed";
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    const int previousMode = api->httpServerGetRestrictedMode();
+    auto restoreMode = makeScopedDestructor(
+        [api, previousMode]()
+        {
+            api->httpServerSetRestrictedMode(previousMode);
+        });
+
+    api->httpServerSetRestrictedMode(MegaApi::HTTP_SERVER_ALLOW_ALL);
+    ASSERT_EQ(MegaApi::HTTP_SERVER_ALLOW_ALL, api->httpServerGetRestrictedMode());
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(rt.getPublicMegaNode().get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    const std::string noTokenUrl = linkWithoutToken(url);
+    ASSERT_NE(noTokenUrl, url);
+    // The segment left after the token is <handle>!<key>, much longer than a bare handle.
+    ASSERT_NE(std::string::npos, noTokenUrl.find('!'));
+
+    auto response = HttpClient::get(noTokenUrl, "1-5");
+    EXPECT_EQ(206, response.statusCode);
+    EXPECT_EQ(5u, response.body.size());
+
+    CASE_info << "finished";
+}
+
+/**
+ * The URL of a public or foreign node carries two secrets: the per-link token and the file key that
+ * follows the handle. Neither may reach any log line, wherever in the request they are. The handle
+ * and the node name may.
+ * onUrlReceived() also logs the key and the foreign auth on their own lines, so checking only the
+ * "URL received:" line would miss them.
+ */
+TEST_F(SdkHttpServerLinkTest, PublicNodeLinkSecretsAreRedactedInLogs)
+{
+    CASE_info << "started";
+
+    const std::string fileLink = createPublicLink(0, mFileNode.get(), 0, maxTimeout, true);
+    ASSERT_FALSE(fileLink.empty());
+
+    MegaApi* api = megaApi[1].get();
+
+    RequestTracker rt(api);
+    api->getPublicNode(fileLink.c_str(), &rt);
+    ASSERT_EQ(API_OK, rt.waitForResult()) << "Public link retrieval failed";
+    std::unique_ptr<MegaNode> publicNode = rt.getPublicMegaNode();
+    ASSERT_NE(publicNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(publicNode.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    const std::string token = linkToken(url);
+    ASSERT_FALSE(token.empty());
+    std::unique_ptr<char[]> base64Key(publicNode->getBase64Key());
+    ASSERT_NE(base64Key, nullptr);
+    const std::string key = base64Key.get();
+    ASSERT_FALSE(key.empty());
+    std::unique_ptr<char[]> base64Handle(publicNode->getBase64Handle());
+    ASSERT_NE(base64Handle, nullptr);
+
+    gLogCapture.start();
+    {
+        auto stopCapture = makeScopedDestructor(
+            []()
+            {
+                gLogCapture.stop();
+            });
+
+        auto response = HttpClient::get(url, "1-5");
+        EXPECT_EQ(206, response.statusCode);
+
+        // A request can put the secrets where a link never does: after an empty first segment,
+        // or in an absolute URL. They must not reach the log there either. The server does not
+        // have to serve these requests, only to log them.
+        const size_t pathStart = url.find('/', std::strlen("http://"));
+        ASSERT_NE(pathStart, std::string::npos);
+        const std::string path = url.substr(pathStart);
+        const std::string pathAfterToken = path.substr(1 + token.size());
+        for (const std::string& target: {"/" + path, url, "/" + pathAfterToken})
+        {
+            EXPECT_NE(0, getWithRequestTarget(url, target)) << "No answer to " << target;
+        }
+    }
+
+    ASSERT_GT(gLogCapture.size(), 0u) << "The HTTP server did not log the request";
+    EXPECT_EQ(0u, gLogCapture.messagesContaining(token).size()) << "Per-link token logged";
+    EXPECT_EQ(0u, gLogCapture.messagesContaining(key).size()) << "Node key logged";
+
+    // The handle is not a secret and stays readable, so the log still identifies the request.
+    const auto urlLines = gLogCapture.messagesContaining("URL received: ");
+    ASSERT_FALSE(urlLines.empty()) << "The HTTP server did not log the URL it received";
+    for (const auto& line: urlLines)
+    {
+        EXPECT_NE(std::string::npos, line.find(base64Handle.get()))
+            << "Node handle hidden: " << line;
+    }
+
+    CASE_info << "finished";
+}
+
+/**
+ * A WEBDAV PROPFIND response lists the URLs of the nodes below the link, and they carry its token.
+ * The server logs the response it sends, so the token has to be taken out there.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTokenIsRedactedInPropFindLogs)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> folder = createFolder(0, "propfind_log_folder");
+    ASSERT_NE(folder, nullptr);
+    ASSERT_NE(uploadFile(0, "inside.txt", "propfind log content", folder.get()), nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalWebDavLink(folder.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string folderUrl = link.get();
+    const std::string token = linkToken(folderUrl);
+    ASSERT_FALSE(token.empty());
+
+    gLogCapture.start();
+    {
+        auto stopCapture = makeScopedDestructor(
+            []()
+            {
+                gLogCapture.stop();
+            });
+
+        auto propfind = HttpClient::request(folderUrl, "PROPFIND", {{"Depth", "1"}});
+        EXPECT_EQ(207, propfind.statusCode);
+        EXPECT_NE(propfind.body.find(token), std::string::npos)
+            << "The listing no longer carries the token, so it proves nothing about the log";
+    }
+
+    EXPECT_FALSE(gLogCapture.messagesContaining("Response headers: ").empty())
+        << "The HTTP server did not log the response it sent";
+    for (const auto& message: gLogCapture.messagesContaining(token))
+    {
+        ADD_FAILURE() << "Per-link token logged: " << message;
+    }
+}
+
+/**
+ * Request headers can carry the per-link token too: a WEBDAV Destination is a full local link, and
+ * a browser sends the page it came from as Referer. The server logs only the values of headers that
+ * can never hold a secret, so neither the token nor the credentials a client may send reach the
+ * log.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTokenIsRedactedInHeaderLogs)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    api->httpServerEnableFolderServer(true);
+
+    std::unique_ptr<MegaNode> folder = createFolder(0, "header_log_folder");
+    ASSERT_NE(folder, nullptr);
+    ASSERT_NE(uploadFile(0, "inside.txt", "header log content", folder.get()), nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalWebDavLink(folder.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string folderUrl = link.get();
+    const std::string token = linkToken(folderUrl);
+    ASSERT_FALSE(token.empty());
+
+    const std::string credential = "c2VjcmV0LWNyZWRlbnRpYWw";
+    const std::string cookie = "session-cookie-value";
+
+    gLogCapture.start();
+    {
+        auto stopCapture = makeScopedDestructor(
+            []()
+            {
+                gLogCapture.stop();
+            });
+
+        const std::map<std::string, std::string> headers{
+            {"Destination", folderUrl + "/copy.txt"},
+            {"Referer", folderUrl},
+            {"Authorization", "Basic " + credential},
+            {"Cookie", cookie},
+            {"Overwrite", "F"},
+        };
+        auto copy = HttpClient::request(folderUrl + "/inside.txt", "COPY", headers);
+        EXPECT_EQ(201, copy.statusCode);
+    }
+
+    EXPECT_EQ(0u, gLogCapture.messagesContaining(token).size()) << "Per-link token logged";
+    EXPECT_EQ(0u, gLogCapture.messagesContaining(credential).size()) << "Credential logged";
+    EXPECT_EQ(0u, gLogCapture.messagesContaining(cookie).size()) << "Cookie logged";
+    EXPECT_FALSE(gLogCapture.messagesContaining("onHeaderValue: destination = <redacted>").empty())
+        << "The HTTP server did not log the Destination header as redacted";
+}
+
 TEST_F(SdkHttpServerLinkTest, LoginClientPublicFolderLink)
 {
     CASE_info << "started";
@@ -2400,10 +2695,13 @@ TEST_F(SdkHttpServerLinkTest, PublicFileLinkWithWrongKeyIsNotServed)
     ASSERT_EQ(206, response.statusCode);
     ASSERT_EQ("12345", response.body);
 
-    // <endpoint>/<8 chars handle>!<43 chars key>/<name>
+    // <endpoint>/<token>/<8 chars handle>!<43 chars key>/<name>. The token stays in every URL
+    // below, so each request reaches the key checks.
     const size_t endpointPos = extractEndpointFromUrl(url).size();
     ASSERT_GT(endpointPos, 0);
-    const size_t keyPos = endpointPos + 1 + 8 + 1;
+    const std::string token = linkToken(url);
+    ASSERT_FALSE(token.empty());
+    const size_t keyPos = endpointPos + 1 + token.size() + 1 + 8 + 1;
     ASSERT_EQ('!', url[keyPos - 1]);
 
     // change the first key character
@@ -2630,5 +2928,691 @@ TEST_F(SdkHttpServerLinkTest, NonLoginClientPublicSet)
     ASSERT_NO_FATAL_FAILURE(runPublicSetTest(api.get(), exportedSetURL));
 
     CASE_info << "finished";
+}
+
+/**
+ * Replace the file extension in a local streaming URL.
+ */
+std::string replaceLinkExtension(const std::string& link, const std::string& extension)
+{
+    size_t dotPos = link.find_last_of('.');
+    if (dotPos == string::npos)
+    {
+        return link;
+    }
+
+    size_t pathStartPos = link.find('/', link.find("://") + 3);
+    if (pathStartPos == string::npos || dotPos <= pathStartPos)
+    {
+        return link;
+    }
+
+    return link.substr(0, dotPos) + extension;
+}
+
+/**
+ * Each minted per-link token must map to exactly one node. registerLocalLinkToken() asserts that a
+ * newly generated token is not already registered, so token collisions must never occur.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkMintedTokensAreUnique)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::set<std::string> tokens;
+    const int nodeCount = 32;
+
+    for (int i = 0; i < nodeCount; i++)
+    {
+        const std::string name = "http_unique_token_" + std::to_string(i) + ".txt";
+        std::unique_ptr<MegaNode> node = uploadFile(0, name, "unique token test");
+        ASSERT_NE(node, nullptr);
+
+        std::unique_ptr<char[]> link(api->httpServerGetLocalLink(node.get()));
+        ASSERT_NE(link, nullptr);
+
+        const std::string token = linkToken(link.get());
+        ASSERT_FALSE(token.empty());
+        // 16 random bytes in unpadded MEGA base64, always 22 characters. splitFtpLinkTokenPath()
+        // and splitLocalLinkPathPrefix() accept only that length as a token prefix.
+        EXPECT_EQ(22u, token.size())
+            << "Minted per-link token has unexpected length for node " << name;
+        EXPECT_TRUE(tokens.insert(token).second)
+            << "Duplicate per-link token minted for node " << name;
+    }
+
+    EXPECT_EQ(static_cast<size_t>(nodeCount), tokens.size());
+}
+
+/**
+ * Local streaming links require a valid per-session token when the restricted mode is not
+ * HTTP_SERVER_ALLOW_ALL.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTokenRequired)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::string testFileContent = "token auth test";
+    std::unique_ptr<MegaNode> uploadedNode = uploadFile(0, "test_http_token.txt", testFileContent);
+    ASSERT_NE(uploadedNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(link, nullptr);
+    std::string url = link.get();
+
+    auto validResponse = HttpClient::get(url);
+    EXPECT_EQ(200, validResponse.statusCode);
+    EXPECT_EQ(testFileContent, validResponse.body);
+
+    auto noTokenResponse = HttpClient::get(linkWithoutToken(url));
+    EXPECT_EQ(403, noTokenResponse.statusCode);
+
+    auto wrongTokenResponse = HttpClient::get(linkWithToken(url, "wrongTokenValue1234567"));
+    EXPECT_EQ(403, wrongTokenResponse.statusCode);
+}
+
+/**
+ * In HTTP_SERVER_ALLOW_ALL mode per-link token validation is disabled. A URL without the token
+ * segment must still be served when the node handle and name are known.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkAllowAllBypassesToken)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::string testFileContent = "allow all token bypass test";
+    std::unique_ptr<MegaNode> uploadedNode =
+        uploadFile(0, "test_http_allow_all.txt", testFileContent);
+    ASSERT_NE(uploadedNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    api->httpServerSetRestrictedMode(MegaApi::HTTP_SERVER_ALLOW_ALL);
+    EXPECT_EQ(MegaApi::HTTP_SERVER_ALLOW_ALL, api->httpServerGetRestrictedMode());
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    auto noTokenResponse = HttpClient::get(linkWithoutToken(url));
+    EXPECT_EQ(200, noTokenResponse.statusCode);
+    EXPECT_EQ(testFileContent, noTokenResponse.body);
+}
+
+/**
+ * A URL that carries only the node handle, with neither a per-link token nor a node name, must
+ * still be parsed. OPTIONS answers before the node name is checked, so it tells apart a handle
+ * that was parsed from a URL that was rejected as having no handle at all.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkAllowAllAcceptsHandleOnlyUrl)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> uploadedNode =
+        uploadFile(0, "test_http_handle_only.txt", "handle only url test");
+    ASSERT_NE(uploadedNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    const int previousMode = api->httpServerGetRestrictedMode();
+    auto restoreMode = makeScopedDestructor(
+        [api, previousMode]()
+        {
+            api->httpServerSetRestrictedMode(previousMode);
+        });
+
+    api->httpServerSetRestrictedMode(MegaApi::HTTP_SERVER_ALLOW_ALL);
+    ASSERT_EQ(MegaApi::HTTP_SERVER_ALLOW_ALL, api->httpServerGetRestrictedMode());
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(uploadedNode.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+
+    std::unique_ptr<char[]> base64Handle(uploadedNode->getBase64Handle());
+    ASSERT_NE(base64Handle, nullptr);
+    const std::string handleOnlyUrl =
+        extractEndpointFromUrl(url) + "/" + std::string(base64Handle.get());
+
+    auto handleOnlyResponse = HttpClient::request(handleOnlyUrl, "OPTIONS");
+    EXPECT_EQ(200, handleOnlyResponse.statusCode);
+
+    // A first segment that is neither a handle nor a token is still rejected.
+    auto garbageResponse =
+        HttpClient::request(extractEndpointFromUrl(url) + "/notAHandle", "OPTIONS");
+    EXPECT_EQ(404, garbageResponse.statusCode);
+}
+
+/**
+ * In HTTP_SERVER_ALLOW_LAST_LOCAL_LINK mode only the last minted link's handle is allowed, but
+ * per-link token validation remains enforced.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkAllowLastRequiresToken)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string contentA = "allow last node A";
+    const std::string contentB = "allow last node B";
+    std::unique_ptr<MegaNode> nodeA = uploadFile(0, "test_http_allow_last_a.txt", contentA);
+    std::unique_ptr<MegaNode> nodeB = uploadFile(0, "test_http_allow_last_b.txt", contentB);
+    ASSERT_NE(nodeA, nullptr);
+    ASSERT_NE(nodeB, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> linkA(api->httpServerGetLocalLink(nodeA.get()));
+    ASSERT_NE(linkA, nullptr);
+    std::unique_ptr<char[]> linkB(api->httpServerGetLocalLink(nodeB.get()));
+    ASSERT_NE(linkB, nullptr);
+
+    api->httpServerSetRestrictedMode(MegaApi::HTTP_SERVER_ALLOW_LAST_LOCAL_LINK);
+    EXPECT_EQ(MegaApi::HTTP_SERVER_ALLOW_LAST_LOCAL_LINK, api->httpServerGetRestrictedMode());
+
+    const std::string urlA = linkA.get();
+    const std::string urlB = linkB.get();
+
+    auto lastNoTokenResponse = HttpClient::get(linkWithoutToken(urlB));
+    EXPECT_EQ(403, lastNoTokenResponse.statusCode);
+
+    auto lastValidResponse = HttpClient::get(urlB);
+    EXPECT_EQ(200, lastValidResponse.statusCode);
+    EXPECT_EQ(contentB, lastValidResponse.body);
+
+    auto previousWithTokenResponse = HttpClient::get(urlA);
+    EXPECT_EQ(403, previousWithTokenResponse.statusCode);
+}
+
+/**
+ * A per-link token is bound to the node it was issued for. Presenting a valid token from one link
+ * together with another node's handle and name must be rejected.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTokenBoundToIssuedNode)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string contentA = "token node A";
+    const std::string contentB = "token node B";
+    std::unique_ptr<MegaNode> nodeA = uploadFile(0, "test_http_token_a.txt", contentA);
+    std::unique_ptr<MegaNode> nodeB = uploadFile(0, "test_http_token_b.txt", contentB);
+    ASSERT_NE(nodeA, nullptr);
+    ASSERT_NE(nodeB, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> linkA(api->httpServerGetLocalLink(nodeA.get()));
+    std::unique_ptr<char[]> linkB(api->httpServerGetLocalLink(nodeB.get()));
+    ASSERT_NE(linkA, nullptr);
+    ASSERT_NE(linkB, nullptr);
+
+    const std::string urlA = linkA.get();
+    const std::string urlB = linkB.get();
+    const std::string tokenA = linkToken(urlA);
+    const std::string tokenB = linkToken(urlB);
+    ASSERT_FALSE(tokenA.empty());
+    ASSERT_FALSE(tokenB.empty());
+    ASSERT_NE(tokenA, tokenB);
+
+    auto validResponse = HttpClient::get(urlB);
+    EXPECT_EQ(200, validResponse.statusCode);
+    EXPECT_EQ(contentB, validResponse.body);
+
+    auto crossNodeResponse = HttpClient::get(linkWithToken(urlB, tokenA));
+    EXPECT_EQ(403, crossNodeResponse.statusCode);
+    EXPECT_NE(contentB, crossNodeResponse.body);
+
+    auto ownTokenResponse = HttpClient::get(linkWithToken(urlB, tokenB));
+    EXPECT_EQ(200, ownTokenResponse.statusCode);
+    EXPECT_EQ(contentB, ownTokenResponse.body);
+}
+
+/**
+ * Per-link tokens live in the server instance and do not survive a stop/start cycle.
+ * MegaApi::httpServerStart clears the authorised link set whenever the server is restarted.
+ * Clients often stop the server during logout before starting it again, but the invalidation
+ * is caused by destroying the server, not by logout alone.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTokensDoNotSurviveServerRestart)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string content = "http server restart token test";
+    std::unique_ptr<MegaNode> node = uploadFile(0, "test_http_restart_token.txt", content);
+    ASSERT_NE(node, nullptr);
+    const MegaHandle nodeHandle = node->getHandle();
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(node.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+    const int port = api->httpServerIsRunning();
+    ASSERT_GT(port, 0);
+    EXPECT_EQ(200, HttpClient::get(url).statusCode);
+
+    // Restart alone invalidates the previous token. Logout is not required for this.
+    api->httpServerStop();
+    ASSERT_TRUE(api->httpServerStart(true, port));
+    EXPECT_EQ(403, HttpClient::get(url).statusCode);
+
+    std::unique_ptr<char[]> session(api->dumpSession());
+    ASSERT_NE(session, nullptr);
+
+    locallogout(0);
+    api->httpServerStop();
+
+    resumeSession(session.get(), 0);
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0, maxTimeout));
+
+    ASSERT_TRUE(api->httpServerStart(true, port));
+    EXPECT_EQ(403, HttpClient::get(url).statusCode);
+
+    std::unique_ptr<MegaNode> nodeAgain(api->getNodeByHandle(nodeHandle));
+    ASSERT_NE(nodeAgain, nullptr);
+    std::unique_ptr<char[]> freshLink(api->httpServerGetLocalLink(nodeAgain.get()));
+    ASSERT_NE(freshLink, nullptr);
+    auto freshResponse = HttpClient::get(freshLink.get());
+    EXPECT_EQ(200, freshResponse.statusCode);
+    EXPECT_EQ(content, freshResponse.body);
+}
+
+/**
+ * Logging out must drop every local link the server issued, even when the server itself keeps
+ * running across the logout.
+ *
+ * The server is deliberately left running here, unlike LocalLinkTokensDoNotSurviveServerRestart,
+ * so that the only thing which can revoke the link is the logout itself.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTokensDoNotSurviveLogout)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string content = "http server logout token test";
+    std::unique_ptr<MegaNode> node = uploadFile(0, "test_http_logout_token.txt", content);
+    ASSERT_NE(node, nullptr);
+    const MegaHandle nodeHandle = node->getHandle();
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(node.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+    EXPECT_EQ(200, HttpClient::get(url).statusCode);
+
+    std::unique_ptr<char[]> session(api->dumpSession());
+    ASSERT_NE(session, nullptr);
+
+    // 403 is what distinguishes a revoked token from a node that merely stopped resolving: the
+    // token is checked before the handle is looked up, so a token that survived the logout would
+    // reach the lookup and answer 404 instead, the logged out client resolving no nodes.
+    locallogout(0);
+    EXPECT_EQ(403, HttpClient::get(url).statusCode);
+
+    resumeSession(session.get(), 0);
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0, maxTimeout));
+
+    // The node resolves again, so this 403 is the old token still being refused rather than a
+    // missing node.
+    EXPECT_EQ(403, HttpClient::get(url).statusCode);
+
+    std::unique_ptr<MegaNode> nodeAgain(api->getNodeByHandle(nodeHandle));
+    ASSERT_NE(nodeAgain, nullptr);
+    std::unique_ptr<char[]> freshLink(api->httpServerGetLocalLink(nodeAgain.get()));
+    ASSERT_NE(freshLink, nullptr);
+    auto freshResponse = HttpClient::get(freshLink.get());
+    EXPECT_EQ(200, freshResponse.statusCode);
+    EXPECT_EQ(content, freshResponse.body);
+}
+
+/**
+ * Logging in must drop every local link the server issued, the same way an explicit logout does.
+ *
+ * A login ends the previous session on its own, without the application asking for a logout and
+ * without a logout result being produced, so the clearing cannot hang off that result alone. The
+ * session is resumed here with no logout in front of it, so the login is the only thing that can
+ * revoke the link.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTokensDoNotSurviveLogin)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string content = "http server login token test";
+    std::unique_ptr<MegaNode> node = uploadFile(0, "test_http_login_token.txt", content);
+    ASSERT_NE(node, nullptr);
+    const MegaHandle nodeHandle = node->getHandle();
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(node.get()));
+    ASSERT_NE(link, nullptr);
+    const std::string url = link.get();
+    EXPECT_EQ(200, HttpClient::get(url).statusCode);
+
+    std::unique_ptr<char[]> session(api->dumpSession());
+    ASSERT_NE(session, nullptr);
+
+    // Logging in over the live session, with no logout in between.
+    resumeSession(session.get(), 0);
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0, maxTimeout));
+
+    // The account is the same one, so the node still resolves. That is what makes 403 the telling
+    // answer: the token is checked before the handle is looked up, so a token that survived the
+    // login would reach the lookup and be served.
+    std::unique_ptr<MegaNode> nodeAgain(api->getNodeByHandle(nodeHandle));
+    ASSERT_NE(nodeAgain, nullptr);
+    EXPECT_EQ(403, HttpClient::get(url).statusCode);
+
+    std::unique_ptr<char[]> freshLink(api->httpServerGetLocalLink(nodeAgain.get()));
+    ASSERT_NE(freshLink, nullptr);
+    ASSERT_NE(url, std::string(freshLink.get()));
+    auto freshResponse = HttpClient::get(freshLink.get());
+    EXPECT_EQ(200, freshResponse.statusCode);
+    EXPECT_EQ(content, freshResponse.body);
+}
+
+/**
+ * Link enumeration and repeat generation must reuse the live credential for each node, not mint a
+ * fresh token on every call.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkEnumerationReusesCredential)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> servedFolder = createFolder(0, "served_enum_6401");
+    ASSERT_NE(servedFolder, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> directLink(api->httpServerGetLocalWebDavLink(servedFolder.get()));
+    ASSERT_NE(directLink, nullptr);
+    const std::string directUrl(directLink.get());
+    const std::string directToken = linkToken(directUrl);
+    ASSERT_FALSE(directToken.empty());
+
+    std::unique_ptr<MegaStringList> enumeratedOnce(api->httpServerGetWebDavLinks());
+    ASSERT_NE(enumeratedOnce, nullptr);
+    ASSERT_EQ(1, enumeratedOnce->size());
+    EXPECT_EQ(directUrl, enumeratedOnce->get(0));
+    EXPECT_EQ(directToken, linkToken(enumeratedOnce->get(0)));
+
+    std::unique_ptr<MegaStringList> enumeratedTwice(api->httpServerGetWebDavLinks());
+    ASSERT_NE(enumeratedTwice, nullptr);
+    ASSERT_EQ(1, enumeratedTwice->size());
+    EXPECT_EQ(directUrl, enumeratedTwice->get(0));
+
+    std::unique_ptr<char[]> directAgain(api->httpServerGetLocalWebDavLink(servedFolder.get()));
+    ASSERT_NE(directAgain, nullptr);
+    EXPECT_EQ(directUrl, directAgain.get());
+    EXPECT_EQ(directToken, linkToken(directAgain.get()));
+}
+
+/**
+ * Tells whether the node is currently served through WEBDAV.
+ */
+bool isServedThroughWebDav(MegaApi* api, MegaHandle nodeHandle)
+{
+    std::unique_ptr<MegaNodeList> nodes(api->httpServerGetWebDavAllowedNodes());
+    for (int i = 0; nodes && i < nodes->size(); i++)
+    {
+        if (nodes->get(i)->getHandle() == nodeHandle)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * A local link can be revoked for a single node.
+ *
+ * httpServerRemoveAllowedNode() drops the node from the served set and revokes the tokens minted
+ * for it, without touching the links of any other node. Revoking a node and then generating a new
+ * link for it must not resurrect the old link, because the old token is gone for good. The WEBDAV
+ * permission goes away with the node too, so a revoked node stops being reported as served.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkRevokedPerNode)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string revokedContent = "revoked node content";
+    const std::string keptContent = "kept node content";
+
+    std::unique_ptr<MegaNode> revokedNode = uploadFile(0, "test_http_revoked.txt", revokedContent);
+    ASSERT_NE(revokedNode, nullptr);
+    std::unique_ptr<MegaNode> keptNode = uploadFile(0, "test_http_kept.txt", keptContent);
+    ASSERT_NE(keptNode, nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> revokedLink(api->httpServerGetLocalLink(revokedNode.get()));
+    ASSERT_NE(revokedLink, nullptr);
+    const std::string revokedUrl = revokedLink.get();
+
+    std::unique_ptr<char[]> keptLink(api->httpServerGetLocalLink(keptNode.get()));
+    ASSERT_NE(keptLink, nullptr);
+    const std::string keptUrl = keptLink.get();
+
+    EXPECT_EQ(200, HttpClient::get(revokedUrl).statusCode);
+    EXPECT_EQ(200, HttpClient::get(keptUrl).statusCode);
+
+    api->httpServerRemoveAllowedNode(revokedNode->getHandle());
+
+    EXPECT_EQ(403, HttpClient::get(revokedUrl).statusCode);
+
+    auto keptResponse = HttpClient::get(keptUrl);
+    EXPECT_EQ(200, keptResponse.statusCode);
+    EXPECT_EQ(keptContent, keptResponse.body);
+
+    // Serving the node again mints a fresh token. The revoked one stays refused, so the revocation
+    // released the token and not only the authorised handle.
+    std::unique_ptr<char[]> reissuedLink(api->httpServerGetLocalLink(revokedNode.get()));
+    ASSERT_NE(reissuedLink, nullptr);
+    const std::string reissuedUrl = reissuedLink.get();
+    ASSERT_NE(revokedUrl, reissuedUrl);
+
+    auto reissuedResponse = HttpClient::get(reissuedUrl);
+    EXPECT_EQ(200, reissuedResponse.statusCode);
+    EXPECT_EQ(revokedContent, reissuedResponse.body);
+
+    EXPECT_EQ(403, HttpClient::get(revokedUrl).statusCode);
+
+    // Serving the same node through WEBDAV and revoking it again withdraws the WEBDAV permission
+    // as well, so the node is no longer reported among the ones served.
+    std::unique_ptr<char[]> webDavLink(api->httpServerGetLocalWebDavLink(revokedNode.get()));
+    ASSERT_NE(webDavLink, nullptr);
+    const std::string webDavUrl = webDavLink.get();
+    EXPECT_EQ(200, HttpClient::get(webDavUrl).statusCode);
+    EXPECT_TRUE(isServedThroughWebDav(api, revokedNode->getHandle()));
+
+    api->httpServerRemoveAllowedNode(revokedNode->getHandle());
+
+    EXPECT_FALSE(isServedThroughWebDav(api, revokedNode->getHandle()));
+    EXPECT_EQ(403, HttpClient::get(webDavUrl).statusCode);
+}
+
+/**
+ * Removing one of two WEBDAV locations revokes its URL for every method.
+ *
+ * The WEBDAV link of a node is its plain local link with the WEBDAV permission on top, so
+ * withdrawing only the permission would leave the same URL readable through GET, folder listing and
+ * subpaths included. httpServerRemoveWebDavAllowedNode() revokes the node completely, while the
+ * other location keeps reading and writing.
+ */
+TEST_F(SdkHttpServerTest, WebDavLocationRemovedIsRevoked)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+    api->httpServerEnableFileServer(true);
+    api->httpServerEnableFolderServer(true);
+
+    std::unique_ptr<MegaNode> removedFolder = createFolder(0, "webdav_removed");
+    ASSERT_NE(removedFolder, nullptr);
+    std::unique_ptr<MegaNode> keptFolder = createFolder(0, "webdav_kept");
+    ASSERT_NE(keptFolder, nullptr);
+
+    const std::string content = "webdav location content";
+    ASSERT_NE(uploadFile(0, "inside.txt", content, removedFolder.get()), nullptr);
+    ASSERT_NE(uploadFile(0, "inside.txt", content, keptFolder.get()), nullptr);
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> removedLink(api->httpServerGetLocalWebDavLink(removedFolder.get()));
+    ASSERT_NE(removedLink, nullptr);
+    const std::string removedUrl = removedLink.get();
+    std::unique_ptr<char[]> keptLink(api->httpServerGetLocalWebDavLink(keptFolder.get()));
+    ASSERT_NE(keptLink, nullptr);
+    const std::string keptUrl = keptLink.get();
+
+    // Positive control: both locations serve their folder and the file inside it.
+    EXPECT_EQ(200, HttpClient::get(removedUrl).statusCode);
+    EXPECT_EQ(content, HttpClient::get(removedUrl + "/inside.txt").body);
+    EXPECT_EQ(content, HttpClient::get(keptUrl + "/inside.txt").body);
+
+    api->httpServerRemoveWebDavAllowedNode(removedFolder->getHandle());
+
+    EXPECT_FALSE(isServedThroughWebDav(api, removedFolder->getHandle()));
+    EXPECT_TRUE(isServedThroughWebDav(api, keptFolder->getHandle()));
+
+    // The old URL refuses the folder, the file inside it and a write below it.
+    EXPECT_EQ(403, HttpClient::get(removedUrl).statusCode);
+    auto removedFile = HttpClient::get(removedUrl + "/inside.txt");
+    EXPECT_EQ(403, removedFile.statusCode);
+    EXPECT_NE(content, removedFile.body);
+    const std::string newName = "after_removal.txt";
+    auto removedPut = HttpClient::request(removedUrl + "/" + newName, "PUT", {}, "payload");
+    EXPECT_EQ(403, removedPut.statusCode);
+    std::unique_ptr<MegaNode> notCreated(api->getChildNode(removedFolder.get(), newName.c_str()));
+    EXPECT_EQ(notCreated, nullptr) << "The removed WEBDAV location still accepted a write";
+
+    // The location that is still served keeps reading and writing.
+    auto keptFile = HttpClient::get(keptUrl + "/inside.txt");
+    EXPECT_EQ(200, keptFile.statusCode);
+    EXPECT_EQ(content, keptFile.body);
+    auto keptPut = HttpClient::request(keptUrl + "/" + newName, "PUT", {}, "payload");
+    EXPECT_EQ(201, keptPut.statusCode);
+}
+
+/**
+ * Logging out withdraws the WEBDAV permissions along with the local links.
+ *
+ * Dropping every authorisation at once has to take the WEBDAV set with it, not just the handles
+ * and the tokens, so a folder shared over WEBDAV under one account is not still served under the
+ * next one. The check that matters is made after the session is resumed: while logged out no
+ * handle resolves to a node, so the served list reads empty whether or not it was cleared.
+ */
+TEST_F(SdkHttpServerTest, WebDavPermissionsDoNotSurviveLogout)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    const std::string content = "webdav logout content";
+    std::unique_ptr<MegaNode> node = uploadFile(0, "test_http_webdav_logout.txt", content);
+    ASSERT_NE(node, nullptr);
+    const MegaHandle nodeHandle = node->getHandle();
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> webDavLink(api->httpServerGetLocalWebDavLink(node.get()));
+    ASSERT_NE(webDavLink, nullptr);
+    const std::string webDavUrl = webDavLink.get();
+    EXPECT_EQ(200, HttpClient::get(webDavUrl).statusCode);
+    ASSERT_TRUE(isServedThroughWebDav(api, nodeHandle));
+
+    std::unique_ptr<char[]> session(api->dumpSession());
+    ASSERT_NE(session, nullptr);
+
+    // The server deliberately keeps running across the logout.
+    locallogout(0);
+
+    resumeSession(session.get(), 0);
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0, maxTimeout));
+
+    // The handle resolves again, so a WEBDAV permission that outlived the logout would show up
+    // here and the link would still be served.
+    EXPECT_FALSE(isServedThroughWebDav(api, nodeHandle))
+        << "The WEBDAV permission outlived the logout";
+    EXPECT_EQ(403, HttpClient::get(webDavUrl).statusCode);
+}
+
+/**
+ * Subtitle requests keep the per-link token from the video URL.
+ */
+TEST_F(SdkHttpServerTest, LocalLinkTokenSubtitlesSupport)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> folder = createFolder(0, "test_http_subtitles");
+    ASSERT_NE(folder, nullptr);
+
+    const std::string videoContent = "video stream data";
+    const std::string subtitleContent = "1\n00:00:01,000 --> 00:00:02,000\nSubtitle";
+
+    std::unique_ptr<MegaNode> videoNode =
+        uploadFile(0, "MyHolidays.avi", videoContent, folder.get());
+    ASSERT_NE(videoNode, nullptr);
+
+    std::unique_ptr<MegaNode> subtitleNode =
+        uploadFile(0, "MyHolidays.srt", subtitleContent, folder.get());
+    ASSERT_NE(subtitleNode, nullptr);
+
+    api->httpServerEnableSubtitlesSupport(true);
+    ASSERT_TRUE(api->httpServerIsSubtitlesSupportEnabled());
+
+    auto server = scopedHttpServer(api);
+    ASSERT_TRUE(server);
+
+    std::unique_ptr<char[]> link(api->httpServerGetLocalLink(videoNode.get()));
+    ASSERT_NE(link, nullptr);
+    std::string videoUrl = link.get();
+
+    auto videoResponse = HttpClient::get(videoUrl);
+    EXPECT_EQ(200, videoResponse.statusCode);
+    EXPECT_EQ(videoContent, videoResponse.body);
+
+    const std::string subtitleUrl = replaceLinkExtension(videoUrl, ".srt");
+    auto subtitleResponse = HttpClient::get(subtitleUrl);
+    EXPECT_EQ(200, subtitleResponse.statusCode);
+    EXPECT_EQ(subtitleContent, subtitleResponse.body);
+
+    auto noTokenSubtitleResponse = HttpClient::get(linkWithoutToken(subtitleUrl));
+    EXPECT_EQ(403, noTokenSubtitleResponse.statusCode);
 }
 }

@@ -122,6 +122,8 @@ bool isNodeOutsideServedSubtree(MegaApiImpl* megaApi, MegaNode* node, MegaHandle
     return node && !megaApi->isNodeWithinSubtree(node, servedHandle);
 }
 
+// Stands in for a secret that must not reach the log.
+constexpr char LOCAL_LINK_REDACTED[] = "[redacted]";
 }
 
 namespace mega
@@ -12008,11 +12010,9 @@ MegaNodeList *MegaApiImpl::httpServerGetWebDavAllowedNodes()
 
 void MegaApiImpl::httpServerRemoveWebDavAllowedNode(MegaHandle handle)
 {
-    SdkMutexGuard g(sdkMutex);
-    if (httpServer)
-    {
-        httpServer->removeAllowedWebDavHandle(handle);
-    }
+    // A WEBDAV link is the plain local link of the node with the WEBDAV permission on top, so
+    // withdrawing the permission alone would leave the same URL readable.
+    httpServerRemoveAllowedNode(handle);
 }
 
 void MegaApiImpl::httpServerRemoveWebDavAllowedNodes()
@@ -12021,6 +12021,15 @@ void MegaApiImpl::httpServerRemoveWebDavAllowedNodes()
     if (httpServer)
     {
         httpServer->clearAllowedHandles();
+    }
+}
+
+void MegaApiImpl::httpServerRemoveAllowedNode(MegaHandle handle)
+{
+    SdkMutexGuard g(sdkMutex);
+    if (httpServer)
+    {
+        httpServer->removeAllowedHandle(handle);
     }
 }
 
@@ -12278,7 +12287,7 @@ MegaStringList *MegaApiImpl::ftpServerGetLinks()
         MegaNode *n = getNodeByHandle(h);
         if (n)
         {
-            unique_ptr<char[]> link(ftpServer->getLink(n));
+            unique_ptr<char[]> link(ftpServer->getLink(n, "ftp"));
             listoflinks.push_back(link.get());
         }
     }
@@ -12464,6 +12473,21 @@ void MegaApiImpl::fireOnFtpStreamingFinish(MegaTransferPrivate *transfer, unique
 }
 
 #endif
+
+void MegaApiImpl::clearLocalServerAllowedHandles()
+{
+#ifdef HAVE_LIBUV
+    SdkMutexGuard g(sdkMutex);
+    if (httpServer)
+    {
+        httpServer->clearAllowedHandles();
+    }
+    if (ftpServer)
+    {
+        ftpServer->clearAllowedHandles();
+    }
+#endif
+}
 
 #ifdef ENABLE_CHAT
 void MegaApiImpl::sendChatStats(const char *data, int port, MegaRequestListener *listener)
@@ -17102,6 +17126,8 @@ void MegaApiImpl::logout_result(error e, MegaRequestPrivate* request)
         // don't carry public nodes resolved in this session over to the next one
         clearHttpServerPublicNodesCache();
 #endif
+
+        clearLocalServerAllowedHandles();
     }
     fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(e));
 }
@@ -22217,6 +22243,9 @@ error MegaApiImpl::performRequest_login(MegaRequestPrivate* request)
 
             error e = API_OK;
             client->locallogout(false, true);
+            // A login ends the previous session here and finishes as a login, so no logout result
+            // follows to drop the local link authorisations.
+            clearLocalServerAllowedHandles();
 
             client->mLoginCancelSnapshot = static_cast<cancel_epoch_t>(cancelSnapshot);
             if (ScopedCanceller(client->mLoginCancelSnapshot).triggered())
@@ -24897,6 +24926,10 @@ error MegaApiImpl::performRequest_createAccount(MegaRequestPrivate* request)
                 requestMap[reqtag] = request;
 
                 client->locallogout(false, true);
+                // Creating or resuming an ephemeral account ends the previous session here and
+                // finishes as an account request, so no logout result follows to drop the local
+                // link authorisations.
+                clearLocalServerAllowedHandles();
 
                 if (resumeProcess)
                 {
@@ -37697,14 +37730,16 @@ int MegaTCPServer::getRestrictedMode()
 
 bool MegaTCPServer::isHandleAllowed(handle h)
 {
-    return restrictedMode == MegaApi::TCP_SERVER_ALLOW_ALL
-            || (restrictedMode == MegaApi::TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS && allowedHandles.count(h))
-            || (restrictedMode == MegaApi::TCP_SERVER_ALLOW_LAST_LOCAL_LINK && h == lastHandle);
+    const int mode = restrictedMode;
+    return mode == MegaApi::TCP_SERVER_ALLOW_ALL ||
+           (mode == MegaApi::TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS && tokensByHandle.count(h)) ||
+           (mode == MegaApi::TCP_SERVER_ALLOW_LAST_LOCAL_LINK && h == lastHandle);
 }
 
 void MegaTCPServer::clearAllowedHandles()
 {
-    allowedHandles.clear();
+    allowedTokens.clear();
+    tokensByHandle.clear();
     lastHandle = INVALID_HANDLE;
 }
 
@@ -37716,21 +37751,24 @@ char *MegaTCPServer::getLink(MegaNode *node, string protocol)
     }
 
     lastHandle = node->getHandle();
-    allowedHandles.insert(lastHandle);
+    const string token = getOrCreateLocalLinkToken(lastHandle);
 
     string localhostIP = useIPv6 ? "[::1]" : "127.0.0.1";
 
     ostringstream oss;
     oss << protocol << (useTLS ? "s" : "") << "://" << localhostIP << ":" << port << "/";
-    char *base64handle = node->getBase64Handle();
+    oss << token << "/";
+    char* base64handle = node->getBase64Handle();
     oss << base64handle;
-    delete [] base64handle;
+    delete[] base64handle;
 
+    // Public/foreign nodes append !<LOCAL_LINK_FILE_KEY_B64_LEN char key> and optional foreign
+    // fields before /<NodeName>. Must stay in sync with onUrlReceived() parsing below.
     if (node->isPublic() || node->isForeign())
     {
-        char *base64key = node->getBase64Key();
+        char* base64key = node->getBase64Key();
         oss << "!" << base64key;
-        delete [] base64key;
+        delete[] base64key;
 
         if (node->isForeign())
         {
@@ -37772,15 +37810,309 @@ char *MegaTCPServer::getLink(MegaNode *node, string protocol)
 
 set<handle> MegaTCPServer::getAllowedHandles()
 {
-    return allowedHandles;
+    // A node is allowed while it holds a token, so the handles with a token are the allowed set.
+    set<handle> handles;
+    for (const auto& entry: tokensByHandle)
+    {
+        handles.insert(entry.first);
+    }
+    return handles;
 }
 
 void MegaTCPServer::removeAllowedHandle(MegaHandle handle)
 {
-    allowedHandles.erase(handle);
+    unregisterLocalLinkTokens(handle);
 }
 
-void *MegaTCPServer::threadEntryPoint(void *param)
+bool MegaTCPServer::isLocalLinkTokenRequired() const
+{
+    return restrictedMode != MegaApi::TCP_SERVER_ALLOW_ALL;
+}
+
+bool MegaTCPServer::isTokenAllowed(const std::string& token, handle h) const
+{
+    if (token.empty())
+    {
+        return false;
+    }
+
+    auto it = allowedTokens.find(token);
+    return it != allowedTokens.end() && it->second == h;
+}
+
+bool MegaTCPServer::isTokenKnown(const std::string& token) const
+{
+    if (token.empty())
+    {
+        return false;
+    }
+
+    return allowedTokens.find(token) != allowedTokens.end();
+}
+
+std::string MegaTCPServer::generateLocalLinkToken()
+{
+    byte tokenBytes[LOCAL_LINK_TOKEN_BYTES];
+    megaApi->getMegaClient()->rng.genblock(tokenBytes, sizeof(tokenBytes));
+    const string token =
+        Base64::btoa(string(reinterpret_cast<const char*>(tokenBytes), sizeof(tokenBytes)));
+    assert(token.size() == LOCAL_LINK_TOKEN_B64_LEN);
+    return token;
+}
+
+void MegaTCPServer::registerLocalLinkToken(const std::string& token, handle h)
+{
+    assert(token.size() == LOCAL_LINK_TOKEN_B64_LEN);
+    assert(allowedTokens.find(token) == allowedTokens.end());
+    allowedTokens[token] = h;
+    tokensByHandle.emplace(h, token);
+}
+
+std::string MegaTCPServer::getOrCreateLocalLinkToken(handle h)
+{
+    auto range = tokensByHandle.equal_range(h);
+    for (auto it = range.first; it != range.second; ++it)
+    {
+        auto tokIt = allowedTokens.find(it->second);
+        if (tokIt != allowedTokens.end() && tokIt->second == h)
+        {
+            return it->second;
+        }
+    }
+
+    const string token = generateLocalLinkToken();
+    registerLocalLinkToken(token, h);
+    return token;
+}
+
+void MegaTCPServer::unregisterLocalLinkTokens(handle h)
+{
+    auto range = tokensByHandle.equal_range(h);
+    for (auto it = range.first; it != range.second;)
+    {
+        allowedTokens.erase(it->second);
+        it = tokensByHandle.erase(it);
+    }
+}
+
+MegaTCPServer::LocalLinkPathPrefix
+    MegaTCPServer::classifyLocalLinkPathPrefix(const std::string& pathAfterSlash)
+{
+    const size_t sep = pathAfterSlash.find('/');
+    const size_t segmentLen = (sep == string::npos) ? pathAfterSlash.size() : sep;
+
+    // A handle is the whole segment, or it is followed by the '!' that introduces the key of a
+    // public or foreign node. Nothing else may follow it.
+    if (segmentLen == LOCAL_LINK_HANDLE_B64_LEN ||
+        (segmentLen > LOCAL_LINK_HANDLE_B64_LEN &&
+         pathAfterSlash[LOCAL_LINK_HANDLE_B64_LEN] == '!'))
+    {
+        return LocalLinkPathPrefix::Handle;
+    }
+
+    if (segmentLen == LOCAL_LINK_TOKEN_B64_LEN)
+    {
+        return LocalLinkPathPrefix::Token;
+    }
+
+    return LocalLinkPathPrefix::Other;
+}
+
+bool MegaTCPServer::splitLocalLinkPathPrefix(const std::string& pathAfterSlash,
+                                             std::string& outToken,
+                                             std::string& outRest)
+{
+    outToken.clear();
+    outRest.clear();
+
+    const LocalLinkPathPrefix prefix = classifyLocalLinkPathPrefix(pathAfterSlash);
+
+    // No token in front: the path already starts with the node handle, as in /<handle>,
+    // /<handle>/<name> or /<handle>!<key>.../<name>.
+    if (prefix == LocalLinkPathPrefix::Handle)
+    {
+        outRest = pathAfterSlash;
+        return true;
+    }
+
+    if (prefix != LocalLinkPathPrefix::Token)
+    {
+        return false;
+    }
+
+    // A URL carries the whole path at once, so the token must already be followed by the handle:
+    // /<token>/<handle>...
+    const size_t sep = pathAfterSlash.find('/');
+    if (sep == string::npos)
+    {
+        return false;
+    }
+
+    string rest = pathAfterSlash.substr(sep + 1);
+    if (classifyLocalLinkPathPrefix(rest) != LocalLinkPathPrefix::Handle)
+    {
+        return false;
+    }
+
+    outToken = pathAfterSlash.substr(0, sep);
+    outRest = std::move(rest);
+    return true;
+}
+
+bool MegaTCPServer::splitFtpLinkTokenPath(const std::string& absolutePath,
+                                          std::string& outToken,
+                                          std::string& outStripped)
+{
+    outToken.clear();
+    outStripped = absolutePath;
+
+    if (absolutePath.empty() || absolutePath[0] != '/')
+    {
+        return false;
+    }
+
+    const string rest = absolutePath.substr(1);
+    if (classifyLocalLinkPathPrefix(rest) != LocalLinkPathPrefix::Token)
+    {
+        return false;
+    }
+
+    // The token may be the whole path here: an FTP client changes into the token directory before
+    // it names the handle.
+    const size_t sep = rest.find('/');
+    outToken = (sep == string::npos) ? rest : rest.substr(0, sep);
+    outStripped = (sep == string::npos) ? "/" : "/" + rest.substr(sep + 1);
+    return true;
+}
+
+std::string MegaTCPServer::redactedPath(const std::string& path)
+{
+    string token;
+    string rest;
+    string redacted;
+
+    if (splitFtpLinkTokenPath(path, token, rest))
+    {
+        redacted = "/" + string(LOCAL_LINK_REDACTED);
+        if (rest == "/")
+        {
+            return redacted;
+        }
+    }
+    else
+    {
+        rest = path;
+    }
+
+    // A public or foreign node carries its file key, and the foreign auth fields when it has any,
+    // right after the handle: <handle>!<key>[!<size>[!<type><auth>]]. Everything from the '!' to
+    // the end of the segment is secret, the handle itself is not. Every segment is checked, because
+    // a request can put the handle after an empty segment, as in "//<handle>!<key>", or after the
+    // scheme and host of an absolute URL.
+    for (size_t segmentStart = 0;;)
+    {
+        size_t segmentEnd = rest.find('/', segmentStart);
+        if (segmentEnd == string::npos)
+        {
+            segmentEnd = rest.size();
+        }
+
+        const size_t keyStart = segmentStart + LOCAL_LINK_HANDLE_B64_LEN;
+        if (keyStart < segmentEnd && rest[keyStart] == '!')
+        {
+            redacted += rest.substr(segmentStart, LOCAL_LINK_HANDLE_B64_LEN + 1);
+            redacted += LOCAL_LINK_REDACTED;
+        }
+        else
+        {
+            redacted += rest.substr(segmentStart, segmentEnd - segmentStart);
+        }
+
+        if (segmentEnd == rest.size())
+        {
+            return redacted;
+        }
+
+        redacted += '/';
+        segmentStart = segmentEnd + 1;
+    }
+}
+
+std::string MegaTCPServer::redactedTokens(const std::string& text)
+{
+    const auto isBase64 = [](const char c)
+    {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_';
+    };
+
+    std::lock_guard<std::mutex> lock(allowedLinksMutex);
+    if (allowedTokens.empty())
+    {
+        return text;
+    }
+
+    string redacted;
+    redacted.reserve(text.size());
+    for (size_t begin = 0; begin < text.size();)
+    {
+        if (!isBase64(text[begin]))
+        {
+            redacted += text[begin++];
+            continue;
+        }
+
+        size_t end = begin;
+        while (end < text.size() && isBase64(text[end]))
+        {
+            end++;
+        }
+
+        const string run = text.substr(begin, end - begin);
+        redacted += allowedTokens.count(run) ? string(LOCAL_LINK_REDACTED) : run;
+        begin = end;
+    }
+
+    return redacted;
+}
+
+std::string MegaTCPServer::pathForTransferListener(const std::string& path,
+                                                   const std::string& sessionToken)
+{
+    // Nothing to strip when the session holds no token, which covers a link minted before tokens
+    // existed and a session served in TCP_SERVER_ALLOW_ALL without one.
+    if (sessionToken.empty())
+    {
+        return path;
+    }
+
+    // RETR passes a bare name relative to the directory the client already changed into, so a
+    // path with no separator is a node name.
+    if (path.find('/') == string::npos)
+    {
+        return path;
+    }
+
+    const string absolutePath = (path[0] == '/') ? path : "/" + path;
+
+    string token;
+    string stripped;
+    // The shape of a segment does not identify it: a node named like a token is indistinguishable
+    // from one, so length alone would strip a real folder out of the path reported to the
+    // listener. Remove the leading segment only when it is the token this session validated.
+    if (!splitFtpLinkTokenPath(absolutePath, token, stripped) || token != sessionToken)
+    {
+        return path;
+    }
+
+    if (stripped == "/")
+    {
+        return string();
+    }
+
+    return stripped;
+}
+
+void* MegaTCPServer::threadEntryPoint(void* param)
 {
 #ifndef _WIN32
     struct sigaction noaction;
@@ -38605,14 +38937,15 @@ void MegaHTTPServer::clearAllowedHandles()
     MegaTCPServer::clearAllowedHandles();
 }
 
+void MegaHTTPServer::removeAllowedHandle(MegaHandle handle)
+{
+    allowedWebDavHandles.erase(handle);
+    MegaTCPServer::removeAllowedHandle(handle);
+}
+
 set<handle> MegaHTTPServer::getAllowedWebDavHandles()
 {
     return allowedWebDavHandles;
-}
-
-void MegaHTTPServer::removeAllowedWebDavHandle(MegaHandle handle)
-{
-    allowedWebDavHandles.erase(handle);
 }
 
 void MegaHTTPServer::enableFileServer(bool enable)
@@ -38691,89 +39024,116 @@ int MegaHTTPServer::onUrlReceived(http_parser *parser, const char *url, size_t l
 {
     MegaHTTPContext* httpctx = (MegaHTTPContext*) parser->data;
     httpctx->path.assign(url, length);
-    // Don't log the raw URL: link URLs carry the node key and auth token.
-    // The handle and name are logged below once parsed.
-    LOG_debug << httpctx->getLogName() << "URL received (" << length << " bytes)";
+    // Don't log the raw URL: link URLs carry the per-link token, the node key and auth token.
+    // redactedPath() finds the token only where a link puts it, so redactedTokens() also hides one
+    // the request puts anywhere else.
+    LOG_debug << httpctx->getLogName() << "URL received: "
+              << httpctx->server->redactedTokens(MegaTCPServer::redactedPath(httpctx->path));
 
-    if (length < 9 || url[0] != '/' || (length >= 10 && url[9] != '/' && url[9] != '!'))
+    if (length < 2 || url[0] != '/')
     {
         LOG_debug << httpctx->getLogName() << "URL without node handle";
         return 0;
     }
 
-    size_t index = 9;
-    httpctx->nodehandle.assign(url + 1, 8);
+    string pathAfterSlash(url + 1, length - 1);
+    string pathRest;
+    if (!MegaTCPServer::splitLocalLinkPathPrefix(pathAfterSlash, httpctx->linktoken, pathRest))
+    {
+        LOG_debug << httpctx->getLogName() << "URL without node handle";
+        return 0;
+    }
+
+    // pathRest layout (see getLink()):
+    //   <handle>[!<key>[!<size>[!<type><auth>]]][/<name>[/<subpath>]]
+    // linktoken holds the optional per-link prefix when present. splitLocalLinkPathPrefix() has
+    // already checked that pathRest starts with the base64 handle.
+
+    size_t index = MegaTCPServer::LOCAL_LINK_HANDLE_B64_LEN;
+    httpctx->nodehandle.assign(pathRest, 0, MegaTCPServer::LOCAL_LINK_HANDLE_B64_LEN);
     LOG_debug << httpctx->getLogName() << "Node handle: " << httpctx->nodehandle;
 
-    if (length > 53 && url[index] == '!')
+    const char* restUrl = pathRest.c_str();
+    size_t restLen = pathRest.size();
+
+    // Public/foreign link suffix after the handle:
+    //   !<LOCAL_LINK_FILE_KEY_B64_LEN char key>[!<size>[!<type><auth>]]
+    // See getLink() for the corresponding URL generation.
+    if (restLen > index + LOCAL_LINK_FILE_KEY_SUFFIX_LEN && restUrl[index] == '!')
     {
-        httpctx->nodekey.assign(url + 10, 43);
+        httpctx->nodekey.assign(restUrl + index + 1, LOCAL_LINK_FILE_KEY_B64_LEN);
         LOG_debug << httpctx->getLogName() << "Link key received";
-        index = 53;
+        index += LOCAL_LINK_FILE_KEY_SUFFIX_LEN;
 
-        if (length > 54 && url[index] == '!')
+        if (restLen > index && restUrl[index] == '!')
         {
-           const char* startsize = url + index + 1;
-           const char* endsize = strstr(startsize, "/");
-           const char* endparam = strstr(startsize, "!");
-           if (endsize && *startsize >= '0' && *startsize <= '9')
-           {
-               char* endptr;
-               m_off_t size = strtoll(startsize, &endptr, 10);
-               if ((endptr == endsize || endptr == endparam) && errno != ERANGE)
-               {
-                   httpctx->nodesize = size;
-                   LOG_debug << httpctx->getLogName() << "Link size: " << size;
-                   index += static_cast<size_t>(endptr - startsize) + 1u;
-                   if (url[index] == '!')
-                   {
-                       const char *typeauth = url + index + 1;
-                       index++;
+            const char* startsize = restUrl + index + 1;
+            const char* endsize = strstr(startsize, "/");
+            const char* endparam = strstr(startsize, "!");
+            if (endsize && *startsize >= '0' && *startsize <= '9')
+            {
+                char* endptr;
+                errno = 0;
+                m_off_t size = strtoll(startsize, &endptr, 10);
+                if ((endptr == endsize || endptr == endparam) && errno != ERANGE)
+                {
+                    httpctx->nodesize = size;
+                    LOG_debug << httpctx->getLogName() << "Link size: " << size;
+                    index += static_cast<size_t>(endptr - startsize) + 1u;
+                    if (restUrl[index] == '!')
+                    {
+                        // getLink() writes this field as a type and an auth of the size the type
+                        // has, so anything else comes from a crafted URL. The token is checked only
+                        // later, so refuse it here: an empty field puts the auth past endsize.
+                        const char typeauth = restUrl[index + 1];
+                        const char* ptr = restUrl + index + 2;
+                        const size_t authSize =
+                            ptr < endsize ? static_cast<size_t>(endsize - ptr) : 0u;
+                        const bool fixedSize = typeauth == 'p' || typeauth == 'c';
+                        if (!authSize ||
+                            (fixedSize && authSize != LOCAL_LINK_FOREIGN_AUTH_B64_LEN) ||
+                            (!fixedSize && typeauth != 'f'))
+                        {
+                            LOG_warn << httpctx->getLogName() << "Invalid auth field in URL";
+                            httpctx->nodehandle.clear();
+                            return 0;
+                        }
 
-                       const char *ptr = url + index + 1;
-                       string auth;
-                       auth.assign(ptr, static_cast<size_t>(endsize - ptr));
-                       if (*typeauth == 'p')
-                       {
-                           assert(auth.size() == 8);
-                           httpctx->nodepubauth = auth;
-                           LOG_debug << httpctx->getLogName() << "Link public auth received";
-                       }
-                       else if (*typeauth == 'c')
-                       {
-                           assert(auth.size() == 8);
-                           httpctx->nodechatauth = auth;
-                           LOG_debug << httpctx->getLogName() << "Chat link auth received";
-                       }
-                       else if (*typeauth == 'f')
-                       {
-                           httpctx->nodeprivauth = auth;
-                           LOG_debug << httpctx->getLogName() << "Link private auth received";
-                       }
-                       else
-                       {
-                           LOG_err << httpctx->getLogName()
-                                   << "Unknown type of auth token: " << *typeauth;
-                       }
-                       index += auth.size() + 1;
-                   }
-               }
-           }
+                        const string auth(ptr, authSize);
+                        if (typeauth == 'p')
+                        {
+                            httpctx->nodepubauth = auth;
+                            LOG_debug << httpctx->getLogName() << "Link public auth received";
+                        }
+                        else if (typeauth == 'c')
+                        {
+                            httpctx->nodechatauth = auth;
+                            LOG_debug << httpctx->getLogName() << "Chat link auth received";
+                        }
+                        else
+                        {
+                            httpctx->nodeprivauth = auth;
+                            LOG_debug << httpctx->getLogName() << "Link private auth received";
+                        }
+                        index += 2 + authSize;
+                    }
+                }
+            }
         }
     }
 
-    if (length > index && url[index] != '/')
+    if (restLen > index && restUrl[index] != '/')
     {
         LOG_warn << httpctx->getLogName() << "Invalid URL";
         return 0;
     }
 
     index++;
-    if (length > index)
+    if (restLen > index)
     {
-        string nodename(url + index, length - index);
+        string nodename(restUrl + index, restLen - index);
 
-        //get subpath (used in webdav)
+        // get subpath (used in webdav)
         size_t psep = nodename.find("/");
         if (psep != string::npos)
         {
@@ -39446,6 +39806,21 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
     }
 
     handle h = MegaApi::base64ToHandle(httpctx->nodehandle.c_str());
+    if (httpctx->server->isLocalLinkTokenRequired() &&
+        !httpctx->server->isTokenAllowed(httpctx->linktoken, h))
+    {
+        LOG_debug << httpctx->getLogName() << "Forbidden due to invalid or missing link token";
+        response << "HTTP/1.1 403 Forbidden\r\n"
+                    "Connection: close\r\n"
+                 << "\r\n";
+
+        httpctx->resultCode = 403;
+        string resstr = response.str();
+        sendHeaders(httpctx, &resstr);
+        delete node;
+        return 0;
+    }
+
     if (!httpctx->server->isHandleAllowed(h))
     {
         LOG_debug << httpctx->getLogName() << "Forbidden due to the restricted mode";
@@ -39648,9 +40023,12 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
 
     if (parser->method == HTTP_PROPFIND)
     {
-        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://"
-                + httpctx->host + "/" + httpctx->nodehandle + "/" + httpctx->nodename + "/";
-        string resstr = getWebDavPropFindResponseForNode(baseURL, httpctx->subpathrelative, node, httpctx);
+        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://" +
+                         httpctx->host + "/" +
+                         (httpctx->linktoken.empty() ? "" : httpctx->linktoken + "/") +
+                         httpctx->nodehandle + "/" + httpctx->nodename + "/";
+        string resstr =
+            getWebDavPropFindResponseForNode(baseURL, httpctx->subpathrelative, node, httpctx);
         sendHeaders(httpctx, &resstr);
         delete node;
         delete baseNode;
@@ -39852,10 +40230,12 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
             return 0;
         }
 
-        MegaNode *newParentNode = NULL;
+        MegaNode* newParentNode = NULL;
         string newname;
-        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://"
-                + httpctx->host + "/" + httpctx->nodehandle + "/" + httpctx->nodename + "/";
+        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://" +
+                         httpctx->host + "/" +
+                         (httpctx->linktoken.empty() ? "" : httpctx->linktoken + "/") +
+                         httpctx->nodehandle + "/" + httpctx->nodename + "/";
 
         string dest;
         URLCodec::unescape(&httpctx->destination, &dest);
@@ -40083,8 +40463,10 @@ int MegaHTTPServer::onMessageComplete(http_parser *parser)
             return 0;
         }
 
-        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://" + httpctx->host
-                + "/" + httpctx->nodehandle + "/" + httpctx->nodename + "/";
+        string baseURL = string("http") + (httpctx->server->useTLS ? "s" : "") + "://" +
+                         httpctx->host + "/" +
+                         (httpctx->linktoken.empty() ? "" : httpctx->linktoken + "/") +
+                         httpctx->nodehandle + "/" + httpctx->nodename + "/";
 
         string dest;
         URLCodec::unescape(&httpctx->destination, &dest);
@@ -40554,7 +40936,8 @@ int MegaHTTPServer::streamNode(MegaHTTPContext *httpctx)
 
 void MegaHTTPServer::sendHeaders(MegaHTTPContext *httpctx, string *headers)
 {
-    LOG_debug << httpctx->getLogName() << "Response headers: " << *headers;
+    LOG_debug << httpctx->getLogName()
+              << "Response headers: " << httpctx->server->redactedTokens(*headers);
     httpctx->streamingBuffer.append(headers->data(), headers->size());
     uv_buf_t resbuf = httpctx->streamingBuffer.nextBuffer();
     httpctx->size += headers->size();
@@ -41422,9 +41805,9 @@ MegaNode *MegaFTPServer::getBaseFolderNode(string path)
     {
         string rest = path.substr(1);
         size_t possep = rest.find('/');
-        handle h = megaApi->base64ToHandle(rest.substr(0,possep).c_str());
-        MegaNode *n = megaApi->getNodeByHandle(h);
-        if (possep != string::npos && possep != (rest.size() - 1) )
+        handle h = megaApi->base64ToHandle(rest.substr(0, possep).c_str());
+        MegaNode* n = megaApi->getNodeByHandle(h);
+        if (possep != string::npos && possep != (rest.size() - 1))
         {
             if (n)
             {
@@ -41458,9 +41841,9 @@ MegaNode *MegaFTPServer::getNodeByFullFtpPath(string path)
     {
         string rest = path.substr(1);
         size_t possep = rest.find('/');
-        handle h = megaApi->base64ToHandle(rest.substr(0,possep).c_str());
-        MegaNode *n = megaApi->getNodeByHandle(h);
-        if (possep != string::npos && possep != (rest.size() - 1) )
+        handle h = megaApi->base64ToHandle(rest.substr(0, possep).c_str());
+        MegaNode* n = megaApi->getNodeByHandle(h);
+        if (possep != string::npos && possep != (rest.size() - 1))
         {
             if (n)
             {
@@ -41513,7 +41896,9 @@ string MegaFTPServer::toAbsoluteFtpPath(MegaFTPContext* ftpctx, string path)
     return path;
 }
 
-MegaNode* MegaFTPServer::getNodeByFtpPath(MegaFTPContext* ftpctx, string path)
+MegaNode* MegaFTPServer::getNodeByFtpPath(MegaFTPContext* ftpctx,
+                                          string path,
+                                          string* authorizingToken)
 {
     path = toAbsoluteFtpPath(ftpctx, path);
 
@@ -41549,12 +41934,40 @@ MegaNode* MegaFTPServer::getNodeByFtpPath(MegaFTPContext* ftpctx, string path)
 
     if (path.size() && path.at(0) == '/')
     {
+        // The per-link token is the leading path segment when the path carries one. Resolve the
+        // rest without it. The token authorizes this lookup only and is not stored in the session.
+        // Storing it would take the session away from the link it is working in, and every later
+        // command relative to that working directory would be refused. Only cd() moves the session
+        // to another link, see ftpctx->linktoken.
+        string candidateToken;
+        string strippedPath;
+        if (splitFtpLinkTokenPath(path, candidateToken, strippedPath))
+        {
+            path = strippedPath;
+        }
+
+        if (path == "/")
+        {
+            // Only the token was supplied, without a node handle. Nothing is served at the virtual
+            // root, and answering with the account root would hand its whole listing to a client
+            // that presented no token and holds no allowed handle. Changing into the token
+            // directory is resolved by cd(), which keeps the session at the virtual root.
+            return NULL;
+        }
+
         MegaNode *baseFolderNode = getBaseFolderNode(path);
         if (!baseFolderNode)
         {
             return NULL;
         }
         if (!isHandleAllowed(baseFolderNode->getHandle()) )
+        {
+            delete baseFolderNode;
+            return NULL;
+        }
+        const string& tokenForAuth = candidateToken.empty() ? ftpctx->linktoken : candidateToken;
+        if (isLocalLinkTokenRequired() &&
+            !isTokenAllowed(tokenForAuth, baseFolderNode->getHandle()))
         {
             delete baseFolderNode;
             return NULL;
@@ -41572,6 +41985,10 @@ MegaNode* MegaFTPServer::getNodeByFtpPath(MegaFTPContext* ftpctx, string path)
             delete toret;
             return NULL;
         }
+        if (toret && authorizingToken)
+        {
+            *authorizingToken = tokenForAuth;
+        }
         return toret;
     }
     else // it should only enter here if path == ""
@@ -41583,27 +42000,41 @@ MegaNode* MegaFTPServer::getNodeByFtpPath(MegaFTPContext* ftpctx, string path)
         }
         MegaNode *toret = ftpctx->megaApi->getNodeByPath(path.c_str(), n);
         delete n;
+        if (toret && authorizingToken)
+        {
+            *authorizingToken = ftpctx->linktoken;
+        }
         return toret;
     }
 }
 
-bool MegaFTPServer::isHandleWithinAllowedSubtree(handle h)
+bool MegaFTPServer::isFtpSessionAuthorizedForHandle(MegaFTPContext* ftpctx, handle h)
 {
-    // Commands that write to the current working directory (STOR, MKD) use
-    // ftpctx->cwd directly, without routing through getNodeByFtpPath, so they
-    // never reach the served subtree check there. PASS and "CWD /" set cwd to
-    // the account root regardless of which handle was served, so a bare name
-    // would otherwise be created at the Cloud Drive root. Authorize the target
-    // only when it or one of its ancestors is a served handle, matching the
-    // per mode semantics of isHandleAllowed and the walk done in cdup
+    return isFtpTokenAuthorizedForHandle(ftpctx->linktoken, h);
+}
+
+bool MegaFTPServer::isFtpTokenAuthorizedForHandle(const string& token, handle h)
+{
+    const bool tokenRequired = isLocalLinkTokenRequired();
+
+    // Walk the ancestors and accept as soon as one of them is both served and covered by the
+    // token. Stopping at the nearest served ancestor would be wrong: nesting two served
+    // folders mints a token per folder, so a session holding the outer folder's token would be
+    // refused everywhere inside the inner one, even though the inner folder sits in a subtree the
+    // session is authorised for.
     auto n = makeUniqueFrom(megaApi->getNodeByHandle(h));
-    bool allowed = false;
-    while (n && !allowed)
+    while (n)
     {
-        allowed = isHandleAllowed(n->getHandle());
+        const handle current = n->getHandle();
+        if (isHandleAllowed(current) && (!tokenRequired || isTokenAllowed(token, current)))
+        {
+            return true;
+        }
+
         n = makeUniqueFrom(megaApi->getNodeByHandle(n->getParentHandle()));
     }
-    return allowed;
+
+    return false;
 }
 
 std::string MegaFTPServer::shortenpath(std::string path)
@@ -41691,6 +42122,11 @@ std::string MegaFTPServer::cdup(handle parentHandle, MegaFTPContext* ftpctx)
             LOG_warn << "Ftp client trying to access not allowed path";
             response = "550 Path not allowed";
         }
+        else if (!isFtpSessionAuthorizedForHandle(ftpctx, newcwd->getHandle()))
+        {
+            LOG_warn << "Ftp client trying to access node with wrong link token";
+            response = "550 Path not allowed";
+        }
         else if (newcwd->isFolder() && newcwd->getHandle() != UNDEF)
         {
             ftpctx->cwd = newcwd->getHandle();
@@ -41731,11 +42167,105 @@ std::string MegaFTPServer::cdup(handle parentHandle, MegaFTPContext* ftpctx)
     return response;
 }
 
+std::string MegaFTPServer::redactedPetition(const std::string& petition, bool atVirtualRoot)
+{
+    string line = petition;
+    while (line.size() && (line.back() == '\r' || line.back() == '\n'))
+    {
+        line.pop_back();
+    }
+
+    const size_t psep = line.find(' ');
+    if (psep == string::npos)
+    {
+        return line;
+    }
+
+    string command = line.substr(0, psep);
+    for (char& c: command)
+    {
+        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    }
+    const string arg = line.substr(psep + 1);
+    const string prefix = line.substr(0, psep + 1);
+
+    if (command == "PASS")
+    {
+        return prefix + LOCAL_LINK_REDACTED;
+    }
+
+    if (arg.size() && arg.at(0) == '/')
+    {
+        return prefix + redactedPath(arg);
+    }
+
+    // Outside the virtual root a relative path starts with an ordinary node name, so only the key
+    // of a node named by its handle further down is hidden.
+    if (!atVirtualRoot || arg.empty())
+    {
+        return prefix + redactedPath(arg);
+    }
+
+    // A CWD at the virtual root names only a handle or the token directory, so a single segment
+    // that is not a handle is hidden whatever its length, because it may be a mistyped token.
+    if (command == "CWD" && arg.find('/') == string::npos &&
+        arg.size() != LOCAL_LINK_HANDLE_B64_LEN)
+    {
+        return prefix + LOCAL_LINK_REDACTED;
+    }
+
+    // Any other command resolves a relative path from "/" here, see toAbsoluteFtpPath(), so its
+    // first segment may be the token. redactedPath() always returns a path that starts with "/".
+    return prefix + redactedPath("/" + arg).substr(1);
+}
+
+std::string MegaFTPServer::loggablePetition(const std::string& petition, bool atVirtualRoot)
+{
+    return redactedTokens(redactedPetition(petition, atVirtualRoot));
+}
+
 std::string MegaFTPServer::cd(string newpath, MegaFTPContext* ftpctx)
 {
     string response;
-    if (newpath == "/")
+
+    // A path carrying only the per-link token, with no node handle yet, addresses the virtual root
+    // just like "/" does. Multi-step clients enter the token directory in one command and give the
+    // handle in the next one, so resolve it here rather than in getNodeByFtpPath, which has no node
+    // to return for it. Staying at the virtual root keeps the account root out of the working
+    // directory, so a listing shows the allowed handles instead of the whole root. Remember the
+    // token, because the commands that follow no longer carry it in their path.
+    string tokenpath = newpath;
+    if (ftpctx->atroot && tokenpath.size() && tokenpath.at(0) != '/')
     {
+        tokenpath = "/" + tokenpath;
+    }
+    string cdtoken;
+    string cdstripped;
+    const bool tokenonly =
+        splitFtpLinkTokenPath(tokenpath, cdtoken, cdstripped) && cdstripped == "/";
+
+    if (newpath == "/" || tokenonly)
+    {
+        // Refuse a token that was never issued at the very command that presents it. Accepting it
+        // here and failing only on the later command that names the handle would leave this step
+        // unauthenticated, and it would report a directory that does not exist as entered.
+        //
+        // The check is deliberately tied to the mode. In TCP_SERVER_ALLOW_ALL token validation is
+        // disabled by definition, so any segment of token length is accepted here and answered
+        // with 250 while the session stays at the virtual root. That is a reply code only: the
+        // first segment at the virtual root is read as a handle or a token and never as a node
+        // name, so no folder is reachable by name there whatever its name is, and nothing is
+        // served that would not be served anyway. Validating the token here regardless of the
+        // mode would instead refuse a link that outlived a server restart, which cleared the
+        // tokens, and keeping those working without a valid token is the whole point of
+        // TCP_SERVER_ALLOW_ALL. The reply is left as it is for that reason.
+        if (tokenonly && isLocalLinkTokenRequired() && !isTokenKnown(cdtoken))
+        {
+            LOG_warn << "Ftp client presented a link token that is not allowed";
+            response = "550 CWD not Found.";
+            return response;
+        }
+
         MegaNode *rootNode = megaApi->getRootNode();
         if (rootNode)
         {
@@ -41743,6 +42273,10 @@ std::string MegaFTPServer::cd(string newpath, MegaFTPContext* ftpctx)
             ftpctx->cwdpath = "/";
             ftpctx->atroot = true;
             ftpctx->athandle = false;
+            if (tokenonly)
+            {
+                ftpctx->linktoken = cdtoken;
+            }
             response = "250 Directory successfully changed";
             delete rootNode;
             return response;
@@ -41751,13 +42285,16 @@ std::string MegaFTPServer::cd(string newpath, MegaFTPContext* ftpctx)
         return response;
     }
 
-    MegaNode *newcwd = getNodeByFtpPath(ftpctx, newpath);
+    string cwdToken;
+    MegaNode* newcwd = getNodeByFtpPath(ftpctx, newpath, &cwdToken);
     if (!newcwd)
     {
         response = "550 CWD not Found.";
         return response;
     }
 
+    // The session works in the link that authorized the new working directory from now on.
+    ftpctx->linktoken = cwdToken;
     ftpctx->cwd = newcwd->getHandle();
     if (newpath.size() && newpath.at(0) == '/')
     {
@@ -41768,15 +42305,28 @@ std::string MegaFTPServer::cd(string newpath, MegaFTPContext* ftpctx)
         ftpctx->cwdpath = (ftpctx->cwdpath == "/"?"":ftpctx->cwdpath) + "/" + newpath;
     }
     ftpctx->cwdpath = shortenpath(ftpctx->cwdpath);
+
+    // The token is a credential, not a location, so it is kept in the session and dropped from the
+    // stored path. That keeps it out of everything derived from the working directory, such as the
+    // reply to PWD and the log lines that echo it. Later accesses under this handle stay authorised
+    // through ftpctx->linktoken.
+    string pathToken;
+    string cwdStripped;
+    if (splitFtpLinkTokenPath(ftpctx->cwdpath, pathToken, cwdStripped))
+    {
+        ftpctx->cwdpath = cwdStripped;
+    }
+
     ftpctx->athandle = false;
     string handlepath = "/";
 
-    char *cshandle = megaApi->handleToBase64(newcwd->getHandle());
+    char* cshandle = megaApi->handleToBase64(newcwd->getHandle());
     string shandle(cshandle);
-    delete []cshandle;
+    delete[] cshandle;
 
     handlepath.append(shandle);
-    if (ftpctx->cwdpath == handlepath || ftpctx->cwdpath == shandle || ftpctx->cwdpath == (handlepath +"/") )
+    if (ftpctx->cwdpath == handlepath || ftpctx->cwdpath == shandle ||
+        ftpctx->cwdpath == (handlepath + "/"))
     {
         ftpctx->cwdpath = handlepath;
         ftpctx->athandle = true;
@@ -41799,6 +42349,9 @@ std::string MegaFTPServer::cd(string newpath, MegaFTPContext* ftpctx)
 void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, const uv_buf_t * buf)
 {
     MegaFTPContext* ftpctx = dynamic_cast<MegaFTPContext *>(tcpctx);
+    // Where the command was received. A CWD moves the session while it runs, and the lines that
+    // log the command after it ran must still read its argument the way it was sent.
+    const bool atVirtualRoot = ftpctx->atroot;
 
     ssize_t parsed = -1; ((void)(parsed));
     string petition;
@@ -41822,7 +42375,8 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
 
         petition = string(buf->base, static_cast<size_t>(nread));
 
-        LOG_verbose << "FTP Server received: " << petition << " at port = " << port;
+        LOG_verbose << "FTP Server received: " << loggablePetition(petition, atVirtualRoot)
+                    << " at port = " << port;
 
         size_t psep = petition.find_first_of(separators);
         size_t psepend = petition.find(crlf);
@@ -41832,7 +42386,8 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
             parsed = -1;
             failed = true;
 
-            LOG_warn << " Failed to parse petition:<" << petition << ">" << " psep=" << psep << " psepend=" << psepend
+            LOG_warn << " Failed to parse petition:<" << loggablePetition(petition, atVirtualRoot)
+                     << ">" << " psep=" << psep << " psepend=" << psepend
                      << " petition.size=" << petition.size() << " tcpctx=" << tcpctx;
         }
         else
@@ -42323,18 +42878,29 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
             }
 
             MegaNode *node = NULL;
+            string nodeToken = ftpctx->linktoken;
             if (ftpctx->arg1.size() && ftpctx->arg1 != "-l" && ftpctx->arg1 != "-a")
             {
-                node = getNodeByFtpPath(ftpctx, ftpctx->arg1);
+                node = getNodeByFtpPath(ftpctx, ftpctx->arg1, &nodeToken);
             }
             else
             {
                 if (ftpctx->atroot)
                 {
                     assert(!ftpctx->ftpDataServer->resultmsj.size());
+                    // The virtual root is reached without a token, so it shows only the handle the
+                    // session token covers. Listing every allowed handle would tell any local
+                    // client which nodes are served, with their sizes and dates.
+                    const bool tokenRequired = isLocalLinkTokenRequired();
                     set<handle> handles = getAllowedHandles();
                     for (std::set<handle>::iterator it = handles.begin(); it != handles.end(); ++it)
                     {
+                        if (!isHandleAllowed(*it) ||
+                            (tokenRequired && !acceptToken(ftpctx->linktoken, *it)))
+                        {
+                            continue;
+                        }
+
                         std::unique_ptr<char[]> nameHandle{megaApi->handleToBase64(*it)};
                         MegaNode *n = megaApi->getNodeByHandle(*it);
                         if (n)
@@ -42353,6 +42919,12 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                 }
                 else if (ftpctx->athandle)
                 {
+                    if (!isFtpSessionAuthorizedForHandle(ftpctx, ftpctx->cwd))
+                    {
+                        response = "550 Not Found";
+                        break;
+                    }
+
                     MegaNode *n = megaApi->getNodeByHandle(ftpctx->cwd);
                     if (n)
                     {
@@ -42378,29 +42950,75 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
             }
             if (node)
             {
-                if (node->isFolder())
+                if (!isFtpTokenAuthorizedForHandle(nodeToken, node->getHandle()))
                 {
-                    MegaNodeList *children = ftpctx->megaApi->getChildren(node, MegaApi::ORDER_NONE);
-                    assert(!ftpctx->ftpDataServer->resultmsj.size());
-
-                    if (ftpctx->command == FTP_CMD_LIST)
+                    delete node;
+                    response = "550 Not Found";
+                }
+                else
+                {
+                    if (node->isFolder())
                     {
-                        ftpctx->ftpDataServer->resultmsj.append(getListingLineFromNode(node,"."));
+                        MegaNodeList* children =
+                            ftpctx->megaApi->getChildren(node, MegaApi::ORDER_NONE);
+                        assert(!ftpctx->ftpDataServer->resultmsj.size());
+
+                        if (ftpctx->command == FTP_CMD_LIST)
+                        {
+                            ftpctx->ftpDataServer->resultmsj.append(
+                                getListingLineFromNode(node, "."));
+                            ftpctx->ftpDataServer->resultmsj.append(crlfout);
+                        }
+
+                        for (int i = 0; i < children->size(); i++)
+                        {
+                            MegaNode* child = children->get(i);
+                            // string childURL = subbaseURL + child->getName();
+                            string toret;
+                            if (ftpctx->command == FTP_CMD_LIST)
+                            {
+                                toret = getListingLineFromNode(child);
+                            }
+                            else // NLST
+                            {
+                                if (auto* name = child->getName())
+                                {
+                                    // NLST names are meant to be reused as command arguments.
+                                    toret = sanitizeFtpResponseText(
+                                        name,
+                                        FtpTextEscaping::ReusableAsArgument);
+                                }
+                                else
+                                {
+                                    LOG_err << "Skipping a node without a name in an FTP listing";
+                                }
+                            }
+
+                            // An empty entry would reach the client as a nameless file.
+                            if (toret.empty())
+                            {
+                                continue;
+                            }
+
+                            toret.append(crlfout);
+                            ftpctx->ftpDataServer->resultmsj.append(toret);
+                        }
+                        delete children;
+
                         ftpctx->ftpDataServer->resultmsj.append(crlfout);
-                    }
 
-                    for (int i = 0; i < children->size(); i++)
+                        response = "150 Here comes the directory listing";
+                    }
+                    else
                     {
-                        MegaNode *child = children->get(i);
-                        //string childURL = subbaseURL + child->getName();
                         string toret;
                         if (ftpctx->command == FTP_CMD_LIST)
                         {
-                            toret = getListingLineFromNode(child);
+                            toret = getListingLineFromNode(node);
                         }
                         else // NLST
                         {
-                            if (auto* name = child->getName())
+                            if (auto* name = node->getName())
                             {
                                 // NLST names are meant to be reused as command arguments.
                                 toret =
@@ -42413,53 +43031,18 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                             }
                         }
 
+                        assert(!ftpctx->ftpDataServer->resultmsj.size());
+
                         // An empty entry would reach the client as a nameless file.
-                        if (toret.empty())
+                        if (toret.size())
                         {
-                            continue;
+                            toret.append(crlfout);
+                            ftpctx->ftpDataServer->resultmsj.append(toret);
                         }
-
-                        toret.append(crlfout);
-                        ftpctx->ftpDataServer->resultmsj.append(toret);
+                        response = "150 Here comes the file listing";
                     }
-                    delete children;
-
-                    ftpctx->ftpDataServer->resultmsj.append(crlfout);
-
-                    response = "150 Here comes the directory listing";
+                    delete node;
                 }
-                else
-                {
-                    string toret;
-                    if (ftpctx->command == FTP_CMD_LIST)
-                    {
-                        toret = getListingLineFromNode(node);
-                    }
-                    else // NLST
-                    {
-                        if (auto* name = node->getName())
-                        {
-                            // NLST names are meant to be reused as command arguments.
-                            toret =
-                                sanitizeFtpResponseText(name, FtpTextEscaping::ReusableAsArgument);
-                        }
-                        else
-                        {
-                            LOG_err << "Skipping a node without a name in an FTP listing";
-                        }
-                    }
-
-                    assert(!ftpctx->ftpDataServer->resultmsj.size());
-
-                    // An empty entry would reach the client as a nameless file.
-                    if (toret.size())
-                    {
-                        toret.append(crlfout);
-                        ftpctx->ftpDataServer->resultmsj.append(toret);
-                    }
-                    response = "150 Here comes the file listing";
-                }
-                delete node;
             }
             else
             {
@@ -42475,7 +43058,8 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                 break;
             }
 
-            MegaNode *node = getNodeByFtpPath(ftpctx, ftpctx->arg1);
+            string nodeToken;
+            MegaNode* node = getNodeByFtpPath(ftpctx, ftpctx->arg1, &nodeToken);
             if (node)
             {
                 if (node->isFile())
@@ -42484,6 +43068,7 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
 
                     MegaNode *oldNodeToDownload = ftpctx->ftpDataServer->nodeToDownload;
                     ftpctx->ftpDataServer->nodeToDownload = node;
+                    ftpctx->ftpDataServer->linkTokenToDownload = nodeToken;
                     delete oldNodeToDownload;
 
                     uv_mutex_unlock(&ftpctx->mutex_nodeToDownload);
@@ -42526,14 +43111,17 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
             ftpctx->ftpDataServer->newNameToUpload = ftpctx->arg1;
             if (seppos == string::npos)
             {
-                if (isHandleWithinAllowedSubtree(ftpctx->cwd))
+                // A bare name uploads into cwd, which never went through getNodeByFtpPath and so
+                // was never token checked. PASS parks every session at the account root, so
+                // without this the session could write there whenever the root is itself served.
+                if (isFtpSessionAuthorizedForHandle(ftpctx, ftpctx->cwd))
                 {
                     ftpctx->ftpDataServer->newParentNodeHandle = ftpctx->cwd;
                 }
                 else
                 {
                     ftpctx->ftpDataServer->newNameToUpload =
-                        ""; // cwd is outside the served subtree
+                        ""; // cwd is not authorized for this session
                 }
             }
             else
@@ -42692,6 +43280,7 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
         case FTP_CMD_MKD:
         {
             MegaNode *newParentNode = NULL;
+            string parentToken = ftpctx->linktoken;
             size_t seppos = ftpctx->arg1.find_last_of("/");
             string newNameFolder = ftpctx->arg1;
             MegaNode *n = getNodeByFtpPath(ftpctx, newNameFolder);
@@ -42715,7 +43304,7 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                         newNameFolder = newNameFolder.substr(seppos + 1);
                     }
                     string newparentpath = ftpctx->arg1.substr(0, seppos);
-                    newParentNode = getNodeByFtpPath(ftpctx, newparentpath);
+                    newParentNode = getNodeByFtpPath(ftpctx, newparentpath, &parentToken);
                     if (!newParentNode)
                     {
                         newNameFolder = ""; //empty
@@ -42726,10 +43315,10 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                 {
                     MegaNode* nodecwd = ftpctx->megaApi->getNodeByHandle(ftpctx->cwd);
                     // newParentNode, when present, was validated by getNodeByFtpPath. The cwd
-                    // fallback bypasses that path, so authorize it against the served subtree.
+                    // fallback bypasses that path, so authorize it for this session here.
                     MegaNode* parentForCreate = newParentNode ? newParentNode : nodecwd;
                     if (parentForCreate &&
-                        isHandleWithinAllowedSubtree(parentForCreate->getHandle()))
+                        isFtpTokenAuthorizedForHandle(parentToken, parentForCreate->getHandle()))
                     {
                         // The reply has to name the path the client can refer to the
                         // new folder by, and it is built once the request completes.
@@ -42850,12 +43439,16 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                 enforceSingleLineResponse(response, crlfout);
             }
 
-            LOG_verbose << " Processed: " << petition << ". command="<< ftpctx->command << ".\n   Responding: " << response << " tpctx=" << ftpctx;
+            LOG_verbose << " Processed: " << loggablePetition(petition, atVirtualRoot)
+                        << ". command=" << ftpctx->command
+                        << ".\n   Responding: " << redactedTokens(response) << " tpctx=" << ftpctx;
             answer(ftpctx,response.c_str(),response.size());
         }
         else
         {
-            LOG_verbose << " Processed: " << petition << ". command="<< ftpctx->command << ".\n   Delaying response. tpctx=" << ftpctx;
+            LOG_verbose << " Processed: " << loggablePetition(petition, atVirtualRoot)
+                        << ". command=" << ftpctx->command
+                        << ".\n   Delaying response. tpctx=" << ftpctx;
         }
 
         // Initiate data transfer for required commands
@@ -42901,7 +43494,8 @@ void MegaFTPServer::processOnAsyncEventClose(MegaTCPContext*)
 
 void MegaTCPServer::answer(MegaTCPContext* tcpctx, const char *rsp, size_t rlen)
 {
-    LOG_verbose << " answering in port " << tcpctx->server->port << " : " << string(rsp,rlen);
+    LOG_verbose << " answering in port " << tcpctx->server->port << " : "
+                << tcpctx->server->redactedTokens(string(rsp, rlen));
 
     uv_buf_t resbuf = uv_buf_init((char *)rsp, static_cast<unsigned>(rlen));
 #ifdef ENABLE_EVT_TLS
@@ -43473,7 +44067,10 @@ void MegaFTPDataServer::processAsyncEvent(MegaTCPContext *tcpctx)
 
             ftpdatactx->transfer = new MegaTransferPrivate(MegaTransfer::TYPE_LOCAL_TCP_DOWNLOAD);
 
-            ftpdatactx->transfer->setPath(fds->controlftpctx->arg1.c_str());
+            ftpdatactx->transfer->setPath(
+                MegaTCPServer::pathForTransferListener(fds->controlftpctx->arg1,
+                                                       linkTokenToDownload)
+                    .c_str());
             if (ftpdatactx->nodename.size())
             {
                 ftpdatactx->transfer->setFileName(ftpdatactx->nodename.c_str());

@@ -8781,10 +8781,11 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * ready to accept connections. The initialization is synchronous.
  *
  * The server will serve files using this URL format:
- * http://[::1]/<NodeHandle>/<NodeName>
+ * http://[::1]/<unique-path>/<NodeName>
  *
- * The node name must be URL encoded and must match with the node handle.
- * You can generate a correct link for a MEGANode using [MEGASdk httpServerGetLocalLink]
+ * The <unique-path> prefix is not specified by the API and may change between SDK versions,
+ * including opaque segments used for security. The node name must be URL encoded. You can
+ * generate a correct link for a MEGANode using [MEGASdk httpServerGetLocalLink].
  *
  * If the node handle belongs to a folder node, a web with the list of files
  * inside the folder is returned.
@@ -8888,7 +8889,8 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * All nodes are forbidden
  *
  * - HTTPServerAllowAll = 0
- * All nodes are allowed to be served
+ * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+ * Nodes can be served without a token from [MEGASdk httpServerGetLocalLink].
  *
  * - HTTPServerAllowCreatedLocalLinks = 1 (default)
  * Only links created with [MEGASdk httpServerGetLocalLink] are allowed to be served
@@ -8904,6 +8906,9 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * The state of this option is preserved even if the HTTP server is restarted, but the
  * the HTTP proxy server only remembers the generated links since the last call to
  * [MEGASdk httpServerStart]
+ *
+ * When the restricted mode is not HTTPServerAllowAll, per-link token validation is also enforced.
+ * Setting HTTPServerAllowAll is the only way to serve nodes without a token.
  *
  * Even if nodes are allowed to be served by this function, restrictions related to
  * other configuration options ([MEGASdk httpServerEnableFileServer],
@@ -8921,7 +8926,8 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * All nodes are forbidden
  *
  * - HTTPServerAllowAll = 0
- * All nodes are allowed to be served
+ * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+ * Nodes can be served without a token from [MEGASdk httpServerGetLocalLink].
  *
  * - HTTPServerAllowCreatedLocalLinks = 1 (default)
  * Only links created with [MEGASdk httpServerGetLocalLink] are allowed to be served
@@ -8946,11 +8952,11 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  *
  * Subtitles support allows to stream some special links that otherwise wouldn't be valid.
  * For example, let's suppose that the server is streaming this video:
- * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.avi
+ * http://127.0.0.1:4443/<unique-path>/MyHolidays.avi
  *
  * Some media players scan HTTP servers looking for subtitle files and request links like these ones:
- * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.txt
- * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.srt
+ * http://127.0.0.1:4443/<unique-path>/MyHolidays.txt
+ * http://127.0.0.1:4443/<unique-path>/MyHolidays.srt
  *
  * Even if a file with that name is in the same folder of the MEGA account, the node wouldn't be served because
  * the node handle wouldn't match.
@@ -9012,6 +9018,12 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
 
 /**
  * @brief Returns a URL to a node in the local HTTP proxy server
+ *
+ * Returns an opaque URL that points to the given node on the local HTTP proxy server, in the
+ * form http://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the local address
+ * configured when the server was started. The <unique-path> prefix is not specified by the API
+ * and may include opaque identifiers required for access control. Use the returned URL as-is.
+ * Do not parse it or build local links manually.
  *
  * The HTTP proxy server must be running before using this function, otherwise
  * it will return nil.

@@ -10259,10 +10259,11 @@ public class MegaApiJava {
      * ready to accept connections. The initialization is synchronous.
      * <p>
      * The server will serve files using this URL format:
-     * http://127.0.0.1/<NodeHandle>/<NodeName>
+     * http://127.0.0.1/<unique-path>/<NodeName>
      * <p>
-     * The node name must be URL encoded and must match with the node handle.
-     * You can generate a correct link for a MegaNode using MegaApi::httpServerGetLocalLink
+     * The <unique-path> prefix is not specified by the API and may change between SDK versions,
+     * including opaque segments used for security. The node name must be URL encoded. You can
+     * generate a correct link for a MegaNode using MegaApi::httpServerGetLocalLink.
      * <p>
      * If the node handle belongs to a folder node, a web with the list of files
      * inside the folder is returned.
@@ -10295,10 +10296,11 @@ public class MegaApiJava {
      * ready to accept connections. The initialization is synchronous.
      * <p>
      * The server will serve files using this URL format:
-     * http://127.0.0.1/<NodeHandle>/<NodeName>
+     * http://127.0.0.1/<unique-path>/<NodeName>
      * <p>
-     * The node name must be URL encoded and must match with the node handle.
-     * You can generate a correct link for a MegaNode using MegaApi::httpServerGetLocalLink
+     * The <unique-path> prefix is not specified by the API and may change between SDK versions,
+     * including opaque segments used for security. The node name must be URL encoded. You can
+     * generate a correct link for a MegaNode using MegaApi::httpServerGetLocalLink.
      * <p>
      * If the node handle belongs to a folder node, a web with the list of files
      * inside the folder is returned.
@@ -10330,10 +10332,11 @@ public class MegaApiJava {
      * ready to accept connections. The initialization is synchronous.
      * <p>
      * The server will serve files using this URL format:
-     * http://127.0.0.1/<NodeHandle>/<NodeName>
+     * http://127.0.0.1/<unique-path>/<NodeName>
      * <p>
-     * The node name must be URL encoded and must match with the node handle.
-     * You can generate a correct link for a MegaNode using MegaApi::httpServerGetLocalLink
+     * The <unique-path> prefix is not specified by the API and may change between SDK versions,
+     * including opaque segments used for security. The node name must be URL encoded. You can
+     * generate a correct link for a MegaNode using MegaApi::httpServerGetLocalLink.
      * <p>
      * If the node handle belongs to a folder node, a web with the list of files
      * inside the folder is returned.
@@ -10453,7 +10456,8 @@ public class MegaApiJava {
      * All nodes are forbidden
      * <p>
      * - HTTP_SERVER_ALLOW_ALL = 0
-     * All nodes are allowed to be served
+     * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+     * Nodes can be served without a token from MegaApi::httpServerGetLocalLink.
      * <p>
      * - HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1 (default)
      * Only links created with MegaApi::httpServerGetLocalLink are allowed to be served
@@ -10469,6 +10473,9 @@ public class MegaApiJava {
      * The state of this option is preserved even if the HTTP server is restarted, but
      * the HTTP proxy server only remembers the generated links since the last call to
      * MegaApi::httpServerStart
+     * <p>
+     * When the restricted mode is not HTTP_SERVER_ALLOW_ALL, per-link token validation is also
+     * enforced. Setting HTTP_SERVER_ALLOW_ALL is the only way to serve nodes without a token.
      * <p>
      * Even if nodes are allowed to be served by this function, restrictions related to
      * other configuration options (MegaApi::httpServerEnableFileServer,
@@ -10488,7 +10495,8 @@ public class MegaApiJava {
      * All nodes are forbidden
      * <p>
      * - HTTP_SERVER_ALLOW_ALL = 0
-     * All nodes are allowed to be served
+     * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+     * Nodes can be served without a token from MegaApi::httpServerGetLocalLink.
      * <p>
      * - HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1
      * Only links created with MegaApi::httpServerGetLocalLink are allowed to be served
@@ -10515,11 +10523,11 @@ public class MegaApiJava {
      * <p>
      * Subtitles support allows to stream some special links that otherwise wouldn't be valid.
      * For example, let's suppose that the server is streaming this video:
-     * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.avi
+     * http://127.0.0.1:4443/<unique-path>/MyHolidays.avi
      * <p>
      * Some media players scan HTTP servers looking for subtitle files and request links like these ones:
-     * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.txt
-     * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.srt
+     * http://127.0.0.1:4443/<unique-path>/MyHolidays.txt
+     * http://127.0.0.1:4443/<unique-path>/MyHolidays.srt
      * <p>
      * Even if a file with that name is in the same folder of the MEGA account, the node wouldn't be served because
      * the node handle wouldn't match.
@@ -10605,6 +10613,12 @@ public class MegaApiJava {
 
     /**
      * Returns a URL to a node in the local HTTP proxy server
+     * <p>
+     * Returns an opaque URL that points to the given node on the local HTTP proxy server, in the
+     * form http://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the local address
+     * configured when the server was started. The <unique-path> prefix is not specified by the API
+     * and may include opaque identifiers required for access control. Use the returned URL as-is.
+     * Do not parse it or build local links manually.
      * <p>
      * The HTTP proxy server must be running before using this function, otherwise
      * it will return NULL.

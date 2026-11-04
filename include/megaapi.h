@@ -23323,10 +23323,12 @@ class MegaApi
          * ready to accept connections. The initialization is synchronous.
          *
          * The server will serve files using this URL format:
-         * http://127.0.0.1/<NodeHandle>/<NodeName>
+         * http://127.0.0.1/<unique-path>/<NodeName>
          *
-         * The node name must be URL encoded and must match with the node handle.
-         * You can generate a correct link for a MegaNode using MegaApi::httpServerGetLocalLink
+         * The <unique-path> prefix is not specified by the API and may change between SDK
+         * versions, including opaque segments used for security. The node name must be URL
+         * encoded. You can generate a correct link for a MegaNode using
+         * MegaApi::httpServerGetLocalLink.
          *
          * If the node handle belongs to a folder node, a web with the list of files
          * inside the folder is returned.
@@ -23458,7 +23460,8 @@ class MegaApi
          * All nodes are forbidden
          *
          * - HTTP_SERVER_ALLOW_ALL = 0
-         * All nodes are allowed to be served
+         * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+         * Nodes can be served without a token from MegaApi::httpServerGetLocalLink.
          *
          * - HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1 (default)
          * Only links created with MegaApi::httpServerGetLocalLink are allowed to be served
@@ -23466,14 +23469,17 @@ class MegaApi
          * - HTTP_SERVER_ALLOW_LAST_LOCAL_LINK = 2
          * Only the last link created with MegaApi::httpServerGetLocalLink is allowed to be served
          *
-         * If a different value from the list above is passed to this function, it won't have any effect and the previous
-         * state of this option will be preserved.
+         * If a different value from the list above is passed to this function, it won't have any
+         * effect and the previous state of this option will be preserved.
          *
          * The default value of this property is MegaApi::HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS
          *
          * The state of this option is preserved even if the HTTP server is restarted, but
          * the HTTP proxy server only remembers the generated links since the last call to
          * MegaApi::httpServerStart
+         *
+         * When the restricted mode is not HTTP_SERVER_ALLOW_ALL, per-link token validation is also
+         * enforced. Setting HTTP_SERVER_ALLOW_ALL is the only way to serve nodes without a token.
          *
          * Even if nodes are allowed to be served by this function, restrictions related to
          * other configuration options (MegaApi::httpServerEnableFileServer,
@@ -23491,7 +23497,8 @@ class MegaApi
          * All nodes are forbidden
          *
          * - HTTP_SERVER_ALLOW_ALL = 0
-         * All nodes are allowed to be served
+         * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+         * Nodes can be served without a token from MegaApi::httpServerGetLocalLink.
          *
          * - HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1
          * Only links created with MegaApi::httpServerGetLocalLink are allowed to be served
@@ -23516,21 +23523,21 @@ class MegaApi
          *
          * Subtitles support allows to stream some special links that otherwise wouldn't be valid.
          * For example, let's suppose that the server is streaming this video:
-         * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.avi
+         * http://127.0.0.1:4443/<unique-path>/MyHolidays.avi
          *
-         * Some media players scan HTTP servers looking for subtitle files and request links like these ones:
-         * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.txt
-         * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.srt
+         * Some media players scan HTTP servers looking for subtitle files and request links like
+         * these ones: http://127.0.0.1:4443/<unique-path>/MyHolidays.txt
+         * http://127.0.0.1:4443/<unique-path>/MyHolidays.srt
          *
-         * Even if a file with that name is in the same folder of the MEGA account, the node wouldn't be served because
-         * the node handle wouldn't match.
+         * Even if a file with that name is in the same folder of the MEGA account, the node
+         * wouldn't be served because the node handle wouldn't match.
          *
-         * When this feature is enabled, the HTTP proxy server will check if there are files with that name
-         * in the same folder as the node corresponding to the handle in the link.
+         * When this feature is enabled, the HTTP proxy server will check if there are files with
+         * that name in the same folder as the node corresponding to the handle in the link.
          *
-         * If a matching file is found, the name is exactly the same as the node with the specified handle
-         * (except the extension), the node with that handle is allowed to be streamed and this feature is enabled
-         * the HTTP proxy server will serve that file.
+         * If a matching file is found, the name is exactly the same as the node with the specified
+         * handle (except the extension), the node with that handle is allowed to be streamed and
+         * this feature is enabled the HTTP proxy server will serve that file.
          *
          * This feature is disabled by default.
          *
@@ -23557,14 +23564,15 @@ class MegaApi
          * - MegaTransfer::getPath - URL requested to the HTTP proxy server
          * - MegaTransfer::getFileName - Name of the requested file (if any, otherwise NULL)
          * - MegaTransfer::getNodeHandle - Handle of the requested file (if any, otherwise NULL)
-         * - MegaTransfer::getTotalBytes - Total bytes of the response (response headers + file, if required)
+         * - MegaTransfer::getTotalBytes - Total bytes of the response (response headers + file, if
+         * required)
          * - MegaTransfer::getStartPos - Start position (for range requests only, otherwise -1)
          * - MegaTransfer::getEndPos - End position (for range requests only, otherwise -1)
          *
          * On the onTransferFinish error, the error code associated to the MegaError can be:
          * - MegaError::API_EINCOMPLETE - If the whole response wasn't sent
-         * (it's normal to get this error code sometimes because media players close connections when they have
-         * the data that they need)
+         * (it's normal to get this error code sometimes because media players close connections
+         * when they have the data that they need)
          *
          * - MegaError::API_EREAD - If the connection with MEGA storage servers failed
          * - MegaError::API_EAGAIN - If the download speed is too slow for streaming
@@ -23585,6 +23593,12 @@ class MegaApi
         /**
          * @brief Returns a URL to a node in the local HTTP proxy server
          *
+         * Returns an opaque URL that points to the given node on the local HTTP proxy server,
+         * in the form http://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the
+         * local address configured when the server was started. The <unique-path> prefix is not
+         * specified by the API and may include opaque identifiers required for access control.
+         * Use the returned URL as-is. Do not parse it or build local links manually.
+         *
          * The HTTP proxy server must be running before using this function, otherwise
          * it will return NULL.
          *
@@ -23597,6 +23611,13 @@ class MegaApi
 
         /**
          * @brief Returns a WEBDAV valid URL to a node in the local HTTP proxy server
+         *
+         * Returns an opaque URL that points to the given node on the local HTTP proxy server,
+         * suitable for WebDAV clients, in the form
+         * http://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the local address
+         * configured when the server was started. The <unique-path> prefix is not specified by the
+         * API and may include opaque identifiers required for access control. Use the returned URL
+         * as-is. Do not parse it or build local links manually.
          *
          * The HTTP proxy server must be running before using this function, otherwise
          * it will return NULL.
@@ -23636,16 +23657,36 @@ class MegaApi
          * @brief Stops serving a node via webdav.
          * The webdav link will no longer be valid.
          *
+         * The WEBDAV link and any other local link of the node share the same URL, so the node is
+         * revoked completely, the same way MegaApi::httpServerRemoveAllowedNode does. Requests for
+         * that node are answered with a 403 error from this point on, whatever the method.
+         *
          * @param handle Handle of the node to stop serving
          */
         void httpServerRemoveWebDavAllowedNode(MegaHandle handle);
 
         /**
-         * @brief Stops serving all nodes served via webdav.
-         * The webdav links will no longer be valid.
+         * @brief Stops serving every node of the local HTTP server
          *
+         * All the local links generated so far stop working, and the tokens they carry are
+         * revoked. This covers both the WEBDAV nodes and the ones served for plain streaming.
          */
         void httpServerRemoveWebDavAllowedNodes();
+
+        /**
+         * @brief Stops serving a node through the local HTTP server
+         *
+         * Any local link previously generated for this node with MegaApi::httpServerGetLocalLink
+         * or MegaApi::httpServerGetLocalWebDavLink stops working, and the token it carries is
+         * revoked. Requests for that node are answered with a 403 error from this point on.
+         * Links generated for other nodes keep working.
+         *
+         * This is the per node counterpart of MegaApi::httpServerRemoveWebDavAllowedNodes, and it
+         * does the same as MegaApi::httpServerRemoveWebDavAllowedNode.
+         *
+         * @param handle Handle of the node to stop serving
+         */
+        void httpServerRemoveAllowedNode(MegaHandle handle);
 
         /**
          * @brief Set the maximum buffer size for the internal buffer and the size of packets
@@ -23756,10 +23797,12 @@ class MegaApi
          * ready to accept connections. The initialization is synchronous.
          *
          * The server will serve files using this URL format:
-         * ftp://127.0.0.1:PORT/<NodeHandle>/<NodeName>
+         * ftp://127.0.0.1:PORT/<unique-path>/<NodeName>
          *
-         * The node name must be URL encoded and must match with the node handle.
-         * You can generate a correct link for a MegaNode using MegaApi::ftpServerGetLocalLink
+         * The <unique-path> prefix is not specified by the API and may change between SDK
+         * versions, including opaque segments used for security. The node name must be URL
+         * encoded. You can generate a correct link for a MegaNode using
+         * MegaApi::ftpServerGetLocalLink.
          *
          * It's important to know that the FTP server has several configuration options
          * that can restrict the nodes that will be served and the connections that will be
@@ -23816,7 +23859,8 @@ class MegaApi
          * All nodes are forbidden
          *
          * - TCP_SERVER_ALLOW_ALL = 0
-         * All nodes are allowed to be served
+         * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+         * Nodes can be served without a token from MegaApi::ftpServerGetLocalLink.
          *
          * - TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1 (default)
          * Only links created with MegaApi::ftpServerGetLocalLink are allowed to be served
@@ -23824,14 +23868,17 @@ class MegaApi
          * - TCP_SERVER_ALLOW_LAST_LOCAL_LINK = 2
          * Only the last link created with MegaApi::ftpServerGetLocalLink is allowed to be served
          *
-         * If a different value from the list above is passed to this function, it won't have any effect and the previous
-         * state of this option will be preserved.
+         * If a different value from the list above is passed to this function, it won't have any
+         * effect and the previous state of this option will be preserved.
          *
          * The default value of this property is MegaApi::FTP_SERVER_ALLOW_CREATED_LOCAL_LINKS
          *
          * The state of this option is preserved even if the FTP server is restarted, but the
          * the FTP server only remembers the generated links since the last call to
          * MegaApi::ftpServerStart
+         *
+         * When the restricted mode is not TCP_SERVER_ALLOW_ALL, per-link token validation is also
+         * enforced. Setting TCP_SERVER_ALLOW_ALL is the only way to serve nodes without a token.
          *
          * @param mode State for the restricted mode of the FTP server
          */
@@ -23845,7 +23892,8 @@ class MegaApi
          * All nodes are forbidden
          *
          * - TCP_SERVER_ALLOW_ALL = 0
-         * All nodes are allowed to be served
+         * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+         * Nodes can be served without a token from MegaApi::ftpServerGetLocalLink.
          *
          * - TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1
          * Only links created with MegaApi::ftpServerGetLocalLink are allowed to be served
@@ -23866,17 +23914,20 @@ class MegaApi
          *
          * This is the valid data that will be provided on callbacks:
          * - MegaTransfer::getType - It will be MegaTransfer::TYPE_LOCAL_TCP_DOWNLOAD
-         * - MegaTransfer::getPath - URL requested to the FTP server
+         * - MegaTransfer::getPath - FTP path requested for the transfer, without the per-link
+         *   token when the request carried one. Use getNodeHandle() and getFileName() to
+         *   identify the node.
          * - MegaTransfer::getFileName - Name of the requested file (if any, otherwise NULL)
          * - MegaTransfer::getNodeHandle - Handle of the requested file (if any, otherwise NULL)
-         * - MegaTransfer::getTotalBytes - Total bytes of the response (response headers + file, if required)
+         * - MegaTransfer::getTotalBytes - Total bytes of the response (response headers + file, if
+         * required)
          * - MegaTransfer::getStartPos - Start position (for range requests only, otherwise -1)
          * - MegaTransfer::getEndPos - End position (for range requests only, otherwise -1)
          *
          * On the onTransferFinish error, the error code associated to the MegaError can be:
          * - MegaError::API_EINCOMPLETE - If the whole response wasn't sent
-         * (it's normal to get this error code sometimes because media players close connections when they have
-         * the data that they need)
+         * (it's normal to get this error code sometimes because media players close connections
+         * when they have the data that they need)
          *
          * - MegaError::API_EREAD - If the connection with MEGA storage servers failed
          * - MegaError::API_EAGAIN - If the download speed is too slow for streaming
@@ -23894,6 +23945,12 @@ class MegaApi
 
         /**
          * @brief Returns a URL to a node in the local FTP server
+         *
+         * Returns an opaque URL that points to the given node on the local FTP server, in the
+         * form ftp://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the local address
+         * configured when the server was started. The <unique-path> prefix is not specified by the
+         * API and may include opaque identifiers required for access control. Use the returned URL
+         * as-is. Do not parse it or build local links manually.
          *
          * The FTP server must be running before using this function, otherwise
          * it will return NULL.

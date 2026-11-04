@@ -5522,6 +5522,7 @@ public:
         MegaNodeList *httpServerGetWebDavAllowedNodes();
         void httpServerRemoveWebDavAllowedNode(MegaHandle handle);
         void httpServerRemoveWebDavAllowedNodes();
+        void httpServerRemoveAllowedNode(MegaHandle handle);
         void httpServerSetMaxBufferSize(int bufferSize);
         int httpServerGetMaxBufferSize();
         void httpServerSetMaxOutputSize(int outputSize);
@@ -5892,6 +5893,15 @@ public:
         int ftpServerRestrictedMode;
         set<MegaTransferListener *> ftpServerListeners;
 #endif
+
+        // Drops every local link authorisation held by the servers above, so that a link handed out
+        // for the previous account cannot be replayed against the next one. Called from
+        // logout_result(), and also from the few places that end the session without a logout
+        // result to follow, where a login or an account request takes over instead.
+        //
+        // Declared outside the HAVE_LIBUV block, and doing nothing when the servers are not
+        // compiled in, because the places that call it are not themselves conditional.
+        void clearLocalServerAllowedHandles();
 
         map<int, MegaScheduledCopyController *> backupsMap;
 
@@ -6594,7 +6604,6 @@ protected:
 
     uv_loop_t uv_loop;
 
-    set<handle> allowedHandles;
     handle lastHandle;
     TcpContextPool connections;
     std::map<MegaTCPContext*, MegaTCPContextPtr> closingConnections;
@@ -6607,7 +6616,7 @@ protected:
     uv_tcp_t server;
     int maxBufferSize;
     int maxOutputSize;
-    int restrictedMode;
+    std::atomic<int> restrictedMode;
     bool localOnly;
     std::atomic_bool started;
     int port;
@@ -6765,6 +6774,78 @@ protected:
      */
     virtual void processOnExitHandleClose(MegaTCPServer* tcpServer);
 
+    // Local link URL path layout (/<token>/<handle>[!key...]/<name>). See getLink() and
+    // MegaHTTPServer::onUrlReceived().
+    // Size of a per-link token before base64.
+    static constexpr size_t LOCAL_LINK_TOKEN_BYTES = 16;
+    // Length of the base64-encoded node handle that prefixes the path: MegaClient::NODEHANDLE
+    // bytes, unpadded.
+    static constexpr size_t LOCAL_LINK_HANDLE_B64_LEN =
+        static_cast<size_t>((MegaClient::NODEHANDLE * 8 + 5) / 6);
+    // Base64-encoded per-link token in local link paths (LOCAL_LINK_TOKEN_BYTES, unpadded).
+    static constexpr size_t LOCAL_LINK_TOKEN_B64_LEN = (LOCAL_LINK_TOKEN_BYTES * 4 + 2) / 3;
+    // Base64-encoded AES file key in public/foreign local link paths (FILENODEKEYLENGTH bytes, no
+    // padding).
+    static constexpr size_t LOCAL_LINK_FILE_KEY_B64_LEN =
+        static_cast<size_t>((FILENODEKEYLENGTH * 8 + 5) / 6);
+    // '!' separator plus the base64 file key segment: !<43-char-key>.
+    static constexpr size_t LOCAL_LINK_FILE_KEY_SUFFIX_LEN = 1 + LOCAL_LINK_FILE_KEY_B64_LEN;
+    // Length of the base64 foreign-link auth after !p or !c in local link paths. The private auth
+    // after !f has no fixed length, it only must not be empty.
+    static constexpr size_t LOCAL_LINK_FOREIGN_AUTH_B64_LEN = 8;
+
+    std::map<std::string, handle> allowedTokens;
+    std::multimap<handle, std::string> tokensByHandle;
+    std::string generateLocalLinkToken();
+    void registerLocalLinkToken(const std::string& token, handle h);
+    void unregisterLocalLinkTokens(handle h);
+    // Returns a live token for the handle, minting and registering one only when none exists yet.
+    // Assumes no concurrent access to the token maps from other threads yet.
+    std::string getOrCreateLocalLinkToken(handle h);
+    // What the first segment of a local link path is. Both splitters below classify it the same
+    // way and differ only in what they accept afterwards.
+    //
+    // Classification is by segment length alone, so a node name as long as a handle or a token
+    // lands in the matching case and is indistinguishable here. Whether a segment really is a
+    // token is a question about what the server issued, not about the shape of the string, so a
+    // caller that needs certainty confirms it: splitLocalLinkPathPrefix() requires the handle to
+    // follow, which an HTTP URL always carries; cd() and getNodeByFtpPath() check the token
+    // against the ones issued; pathForTransferListener() compares against the token that
+    // authorized the download. FTP cannot use the structural check, because a client may enter the
+    // token directory in a command of its own, before any handle is named.
+    enum class LocalLinkPathPrefix
+    {
+        // A base64 node handle, on its own or carrying the !<key>... suffix of a public or foreign
+        // node.
+        Handle,
+        // The per-link token, which is always followed by the handle in a minted link. A node name
+        // of the same length is classified here too, see above.
+        Token,
+        // Neither: a node name of some other length, or a malformed prefix.
+        Other,
+    };
+    // Classifies the first segment of a path given without its leading '/'.
+    static LocalLinkPathPrefix classifyLocalLinkPathPrefix(const std::string& pathAfterSlash);
+    // Splits an optional leading per-link token from an HTTP path with the leading '/' removed.
+    // Accepts both /<token>/<handle>... and, for links minted before the token existed or served
+    // in HTTP_SERVER_ALLOW_ALL mode, a bare /<handle>... path. outToken is empty in the latter
+    // case. Returns false when the path does not start with a handle, with or without a token.
+    static bool splitLocalLinkPathPrefix(const std::string& pathAfterSlash,
+                                         std::string& outToken,
+                                         std::string& outRest);
+    // Splits a leading per-link token from an absolute FTP path. outStripped is the path without
+    // the token, or "/" when the path carried only the token. Returns true when a token was found.
+    // Unlike splitLocalLinkPathPrefix() this accepts a token that is not yet followed by a handle,
+    // because FTP clients may change into the token directory before the handle.
+    static bool splitFtpLinkTokenPath(const std::string& absolutePath,
+                                      std::string& outToken,
+                                      std::string& outStripped);
+    // Replaces every secret of a path with LOCAL_LINK_REDACTED so the path can be logged: the
+    // per-link token when the path carries one, and the key and foreign auth fields that a
+    // public/foreign node carries after its handle. The handle and the node name are kept, neither
+    // of them is a secret.
+    static std::string redactedPath(const std::string& path);
+
 public:
     const bool useIPv6;
     const bool useTLS;
@@ -6786,16 +6867,34 @@ public:
     void setRestrictedMode(int mode);
     int getRestrictedMode();
     bool isHandleAllowed(handle h);
-    void clearAllowedHandles();
+    // Virtual because MegaHTTPServer extends both to also drop the WebDAV permissions. A call
+    // through a MegaTCPServer* must reach that, or the WebDAV set would silently survive.
+    virtual void clearAllowedHandles();
     char* getLink(MegaNode *node, std::string protocol = "http");
     bool isCurrentThread() {
         return thread->isCurrentThread();
     }
 
     set<handle> getAllowedHandles();
-    void removeAllowedHandle(MegaHandle handle);
+    virtual void removeAllowedHandle(MegaHandle handle);
+    bool isLocalLinkTokenRequired() const;
+    bool isTokenAllowed(const std::string& token, handle h) const;
+    // Returns whether the token was issued, without tying it to a node. Used where the path carries
+    // the token but not the handle yet.
+    bool isTokenKnown(const std::string& token) const;
+    // Strips the per-link token from a path before it is handed to an FTP transfer listener through
+    // MegaTransfer::getPath(), so transfer callbacks never carry the credential. The token is
+    // recognised by comparing against the one the session validated, because a node name of the
+    // same length is otherwise indistinguishable from it.
+    static std::string pathForTransferListener(const std::string& path,
+                                               const std::string& sessionToken);
 
     void readData(MegaTCPContext* tcpctx);
+
+    // Replaces every token this server issued with LOCAL_LINK_REDACTED, wherever it appears in the
+    // text, so a reply or a response that repeats a request can be logged. A node name of the same
+    // length stays readable, because only issued tokens are replaced.
+    std::string redactedTokens(const std::string& text);
 };
 
 // Public nodes are cached by (handle, link key): a request presenting a different key
@@ -6914,6 +7013,7 @@ public:
     m_off_t rangeWritten;
     MegaNode* node;
     std::string path;
+    std::string linktoken;
     std::string nodehandle;
     std::string nodekey;
     std::string nodename;
@@ -6972,14 +7072,15 @@ protected:
     PublicNodeCache publicNodes;
 
     //virtual methods:
-    virtual void processReceivedData(MegaTCPContext* tcpctx, ssize_t nread, const uv_buf_t* buf);
-    virtual void processAsyncEvent(MegaTCPContext* tcpctx);
-    virtual MegaTCPContextPtr initializeContext(uv_stream_t* server_handle);
-    virtual void processWriteFinished(MegaTCPContext* tcpctx, int status);
-    virtual void processOnAsyncEventClose(MegaTCPContext* tcpctx);
-    virtual bool respondNewConnection(MegaTCPContext* tcpctx);
-    virtual void processOnExitHandleClose(MegaTCPServer* tcpServer);
-
+    virtual void processReceivedData(MegaTCPContext* tcpctx,
+                                     ssize_t nread,
+                                     const uv_buf_t* buf) override;
+    virtual void processAsyncEvent(MegaTCPContext* tcpctx) override;
+    virtual MegaTCPContextPtr initializeContext(uv_stream_t* server_handle) override;
+    virtual void processWriteFinished(MegaTCPContext* tcpctx, int status) override;
+    virtual void processOnAsyncEventClose(MegaTCPContext* tcpctx) override;
+    virtual bool respondNewConnection(MegaTCPContext* tcpctx) override;
+    virtual void processOnExitHandleClose(MegaTCPServer* tcpServer) override;
 
     // HTTP parser callback
     static int onMessageBegin(http_parser* parser);
@@ -7016,10 +7117,13 @@ public:
     virtual ~MegaHTTPServer();
     char *getWebDavLink(MegaNode *node);
 
-    void clearAllowedHandles();
+    void clearAllowedHandles() override;
+    // Revokes every authorisation held for the node, so that any local link previously generated
+    // for it stops working. Extends the base class method to also drop the WebDAV permission, the
+    // same way clearAllowedHandles() does for every node at once.
+    void removeAllowedHandle(MegaHandle handle) override;
     bool isHandleWebDavAllowed(handle h);
     set<handle> getAllowedWebDavHandles();
-    void removeAllowedWebDavHandle(MegaHandle handle);
     void enableFileServer(bool enable);
     void enableFolderServer(bool enable);
     bool isFileServerEnabled();
@@ -7067,6 +7171,14 @@ public:
     MegaHandle parentcwd;
 
     std::string cwdpath;
+
+    // Per-link token of the working directory. A client may change into the token directory in a
+    // separate step from the node handle, so the token is remembered here and validated against the
+    // resolved handle on every access that does not carry a token of its own. Only a change of
+    // working directory replaces it. A command whose path carries another token is authorized by
+    // that token for that command only, so one connection can use several links without losing
+    // the one it is working in. See MegaFTPServer::cd() and MegaFTPServer::getNodeByFtpPath().
+    std::string linktoken;
 
     MegaFTPContext();
     ~MegaFTPContext();
@@ -7147,7 +7259,8 @@ protected:
 
     MegaNode* getBaseFolderNode(std::string path);
     MegaNode* getNodeByFullFtpPath(std::string path);
-    bool isHandleWithinAllowedSubtree(handle h);
+    bool isFtpSessionAuthorizedForHandle(MegaFTPContext* ftpctx, handle h);
+    bool isFtpTokenAuthorizedForHandle(const std::string& token, handle h);
     void getPermissionsString(int permissions, char* permsString);
 
     // virtual methods:
@@ -7178,10 +7291,23 @@ public:
 
     static void returnFtpCodeAsyncBasedOnRequestError(MegaFTPContext* ftpctx, MegaError *e);
     static void returnFtpCodeAsync(MegaFTPContext* ftpctx, int errorCode, std::string errorMessage = string());
-    MegaNode * getNodeByFtpPath(MegaFTPContext* ftpctx, std::string path);
+    // Resolves a path a command carried and authorizes it. A token the path carries authorizes
+    // this lookup only, and the session token covers a path without one. authorizingToken, when
+    // given, receives the token that was used, for a later check of the same node.
+    MegaNode* getNodeByFtpPath(MegaFTPContext* ftpctx,
+                               std::string path,
+                               std::string* authorizingToken = nullptr);
     std::string cdup(handle parentHandle, MegaFTPContext* ftpctx);
     std::string cd(string newpath, MegaFTPContext* ftpctx);
     std::string shortenpath(std::string path);
+    // Builds a loggable form of a raw command line. The argument may hold a secret: PASS carries a
+    // password, and any path may start with the per-link token, which a client sitting at the
+    // virtual root names without a leading slash. Only the argument is touched, so the command and
+    // everything else stay readable in the log.
+    static std::string redactedPetition(const std::string& petition, bool atVirtualRoot);
+    // redactedPetition() finds the token only where a path may start with it. This also replaces
+    // every token the server issued, wherever the command line carries it.
+    std::string loggablePetition(const std::string& petition, bool atVirtualRoot);
 };
 
 class MegaFTPDataContext;
@@ -7206,6 +7332,9 @@ public:
 
     std::string resultmsj;
     MegaNode *nodeToDownload;
+    // Token that authorized nodeToDownload, so the path reported to transfer listeners drops it.
+    // Guarded by mutex_nodeToDownload of the control context, like nodeToDownload.
+    std::string linkTokenToDownload;
     std::string remotePathToUpload;
     std::string newNameToUpload;
     MegaHandle newParentNodeHandle;

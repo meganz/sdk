@@ -5304,6 +5304,11 @@ void MegaApi::httpServerRemoveWebDavAllowedNodes()
     pImpl->httpServerRemoveWebDavAllowedNodes();
 }
 
+void MegaApi::httpServerRemoveAllowedNode(MegaHandle handle)
+{
+    pImpl->httpServerRemoveAllowedNode(handle);
+}
+
 void MegaApi::httpServerSetMaxBufferSize(int bufferSize)
 {
     pImpl->httpServerSetMaxBufferSize(bufferSize);
