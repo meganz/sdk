@@ -1,0 +1,66 @@
+--- a/Source/FreeImage/PluginRAS.cpp
++++ b/Source/FreeImage/PluginRAS.cpp
+@@ -295,6 +295,13 @@
+ 
+ 		// set up the colormap if needed
+ 
++		// A colormap that is not used is skipped with seek_proc(), which
++		// takes a long. On some platforms a long is 32-bit, so the length
++		// must not be above INT_MAX.
++		if (header.maplength > INT_MAX) {
++			throw FI_MSG_ERROR_PARSING;
++		}
++
+ 		switch(header.maptype) {
+ 			case RMT_NONE :
+ 			{				
+@@ -319,6 +326,15 @@
+ 			{
+ 				BYTE *r, *g, *b;
+ 
++				RGBQUAD *pal = FreeImage_GetPalette(dib);
++
++				// A 24-bit or 32-bit dib has no palette, so there is nothing
++				// to fill and the colormap is skipped.
++				if (pal == NULL) {
++					io->seek_proc(handle, header.maplength, SEEK_CUR);
++					break;
++				}
++
+ 				// Read SUN raster colormap
+ 
+ 				int numcolors = 1 << header.depth;
+@@ -330,11 +346,12 @@
+ 				}
+ 
+ 				r = (BYTE*)malloc(3 * numcolors * sizeof(BYTE));
++				if (r == NULL) {
++					throw FI_MSG_ERROR_MEMORY;
++				}
+ 				g = r + numcolors;
+ 				b = g + numcolors;
+ 
+-				RGBQUAD *pal = FreeImage_GetPalette(dib);
+-
+ 				io->read_proc(r, 3 * numcolors, 1, handle);
+ 
+ 				for (int i = 0; i < numcolors; i++) {
+@@ -349,15 +366,10 @@
+ 
+ 			case RMT_RAW:
+ 			{
+-				BYTE *colormap;
+-
+-				// Read (skip) SUN raster colormap.
+-
+-				colormap = (BYTE *)malloc(header.maplength * sizeof(BYTE));
+-
+-				io->read_proc(colormap, header.maplength, 1, handle);
++				// Skip SUN raster colormap. The length comes from the file
++				// and may be up to 4GB, so do not read it into memory.
+ 
+-				free(colormap);
++				io->seek_proc(handle, header.maplength, SEEK_CUR);
+ 				break;
+ 			}
+ 		}

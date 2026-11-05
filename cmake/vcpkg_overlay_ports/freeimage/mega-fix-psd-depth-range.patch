@@ -1,0 +1,17 @@
+--- a/Source/FreeImage/PSDParser.cpp
++++ b/Source/FreeImage/PSDParser.cpp
+@@ -351,6 +351,14 @@ bool psdHeaderInfo::Read(FreeImageIO *io, fi_handle handle) {
+ 			if (height < 1 || height > maxSize || width < 1 || width > maxSize) {
+ 				return false;
+ 			}
++			// ReadImageData() copies each row with depth / 8 bytes per sample.
++			// FreeImage_AllocateHeader() turns a depth that it does not know,
++			// such as 64, into an 8-bit dib, so the copy writes past the end
++			// of the dib. PSD and PSB allow only 1, 8, 16 and 32 bits per
++			// channel, so reject any other depth.
++			if (_BitsPerChannel != 1 && _BitsPerChannel != 8 && _BitsPerChannel != 16 && _BitsPerChannel != 32) {
++				return false;
++			}
+ 
+ 			return true;
+ 		}

@@ -30,6 +30,27 @@ vcpkg_from_sourceforge(
         mega-fix-xbm-infinite-loop.patch
         mega-fix-xbm-size-overflow.patch
         mega-fix-exif-short-buffer.patch
+        mega-fix-ras-16bit-pixel-counter.patch
+        mega-fix-ras-signed-dimensions.patch
+        mega-fix-ras-colormap.patch
+        mega-fix-ras-row-buffer.patch
+        mega-fix-ras-full-colormap.patch
+        mega-fix-ras-scanline-offset.patch
+        mega-fix-ras-rle-state.patch
+        mega-fix-ras-32bit-row-padding.patch
+        mega-fix-iff-pbm-rle-row-overflow.patch
+        mega-fix-iff-pbm-rle-eof-loop.patch
+        mega-fix-iff-ilbm-uninitialized-row.patch
+        mega-fix-iff-ilbm-scanline-offset.patch
+        mega-fix-psd-channel-count-range.patch
+        mega-fix-psd-rle-row-bounds.patch
+        mega-fix-psd-header-size-range.patch
+        mega-fix-psd-uninitialized-line.patch
+        mega-fix-psd-depth-range.patch
+        mega-fix-pict-row-overflow.patch
+        mega-fix-pict-color-table-overflow.patch
+        mega-fix-pict-uninitialized-palette.patch
+        mega-fix-pict-opcode-loop.patch
         # Top CVSS CVEs
         mega-CVE-2024-31570.patch
         mega-CVE-2025-70968.patch

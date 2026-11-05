@@ -1,0 +1,23 @@
+--- a/Source/FreeImage/PluginIFF.cpp
++++ b/Source/FreeImage/PluginIFF.cpp
+@@ -309,11 +309,17 @@
+ 							// use RLE compression
+ 
+ 							DWORD number_of_bytes_written = 0;
+-							BYTE rle_count;
+-							BYTE byte;
++							BYTE rle_count = 0;
++							BYTE byte = 0;
+ 
+ 							while (number_of_bytes_written < line) {
+-								io->read_proc(&rle_count, 1, 1, handle);
++								// The BODY may end inside a row. Without this
++								// check rle_count keeps its last value, and a
++								// last value of 128 writes nothing, so the
++								// loop never ends.
++								if (io->read_proc(&rle_count, 1, 1, handle) != 1) {
++									break;
++								}
+ 
+ 								// A run may ask for more bytes than the row still
+ 								// holds. The inner loops must stop at the row end

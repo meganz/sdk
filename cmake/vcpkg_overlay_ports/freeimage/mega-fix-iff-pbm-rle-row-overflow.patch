@@ -1,0 +1,24 @@
+--- a/Source/FreeImage/PluginIFF.cpp
++++ b/Source/FreeImage/PluginIFF.cpp
+@@ -315,8 +315,11 @@
+ 							while (number_of_bytes_written < line) {
+ 								io->read_proc(&rle_count, 1, 1, handle);
+ 
++								// A run may ask for more bytes than the row still
++								// holds. The inner loops must stop at the row end
++								// too, or they write past the scanline.
+ 								if (rle_count < 128) {
+-									for (int k = 0; k < rle_count + 1; k++) {
++									for (int k = 0; k < rle_count + 1 && number_of_bytes_written < line; k++) {
+ 										io->read_proc(&byte, 1, 1, handle);
+ 
+ 										bits[number_of_bytes_written++] += byte;
+@@ -324,7 +327,7 @@
+ 								} else if (rle_count > 128) {
+ 									io->read_proc(&byte, 1, 1, handle);
+ 
+-									for (int k = 0; k < 257 - rle_count; k++) {
++									for (int k = 0; k < 257 - rle_count && number_of_bytes_written < line; k++) {
+ 										bits[number_of_bytes_written++] += byte;
+ 									}
+ 								}

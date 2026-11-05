@@ -1,0 +1,38 @@
+--- a/Source/FreeImage/PluginPICT.cpp
++++ b/Source/FreeImage/PluginPICT.cpp
+@@ -369,6 +369,8 @@
+ 
+ /**
+ Reads a mac color table into a bitmap palette.
++pPal must hold 256 entries. The file may declare up to 65535 colors, so
++colors above 255 are read but not stored, and pNumColors is at most 256.
+ */
+ static void 
+ ReadColorTable( FreeImageIO *io, fi_handle handle, WORD* pNumColors, RGBQUAD* pPal ) {
+@@ -380,7 +382,7 @@
+ 	ctSeed = Read32( io, handle );
+ 	ctFlags = Read16( io, handle );
+ 	WORD numColors = Read16( io, handle )+1;
+-	*pNumColors = numColors;
++	*pNumColors = MIN(numColors, (WORD)256);
+ 	
+ 	for (i = 0; i < numColors; i++) {
+ 		val = Read16( io, handle );
+@@ -394,9 +396,14 @@
+ 			throw "pixel value greater than color table size.";
+ 		}
+ 		// Mac colour tables contain 16-bit values for R, G, and B...
+-		pPal[val].rgbRed = ((BYTE) (((WORD) (Read16( io, handle )) >> 8) & 0xFF));
+-		pPal[val].rgbGreen = ((BYTE) (((WORD) (Read16( io, handle )) >> 8) & 0xFF));
+-		pPal[val].rgbBlue = ((BYTE) (((WORD) (Read16( io, handle )) >> 8) & 0xFF));
++		const BYTE red = ((BYTE) (((WORD) (Read16( io, handle )) >> 8) & 0xFF));
++		const BYTE green = ((BYTE) (((WORD) (Read16( io, handle )) >> 8) & 0xFF));
++		const BYTE blue = ((BYTE) (((WORD) (Read16( io, handle )) >> 8) & 0xFF));
++		if (val < 256) {
++			pPal[val].rgbRed = red;
++			pPal[val].rgbGreen = green;
++			pPal[val].rgbBlue = blue;
++		}
+ 	}
+ }
+ 
