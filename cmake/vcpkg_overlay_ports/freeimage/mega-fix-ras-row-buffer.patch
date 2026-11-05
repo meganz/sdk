@@ -1,0 +1,30 @@
+--- a/Source/FreeImage/PluginRAS.cpp
++++ b/Source/FreeImage/PluginRAS.cpp
+@@ -417,7 +417,12 @@
+ 			{
+ 				BYTE *buf, *bp;
+ 
+-				buf = (BYTE*)malloc(header.width * 3);
++				// A short file leaves the buffer unfilled. calloc() makes sure that
++				// old heap memory does not end up in the image.
++				buf = (BYTE*)calloc(header.width * 3, 1);
++				if (buf == NULL) {
++					throw FI_MSG_ERROR_MEMORY;
++				}
+ 
+ 				for (y = 0; y < header.height; y++) {
+ 					bits = FreeImage_GetBits(dib) + (header.height - 1 - y) * pitch;
+@@ -457,7 +462,12 @@
+ 			{
+ 				BYTE *buf, *bp;
+ 
+-				buf = (BYTE*)malloc(header.width * 4);
++				// A short file leaves the buffer unfilled. calloc() makes sure that
++				// old heap memory does not end up in the image.
++				buf = (BYTE*)calloc(header.width * 4, 1);
++				if (buf == NULL) {
++					throw FI_MSG_ERROR_MEMORY;
++				}
+ 
+ 				for (y = 0; y < header.height; y++) {
+ 					bits = FreeImage_GetBits(dib) + (header.height - 1 - y) * pitch;

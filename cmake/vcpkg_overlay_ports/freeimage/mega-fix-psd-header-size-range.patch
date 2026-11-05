@@ -1,0 +1,19 @@
+--- a/Source/FreeImage/PSDParser.cpp
++++ b/Source/FreeImage/PSDParser.cpp
+@@ -340,7 +340,15 @@
+ 			_Width = psdGetValue( header.Columns, sizeof(header.Columns) );
+ 			_BitsPerChannel = (short)psdGetValue( header.Depth, sizeof(header.Depth) );
+ 			_ColourMode = (short)psdGetValue( header.Mode, sizeof(header.Mode) );
+-			if (_Version == 1 && (_Width > 30000 || _Height > 30000)) {
++			// The height and width are unsigned 32-bit fields, but they are
++			// stored as int, so 0xFFFFFFFF is -1 and passes a "greater than"
++			// check. PSD allows 1 to 30000 pixels and PSB allows 1 to 300000.
++			// A larger PSB height also lets the channel count times the
++			// height wrap around in the RLE row table.
++			const DWORD maxSize = (_Version == 1) ? 30000 : 300000;
++			const DWORD height = (DWORD)_Height;
++			const DWORD width = (DWORD)_Width;
++			if (height < 1 || height > maxSize || width < 1 || width > maxSize) {
+ 				return false;
+ 			}
+ 

@@ -1,0 +1,38 @@
+diff --git a/Source/FreeImage/PluginRAS.cpp b/Source/FreeImage/PluginRAS.cpp
+--- a/Source/FreeImage/PluginRAS.cpp
++++ b/Source/FreeImage/PluginRAS.cpp
+@@ -193,15 +193,19 @@ SupportsNoPixels() {
+ static FIBITMAP * DLL_CALLCONV
+ Load(FreeImageIO *io, fi_handle handle, int page, int flags, void *data) {
+ 	SUNHEADER header;	// Sun file header
+-	WORD linelength;	// Length of raster line in bytes
+-	WORD fill;			// Number of fill bytes per raster line
++	DWORD linelength;	// Length of raster line in bytes
++	DWORD fill;			// Number of fill bytes per raster line
+ 	BOOL rle;			// TRUE if RLE file
+ 	BOOL isRGB;			// TRUE if file type is RT_FORMAT_RGB
+ 	BYTE fillchar;
+ 
+ 	FIBITMAP *dib = NULL;
+ 	BYTE *bits;			// Pointer to dib data
+-	WORD x, y;
++	// The header keeps width and height as 32-bit values, so the line
++	// length and the pixel counters must be 32-bit too. A 16-bit counter
++	// never reaches a width above 65535, so the row loop below never ends
++	// and writes past the dib.
++	unsigned x, y;
+ 
+ 	if(!handle) {
+ 		return NULL;
+@@ -358,9 +362,9 @@ Load(FreeImageIO *io, fi_handle handle, int page, int flags, void *data) {
+ 		// Each row is multiple of 16 bits (2 bytes).
+ 
+ 		if (header.depth == 1) {
+-			linelength = (WORD)((header.width / 8) + (header.width % 8 ? 1 : 0));
++			linelength = (header.width / 8) + (header.width % 8 ? 1 : 0);
+ 		} else {
+-			linelength = (WORD)header.width;
++			linelength = header.width;
+ 		}
+ 
+ 		fill = (linelength % 2) ? 1 : 0;

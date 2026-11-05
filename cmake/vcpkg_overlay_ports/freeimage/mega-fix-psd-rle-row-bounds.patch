@@ -1,0 +1,56 @@
+diff --git a/Source/FreeImage/PSDParser.cpp b/Source/FreeImage/PSDParser.cpp
+--- a/Source/FreeImage/PSDParser.cpp
++++ b/Source/FreeImage/PSDParser.cpp
+@@ -1346,7 +1346,12 @@ void psdParser::ReadImageLine(BYTE* dst, const BYTE* src, unsigned lineSize, uns
+ }
+ 
+ void psdParser::UnpackRLE(BYTE* line, const BYTE* rle_line, BYTE* line_end, unsigned srcSize) {
+-	while (srcSize > 0) {
++	// srcSize is unsigned, so a packet must not use more bytes than the
++	// compressed row still has. Otherwise srcSize wraps far below zero and
++	// the loop reads past rle_line. The row pointer moves only by the bytes
++	// really written. Otherwise it passes line_end and the next copy gets a
++	// negative size.
++	while (srcSize > 0 && line < line_end) {
+ 
+ 		int len = *rle_line++;
+ 		srcSize--;
+@@ -1358,24 +1363,34 @@ void psdParser::UnpackRLE(BYTE* line, const BYTE* rle_line, BYTE* line_end, unsi
+ 
+ 			// (len + 1) bytes of data are copied
+ 			++len;
++			if ((unsigned)len > srcSize) {
++				len = (int)srcSize;
++			}
+ 
+ 			// assert we don't write beyound eol
+-			memcpy(line, rle_line, line + len > line_end ? line_end - line : len);
+-			line += len;
++			const int written = MIN(len, (int)(line_end - line));
++			memcpy(line, rle_line, written);
++			line += written;
+ 			rle_line += len;
+ 			srcSize -= len;
+ 		}
+ 		else if ( len > 128 ) { //< MSB is set
+ 			// RLE compressed packet
+ 
++			// The repeated byte must still be inside the compressed row.
++			if (srcSize == 0) {
++				break;
++			}
++
+ 			// One byte of data is repeated (–len + 1) times
+ 
+ 			len ^= 0xFF; // same as (-len + 1) & 0xFF
+ 			len += 2;    //
+ 
+ 			// assert we don't write beyound eol
+-			memset(line, *rle_line++, line + len > line_end ? line_end - line : len);
+-			line += len;
++			const int written = MIN(len, (int)(line_end - line));
++			memset(line, *rle_line++, written);
++			line += written;
+ 			srcSize--;
+ 		}
+ 		else if ( 128 == len ) {

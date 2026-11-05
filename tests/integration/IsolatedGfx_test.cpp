@@ -4,6 +4,7 @@
 #include "sdk_test_utils.h"
 #include "SdkTest_test.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -143,8 +144,11 @@ TEST_F(SdkTestIsolatedGfx, GfxProcessesImagesSuccessfully)
     //  [PF]  3. CVE-2020-24292 ICO LoadStandardIcon overflow. ASAN aborts on the sample so a file is added.
     //  [PF]  4. CVE-2020-24293 PSD psdThumbnail overflow. Reachable through a TIFF that embeds a Photoshop
     //           thumbnail. Patched and the SNC-2462 TIFF above is the sample that guards it.
-    //  [  ]  5. CVE-2020-24295 PSD ReadImageLine overflow. Skipped, it lives in the PSD body decode that only
-    //           psdParser::Load reaches, and gfxworker never opens a standalone PSD.
+    //  [PF]  5. CVE-2020-24295 PSD ReadImageLine overflow. The header depth was never checked. A depth of 64
+    //           gets an 8-bit dib, but each row is still copied with 8 bytes per sample, so the copy writes past
+    //           the dib. Patched to accept only depth 1, 8, 16 and 32. FreeImage picks the loader from the
+    //           content, so the sample is a PSD named .jpg. The sample must fail to load. The old loader crashes
+    //           on it, which also fails the load, so the test passes without the patch too.
     //  [PF]  6. CVE-2021-40263 tiled TIFF memcpy overflow. ASAN aborts on the sample so a file is added.
     //  [  ]  7. CVE-2021-40265 JPEG SOF overflow. Skipped, libjpeg-turbo never turns it into a failing decode.
     //  [  ]  8. CVE-2023-47992 MemoryReadProc overflow. Skipped, IsolatedGfx loads from files and never from memory.
@@ -163,7 +167,7 @@ TEST_F(SdkTestIsolatedGfx, GfxProcessesImagesSuccessfully)
     //           this tree uses external OpenJPEG 2.5.
     //  [PF]  7. CVE-2020-24293 PSD psdThumbnail overflow. Same bug as Top CVSS 4.
     //  [PF]  8. CVE-2020-24292 ICO LoadStandardIcon overflow. Same bug as Top CVSS 3.
-    //  [  ]  9. CVE-2020-24295 PSD ReadImageLine overflow. Same bug as Top CVSS 5.
+    //  [PF]  9. CVE-2020-24295 PSD ReadImageLine overflow. Same bug as Top CVSS 5.
     //  [PF] 10. CVE-2021-40263 tiled TIFF memcpy overflow. Same bug as Top CVSS 6.
     //  [PF] 11. CVE-2020-22524 PFM GetScanLine overflow. Patched to reject a non-positive size as a parse error. The sample
     //           must fail to load so a file is added.
@@ -171,8 +175,9 @@ TEST_F(SdkTestIsolatedGfx, GfxProcessesImagesSuccessfully)
     //  [  ] 13. CVE-2023-47997 TIFF separate-planar Bpc zero infinite loop. Skipped, the CVE-2024-28566 patch already returns
     //           when Bpc is 0 so it cannot loop.
     //  [  ] 14. CVE-2021-40265 JPEG SOF overflow. Same bug as Top CVSS 7.
-    //  [  ] 15. CVE-2020-24294 PSD UnpackRLE overflow. Skipped, it lives in the PSD body decode that only
-    //           psdParser::Load reaches, and gfxworker never opens a standalone PSD.
+    //  [PF] 15. CVE-2020-24294 PSD UnpackRLE overflow. Same bug as Non-CVE overlay 12, which patches UnpackRLE()
+    //           and has the samples. FreeImage picks the loader from the content, so gfxworker opens a PSD
+    //           named .jpg.
     //  [  ] 16. CVE-2021-40264 FreeImage_CloneTag null dereference. Skipped, IsolatedGfx cannot reach the null path.
     //  [  ] 17. CVE-2021-40262 PluginRAW Validate stack exhaustion. Skipped, the bug is in LibRawLite and this tree
     //           uses external LibRaw.
@@ -208,27 +213,119 @@ TEST_F(SdkTestIsolatedGfx, GfxProcessesImagesSuccessfully)
     //  [PF]  8. psd_read_exif_profile() TIFF header past a short PSD Exif resource. FreeImage picks the loader
     //           from the content, so the sample is a PSD named .jpg. Its 2-byte resource makes the byte order
     //           memcmp() read past the buffer. ASAN aborts on the sample so a file is added.
+    //  [PF]  9. PluginRAS 24bpp row loop with a 16-bit pixel counter. A width above 65535 never ends the loop,
+    //           which keeps writing past the dib. The line length is made 32-bit too. ASAN aborts on the sample
+    //           so a file is added.
+    //  [P ] 10. PluginIFF PBM ByteRun1 run that runs past the row. The row size was checked only between
+    //           packets, not inside a literal or repeat run. Patched only. The bad write is a plain store and
+    //           not memcpy, so uninstrumented FreeImage leaves ASAN quiet.
+    //  [PF] 11. PluginPSD channel count read as a signed short. A 0x8000 field becomes a huge unsigned value.
+    //           FreeImage picks the loader from the content, so the sample is a PSD named .jpg. Patched to
+    //           reject a channel count outside 1 to 56. The sample must fail to load.
+    //  [PF] 12. PluginPSD UnpackRLE() packet past the compressed row or past the decoded row. The remaining length
+    //           is unsigned and wrapped below zero when a literal run was too long or a repeat packet had no data
+    //           byte. The row pointer also moved by the full run and passed the row end, so the next copy got a
+    //           negative size. The samples are PSDs named .jpg, one for each case. ASAN aborts on the samples so
+    //           files are added.
+    //  [PF] 13. PluginPICT row decoders write past the row. In UnpackBits() one flag byte of 0x81 asks for a
+    //           128-unit run on an 8-byte row. UnpackPictRow(), used by Unpack8Bits() and Unpack32Bits(), had no
+    //           bound at all, and Unpack32Bits() read 4 planes from a buffer of only rowBytes. expandBuf8() also
+    //           read and wrote extra pixels after an odd run, and a row with rowBytes below 8 was expanded by
+    //           its width and not by rowBytes. Those two are plain stores that ASAN cannot see, but they also hit
+    //           valid 1-bit and 4-bit files. FreeImage picks the loader from the content, so the samples are
+    //           PICTs named .jpg. ASAN aborts on the samples so files are added. A run that passes the row end
+    //           is cut there and keeps the pixels that fit, because the last byte of a valid 1-bit or 4-bit
+    //           row is padded. PictRunPastRowEndKeepsPixels below checks the pixels of such a file.
+    //  [PF] 14. PluginRAS width above INT_MAX. FreeImage_AllocateHeader() takes the absolute value of the width as
+    //           an int, so 0xFFFFFFFF gives a 1-pixel dib, but the row is read with the header width. Patched to
+    //           reject a zero size, a width above INT_MAX / 4 and a height above INT_MAX. The sample must fail
+    //           to load.
+    //  [PF] 15. PluginRAS RMT_EQUAL_RGB colormap on a 24-bit or 32-bit dib. That dib has no palette, so the
+    //           colormap was written through NULL. Patched to skip the colormap. RMT_RAW also read a colormap of
+    //           up to 4GB into memory only to drop it, and now it is skipped too. ASAN aborts on the sample so a
+    //           file is added.
+    //  [PF] 16. PluginIFF PBM ByteRun1 BODY that ends after a 0x80 no-op packet. The failed read left the count
+    //           at 0x80, so the row loop never ended. Patched to end the row when the count cannot be read.
+    //           The sample used to hang and must now load.
+    //  [PF] 17. PluginPSD width and height stored as int. 0xFFFFFFFF becomes -1 and passed the 30000 limit, and
+    //           PSB had no limit, so 56 channels times a huge height wrapped the size of the RLE row table.
+    //           Patched to reject a size outside 1 to 30000 for PSD and 1 to 300000 for PSB. The samples are
+    //           PSDs named .jpg. They must fail to load.
+    //  [PF] 18. PluginPICT ReadColorTable() writes up to 65535 colors into a 256-entry table on the stack.
+    //           Patched to read the extra colors but not store them. The sample is a PICT named .jpg. ASAN
+    //           aborts on the sample so a file is added.
+    //  [P ] 19. PluginRAS and PluginIFF ILBM row offset. It was a 32-bit unsigned product of the pitch and the
+    //           row number. That wraps when the dib is larger than 4GB, so the rows were written outside the dib.
+    //           Patched to use FreeImage_GetScanLine(), which computes the offset in size_t. Patched only. A
+    //           sample needs a DIB of more than 4GB, so no sample is added.
+    //  [P ] 20. Buffers that a short file leaves partly unwritten, so old heap or stack memory ended up in the
+    //           image: the PluginRAS colormap and row buffers, the PluginIFF ILBM row buffer, the PluginPSD line
+    //           cache and RLE row, and the PluginPICT color table. Patched to zero them and to unpack only the
+    //           RLE bytes that were read. The RAS row buffers and the IFF ILBM row buffer are also checked for
+    //           NULL. Patched only. ASAN cannot see a read of uninitialised memory.
+    //  [PF] 21. PluginRAS RMT_EQUAL_RGB colormap with 1 << depth entries per color. The size check was inverted,
+    //           so a full colormap, which every 8-bit netpbm file has, was rejected as "Invalid palette".
+    //           Patched to read up to 1 << depth entries per color and skip the rest of the colormap. The
+    //           sample used to fail to load and must now load.
+    //  [P ] 22. PluginRAS ReadData() kept the RLE state in static variables. A run left over from one image
+    //           went into the next image, and the gfx worker threads raced on the state. Patched to keep the
+    //           state in Load() for each image. Patched only. The test checks only that the load succeeds, and
+    //           TSAN cannot see the race because FreeImage is not instrumented.
+    //  [PF] 23. PluginPICT reserved opcode in 0xD0 to 0xFE or from 0x8100 with a negative 32-bit length. The
+    //           seek moved back, so two such opcodes jumped between each other forever. Patched to reject a
+    //           negative length. The bound was also written as decimal 8100 and not 0x8100, so opcodes from
+    //           0x1FA4 to 0x7FFF read a 32-bit length that they do not have. That is fixed too. The sample is
+    //           a PICT named .jpg. It used to hang and must now fail to load.
+    //  [PF] 24. PluginPICT 0x8200 QuickTime opcode near the end of the file. The search for the JPEG header
+    //           counted only the bytes that it could read, so at the end of the file it never ended. Patched
+    //           to stop when a read fails. The sample is a PICT named .jpg. It used to hang and must now fail
+    //           to load.
+    //  [PF] 25. PluginRAS 32-bit row with an odd width. The pad byte came from the width in pixels and not
+    //           from the row size in bytes. A 32-bit row is always an even number of bytes and has no pad
+    //           byte, so one extra byte was read and every row after the first was shifted. Patched to use the
+    //           row size in bytes. RasOddWidth32BitRowsStayAligned below checks the pixels of such a file.
 
     const std::vector<Image> images{
-        {GOOD_IMAGE,                                             true},
-        {SNC_2462_TIFF,                                          true},
-        {"gfx-processing-crash/FreeImage-CVE-2024-31570.xpm",    true},
-        {"gfx-processing-crash/FreeImage-CVE-2025-70968.tga",    true},
-        {"gfx-processing-crash/FreeImage-CVE-2020-24292.ico",    true},
-        {"gfx-processing-crash/FreeImage-CVE-2021-40263.tif",    true},
-        {"gfx-processing-crash/FreeImage-CVE-2019-12213.tif",    true},
-        {"gfx-processing-crash/FreeImage-CVE-2020-22524.pfm",    false},
-        {"gfx-processing-crash/FreeImage-CVE-2021-40266.tif",    true},
-        {"gfx-processing-crash/FreeImage-CVE-2023-47996.jpg",    true},
-        {"gfx-processing-crash/FreeImage-CVE-2023-47993.jpg",    true},
-        {"gfx-processing-crash/FreeImage-CVE-2020-21427.bmp",    false},
-        {"gfx-processing-crash/FreeImage-CVE-2024-9029.tif",     true},
-        {"gfx-processing-crash/FreeImage-mng-phys-bkgd.mng",     true},
-        {"gfx-processing-crash/FreeImage-CVE-2020-21428.dds",    false},
-        {"gfx-processing-crash/FreeImage-iff-infinite-loop.iff", false},
-        {"gfx-processing-crash/FreeImage-xbm-infinite-loop.xbm", false},
-        {"gfx-processing-crash/FreeImage-webp-empty-exif.webp",  true},
-        {"gfx-processing-crash/FreeImage-psd-short-exif.jpg",    true},
+        {GOOD_IMAGE,                                                    true},
+        {SNC_2462_TIFF,                                                 true},
+        {"gfx-processing-crash/FreeImage-CVE-2024-31570.xpm",           true},
+        {"gfx-processing-crash/FreeImage-CVE-2025-70968.tga",           true},
+        {"gfx-processing-crash/FreeImage-CVE-2020-24292.ico",           true},
+        {"gfx-processing-crash/FreeImage-CVE-2021-40263.tif",           true},
+        {"gfx-processing-crash/FreeImage-CVE-2019-12213.tif",           true},
+        {"gfx-processing-crash/FreeImage-CVE-2020-22524.pfm",           false},
+        {"gfx-processing-crash/FreeImage-CVE-2021-40266.tif",           true},
+        {"gfx-processing-crash/FreeImage-CVE-2023-47996.jpg",           true},
+        {"gfx-processing-crash/FreeImage-CVE-2023-47993.jpg",           true},
+        {"gfx-processing-crash/FreeImage-CVE-2020-21427.bmp",           false},
+        {"gfx-processing-crash/FreeImage-CVE-2024-9029.tif",            true},
+        {"gfx-processing-crash/FreeImage-mng-phys-bkgd.mng",            true},
+        {"gfx-processing-crash/FreeImage-CVE-2020-21428.dds",           false},
+        {"gfx-processing-crash/FreeImage-iff-infinite-loop.iff",        false},
+        {"gfx-processing-crash/FreeImage-xbm-infinite-loop.xbm",        false},
+        {"gfx-processing-crash/FreeImage-webp-empty-exif.webp",         true},
+        {"gfx-processing-crash/FreeImage-psd-short-exif.jpg",           true},
+        {"gfx-processing-crash/FreeImage-ras-16bit-counter.ras",        true},
+        {"gfx-processing-crash/FreeImage-psd-channel-count.jpg",        false},
+        {"gfx-processing-crash/FreeImage-psd-rle-literal-overread.jpg", true},
+        {"gfx-processing-crash/FreeImage-psd-rle-repeat-overread.jpg",  true},
+        {"gfx-processing-crash/FreeImage-psd-rle-row-overrun.jpg",      true},
+        {"gfx-processing-crash/FreeImage-pict-unpackbits-overflow.jpg", true},
+        {"gfx-processing-crash/FreeImage-pict-8bit-row-overflow.jpg",   true},
+        {"gfx-processing-crash/FreeImage-pict-8bit-short-row.jpg",      true},
+        {"gfx-processing-crash/FreeImage-pict-32bit-row-overflow.jpg",  true},
+        {"gfx-processing-crash/FreeImage-ras-negative-width.ras",       false},
+        {"gfx-processing-crash/FreeImage-ras-rgb-colormap.ras",         true},
+        {"gfx-processing-crash/FreeImage-iff-pbm-rle-eof-loop.iff",     true},
+        {"gfx-processing-crash/FreeImage-psd-negative-width.jpg",       false},
+        {"gfx-processing-crash/FreeImage-psb-rle-table-wrap.jpg",       false},
+        {"gfx-processing-crash/FreeImage-pict-color-table.jpg",         true},
+        {"gfx-processing-crash/FreeImage-ras-full-colormap.ras",        true},
+        {"gfx-processing-crash/FreeImage-psd-depth-64.jpg",             false},
+        {"gfx-processing-crash/FreeImage-pict-reserved-op-loop.jpg",    false},
+        {"gfx-processing-crash/FreeImage-pict-jpeg-eof-loop.jpg",       false},
+        {"gfx-processing-crash/FreeImage-pict-bitmap-runs.jpg",         true},
+        {"gfx-processing-crash/FreeImage-ras-32bit-odd-width.ras",      true},
     };
     // clang-format on
 
@@ -469,6 +566,98 @@ TEST_F(SdkTestIsolatedGfx, MetaDataIsRemoved)
     ASSERT_EQ(getMetadataCount(fs::path{thumbnail}, FIF_JPEG), 0);
 
     LOG_info << "___TEST MetaDataIsRemoved end___";
+}
+
+/*
+ * A PICT RLE run that goes past the end of the row must keep the pixels that fit.
+ * A 1-bit row of width 100 is stored in 14 bytes, which unpack to 112 pixels, so the
+ * last run of every row passes the row end even in a valid file. All pixels of the
+ * sample are 1. Row 0 is one packed run, row 1 is one literal run, and row 2 ends with
+ * a packed run that only partly fits. A decoder that drops a whole run leaves rows 0
+ * and 1 empty.
+ */
+TEST(SdkTestIsolatedGfxDecode, PictRunPastRowEndKeepsPixels)
+{
+    LOG_info << "___TEST PictRunPastRowEndKeepsPixels";
+
+    static constexpr const char* PICT_RUNS_IMAGE = "FreeImage-pict-bitmap-runs.jpg";
+    ASSERT_TRUE(
+        getFileFromArtifactory(std::string{"test-data/gfx-processing-crash/"} + PICT_RUNS_IMAGE,
+                               PICT_RUNS_IMAGE));
+
+    // Use this to ensure FreeImage library is initialized for once
+    [[maybe_unused]] const auto a =
+        ::mega::makeUniqueFrom(MegaGfxProvider::createInternalInstance());
+
+    const auto dib = load(fs::path{PICT_RUNS_IMAGE}, FIF_PICT);
+    ASSERT_TRUE(dib) << "Failed to load " << PICT_RUNS_IMAGE;
+
+    const unsigned width = FreeImage_GetWidth(dib.get());
+    const unsigned height = FreeImage_GetHeight(dib.get());
+    ASSERT_EQ(width, 100u);
+    ASSERT_EQ(height, 3u);
+
+    for (unsigned y = 0; y < height; y++)
+    {
+        // FreeImage stores the bottom row first
+        const BYTE* const line = FreeImage_GetScanLine(dib.get(), static_cast<int>(height - 1 - y));
+        const auto setPixels = static_cast<unsigned>(std::count(line, line + width, BYTE{1}));
+        EXPECT_EQ(setPixels, width) << "row " << y;
+    }
+
+    LOG_info << "___TEST PictRunPastRowEndKeepsPixels end___";
+}
+
+/*
+ * The rows of a 32-bit RAS with an odd width must stay aligned. Sun raster pads each row
+ * to an even number of bytes, and a 32-bit row never needs a pad byte. The sample is
+ * 3x2 with known colors. A decoder that reads a pad byte shifts the second row by one byte.
+ */
+TEST(SdkTestIsolatedGfxDecode, RasOddWidth32BitRowsStayAligned)
+{
+    LOG_info << "___TEST RasOddWidth32BitRowsStayAligned";
+
+    static constexpr const char* RAS_IMAGE = "FreeImage-ras-32bit-odd-width.ras";
+    ASSERT_TRUE(getFileFromArtifactory(std::string{"test-data/gfx-processing-crash/"} + RAS_IMAGE,
+                                       RAS_IMAGE));
+
+    // Use this to ensure FreeImage library is initialized for once
+    [[maybe_unused]] const auto a =
+        ::mega::makeUniqueFrom(MegaGfxProvider::createInternalInstance());
+
+    const auto dib = load(fs::path{RAS_IMAGE}, FIF_RAS);
+    ASSERT_TRUE(dib) << "Failed to load " << RAS_IMAGE;
+    ASSERT_EQ(FreeImage_GetWidth(dib.get()), 3u);
+    ASSERT_EQ(FreeImage_GetHeight(dib.get()), 2u);
+    ASSERT_EQ(FreeImage_GetBPP(dib.get()), 32u);
+
+    struct Rgb
+    {
+        BYTE red;
+        BYTE green;
+        BYTE blue;
+    };
+
+    // Top row first
+    const Rgb expected[2][3]{
+        {{0xFF, 0x00, 0x00}, {0x00, 0xFF, 0x00}, {0x00, 0x00, 0xFF}},
+        {{0xFF, 0xFF, 0xFF}, {0x10, 0x20, 0x30}, {0x80, 0x80, 0x80}},
+    };
+
+    for (unsigned y = 0; y < 2; y++)
+    {
+        for (unsigned x = 0; x < 3; x++)
+        {
+            RGBQUAD color{};
+            // FreeImage stores the bottom row first
+            ASSERT_TRUE(FreeImage_GetPixelColor(dib.get(), x, 1 - y, &color));
+            EXPECT_EQ(color.rgbRed, expected[y][x].red) << "x " << x << " y " << y;
+            EXPECT_EQ(color.rgbGreen, expected[y][x].green) << "x " << x << " y " << y;
+            EXPECT_EQ(color.rgbBlue, expected[y][x].blue) << "x " << x << " y " << y;
+        }
+    }
+
+    LOG_info << "___TEST RasOddWidth32BitRowsStayAligned end___";
 }
 
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED

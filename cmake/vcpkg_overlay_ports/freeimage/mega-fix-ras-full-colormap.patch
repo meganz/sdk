@@ -1,0 +1,47 @@
+--- a/Source/FreeImage/PluginRAS.cpp
++++ b/Source/FreeImage/PluginRAS.cpp
+@@ -335,24 +335,35 @@
+ 					break;
+ 				}
+ 
+-				// Read SUN raster colormap
++				// Read SUN raster colormap. It holds maplength / 3 red values,
++				// then the same number of green and blue values. A full map
++				// has 1 << depth values per color, and a shorter map is
++				// allowed. Values that do not fit in the palette are skipped.
+ 
+-				int numcolors = 1 << header.depth;
+-				if((DWORD)(3 * numcolors) > header.maplength) {
+-					// some RAS may have less colors than the full palette
+-					numcolors = header.maplength / 3;
+-				} else {
+-					throw "Invalid palette";
++				const DWORD mapcolors = header.maplength / 3;
++				const int numcolors = (int)MIN(mapcolors, (DWORD)(1 << header.depth));
++
++				if (numcolors == 0) {
++					io->seek_proc(handle, header.maplength, SEEK_CUR);
++					break;
+ 				}
+ 
+-				r = (BYTE*)malloc(3 * numcolors * sizeof(BYTE));
++				// A short file leaves the buffer unfilled. calloc() makes sure
++				// that old heap memory does not end up in the palette.
++				r = (BYTE*)calloc(3 * numcolors, sizeof(BYTE));
+ 				if (r == NULL) {
+ 					throw FI_MSG_ERROR_MEMORY;
+ 				}
+ 				g = r + numcolors;
+ 				b = g + numcolors;
+ 
+-				io->read_proc(r, 3 * numcolors, 1, handle);
++				const long skip = (long)(mapcolors - (DWORD)numcolors);
++				io->read_proc(r, numcolors, 1, handle);
++				io->seek_proc(handle, skip, SEEK_CUR);
++				io->read_proc(g, numcolors, 1, handle);
++				io->seek_proc(handle, skip, SEEK_CUR);
++				io->read_proc(b, numcolors, 1, handle);
++				io->seek_proc(handle, skip + (long)(header.maplength % 3), SEEK_CUR);
+ 
+ 				for (int i = 0; i < numcolors; i++) {
+ 					pal[i].rgbRed	= r[i];

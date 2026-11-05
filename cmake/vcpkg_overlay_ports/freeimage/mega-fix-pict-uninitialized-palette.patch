@@ -1,0 +1,13 @@
+--- a/Source/FreeImage/PluginPICT.cpp
++++ b/Source/FreeImage/PluginPICT.cpp
+@@ -881,6 +881,10 @@
+ 	// Read mac colour table into windows palette.
+ 	WORD numColors;    // Palette size.
+ 	RGBQUAD ct[256];
++	// ReadColorTable() sets only the entries that the file names, but the
++	// first numColors entries are all copied into the palette. Zero the
++	// table, so that old stack memory does not end up in the image.
++	memset(ct, 0, sizeof(ct));
+ 	
+ 	ReadColorTable( io, handle, &numColors, ct );
+ 	if ( FreeImage_GetBPP( dib ) == 8 ) {

@@ -1,0 +1,237 @@
+--- a/Source/FreeImage/PluginPICT.cpp
++++ b/Source/FreeImage/PluginPICT.cpp
+@@ -475,6 +475,8 @@ expandBuf( FreeImageIO *io, fi_handle handle, int width, int bpp, BYTE* dst ) {
+ /**
+ Expands Width units to 8-bit pixel data.
+ Max. 8 bpp source format.
++Width is a count of source bytes, so it reads exactly Width bytes and
++writes Width * 8 / bpp pixels.
+ */
+ static void 
+ expandBuf8( FreeImageIO *io, fi_handle handle, int width, int bpp, BYTE* dst )
+@@ -490,11 +492,6 @@ expandBuf8( FreeImageIO *io, fi_handle handle, int width, int bpp, BYTE* dst )
+ 				*(dst+1) = (src & 15);
+ 				dst += 2;
+ 			}
+-			if (width & 1) { // Odd Width?
+-				WORD src = Read8( io, handle );
+-				*dst = (src >> 4) & 15;
+-				dst++;
+-			}
+ 			break;
+ 		case 2:
+ 			for (int i = 0; i < width; i++) {
+@@ -505,13 +502,6 @@ expandBuf8( FreeImageIO *io, fi_handle handle, int width, int bpp, BYTE* dst )
+ 				*(dst+3) = (src & 3);
+ 				dst += 4;
+ 			}
+-			if (width & 3)  { // Check for leftover pixels
+-				for (int i = 6; i > 8 - (width & 3) * 2; i -= 2) {
+-					WORD src = Read8( io, handle );
+-					*dst = (src >> i) & 3;
+-					dst++;
+-				}
+-			}
+ 			break;
+ 		case 1:
+ 			for (int i = 0; i < width; i++) {
+@@ -526,27 +516,29 @@ expandBuf8( FreeImageIO *io, fi_handle handle, int width, int bpp, BYTE* dst )
+ 				*(dst+7) = (src  & 1);
+ 				dst += 8;
+ 			}
+-			if (width & 7) {  // Check for leftover pixels
+-				for (int i = 7; i > (8-width & 7); i--) {
+-					WORD src = Read8( io, handle );
+-					*dst = (src >> i) & 1;
+-					dst++;
+-				}
+-			}
+ 			break;
+ 		default:
+ 			throw "Bad bits per pixel in expandBuf8.";
+ 	}
+ }
+ 
++/**
++Unpacks one row into pLineBuf, which holds lineBufSize bytes.
++rowBytes and the run lengths come from the file and may ask for more bytes
++than pLineBuf holds. Only the bytes that fit are written. The rest of a run
++is still read, so the next row starts at the right place.
++*/
+ static BYTE* 
+-UnpackPictRow( FreeImageIO *io, fi_handle handle, BYTE* pLineBuf, int width, int rowBytes, int srcBytes ) {	
++UnpackPictRow( FreeImageIO *io, fi_handle handle, BYTE* pLineBuf, int lineBufSize, int rowBytes, int srcBytes ) {	
+ 
+ 	if (rowBytes < 8) { // Ah-ha!  The bits aren't actually packed.  This will be easy.
+-		io->read_proc( pLineBuf, rowBytes, 1, handle );
++		const int len = MIN(rowBytes, lineBufSize);
++		io->read_proc( pLineBuf, len, 1, handle );
++		io->seek_proc( handle, rowBytes - len, SEEK_CUR );
+ 	}
+ 	else {
+ 		BYTE* pCurPixel = pLineBuf;
++		const BYTE* const pLineEnd = pLineBuf + lineBufSize;
+ 		
+ 		// Unpack RLE. The data is packed bytewise.
+ 		for (int j = 0; j < srcBytes; )	{
+@@ -560,16 +552,19 @@ UnpackPictRow( FreeImageIO *io, fi_handle handle, BYTE* pLineBuf, int width, int
+ 					// Packed data.
+ 					int len = ((FlagCounter ^ 255) & 255) + 2;					
+ 					BYTE p = Read8( io, handle );
+-					memset( pCurPixel, p, len);
+-					pCurPixel += len;
++					const int written = MIN(len, (int)(pLineEnd - pCurPixel));
++					memset( pCurPixel, p, written);
++					pCurPixel += written;
+ 					j += 2;
+ 				}
+ 			}
+ 			else { 
+ 				// Unpacked data
+ 				int len = (FlagCounter & 255) + 1;
+-				io->read_proc( pCurPixel, len, 1, handle );
+-				pCurPixel += len;
++				const int written = MIN(len, (int)(pLineEnd - pCurPixel));
++				io->read_proc( pCurPixel, written, 1, handle );
++				io->seek_proc( handle, len - written, SEEK_CUR );
++				pCurPixel += written;
+ 				j += len + 1;
+ 			}
+ 		}
+@@ -593,7 +588,10 @@ Unpack32Bits( FreeImageIO *io, fi_handle handle, FIBITMAP* dib, MacRect* bounds,
+ 		rowBytes = (WORD)( width * 4 );
+ 	}
+ 	
+-	BYTE* pLineBuf = (BYTE*)malloc( rowBytes ); // Let's allocate enough for 4 bit planes
++	// The loops below read up to 4 planes of width bytes from the line
++	// buffer, whatever rowBytes says. So the buffer must hold at least that.
++	const int lineBufSize = MAX((int)rowBytes, width * 4);
++	BYTE* pLineBuf = (BYTE*)calloc( lineBufSize, 1 ); // Let's allocate enough for 4 bit planes
+ 	if ( pLineBuf )	{
+ 		try	{
+ 			for ( int i = 0; i < height; i++ ) { 
+@@ -605,7 +603,7 @@ Unpack32Bits( FreeImageIO *io, fi_handle handle, FIBITMAP* dib, MacRect* bounds,
+ 					linelen = Read8( io, handle);
+ 				}
+ 				
+-				BYTE* pBuf = UnpackPictRow( io, handle, pLineBuf, width, rowBytes, linelen );
++				BYTE* pBuf = UnpackPictRow( io, handle, pLineBuf, lineBufSize, rowBytes, linelen );
+ 				
+ 				// Convert plane-oriented data into pixel-oriented data &
+ 				// copy into destination bitmap.
+@@ -668,7 +666,7 @@ Unpack8Bits( FreeImageIO *io, fi_handle handle, FIBITMAP* dib, MacRect* bounds,
+ 			linelen = Read8( io, handle );
+ 		}
+ 		BYTE* dst = (BYTE*)FreeImage_GetScanLine( dib, height - 1 - i);				
+-		dst = UnpackPictRow( io, handle, dst, width, rowBytes, linelen );
++		dst = UnpackPictRow( io, handle, dst, FreeImage_GetPitch( dib ), rowBytes, linelen );
+ 	}
+ }
+ 
+@@ -679,6 +677,17 @@ It's also a bit chaotic because of these special cases...
+ unpack8bits is basically a dumber version of unpackbits.
+ pixelSize == Source bits per pixel.
+ */
++/**
++Copies size bytes from src to dst, but not past rowEnd.
++Returns the position after the last byte that was written.
++*/
++static BYTE*
++copyToRow( BYTE* dst, const BYTE* rowEnd, const BYTE* src, int size ) {
++	const int written = MIN(size, (int)(rowEnd - dst));
++	memcpy( dst, src, written );
++	return dst + written;
++}
++
+ static void 
+ UnpackBits( FreeImageIO *io, fi_handle handle, FIBITMAP* dib, MacRect* bounds, WORD rowBytes, int pixelSize ) {
+ 	WORD   pixwidth;           // bytes per row when uncompressed.
+@@ -732,12 +741,18 @@ UnpackBits( FreeImageIO *io, fi_handle handle, FIBITMAP* dib, MacRect* bounds, W
+ 		
+ 		if (rowBytes < 8) { 
+ 			// ah-ha!  The bits aren't actually packed.  This will be easy.
++			// A row is rowBytes source bytes. They expand to up to 8 pixels
++			// each, which can be more than the scanline holds, so expand them
++			// into a buffer first and copy only what fits.
++			BYTE line[8 * 8];
++			const int lineSize = MIN((int)(rowBytes * PixelPerRLEUnit), (int)FreeImage_GetPitch( dib ));
+ 			for ( int i = 0; i < height; i++ ) {
+ 				BYTE* dst = (BYTE*)FreeImage_GetScanLine( dib, height - 1 - i);
+ 				if (pixelSize == 16) {
+ 					expandBuf( io, handle, width, pixelSize, dst );
+ 				} else {
+-					expandBuf8( io, handle, width, pixelSize, dst );
++					expandBuf8( io, handle, rowBytes, pixelSize, line );
++					memcpy( dst, line, lineSize );
+ 				}
+ 			}
+ 		}
+@@ -752,6 +767,19 @@ UnpackBits( FreeImageIO *io, fi_handle handle, FIBITMAP* dib, MacRect* bounds, W
+ 				}
+ 				
+ 				BYTE* dst = (BYTE*)FreeImage_GetScanLine( dib, height - 1 - i);
++				// The run length comes from the file and may ask for more
++				// pixels than the row holds. One flag byte changed from 0x00
++				// to 0x81 turns a single pixel into a 128-pixel run. Even a
++				// valid row can unpack to more pixels than the row holds,
++				// because its last byte is padded to a whole byte. A write
++				// past this point corrupts the heap, so only the part of a
++				// run that fits is written. The rest of the run is still
++				// read, so the next row starts at the right place.
++				const BYTE* const dst_row_end = dst + FreeImage_GetPitch( dib );
++				// One RLE unit expands to 4 bytes for 16 bpp and to
++				// PixelPerRLEUnit bytes for the other depths.
++				const int unitBytes = (pixelSize == 16) ? 4 : PixelPerRLEUnit;
++				BYTE unit[8];
+ 				BYTE FlagCounter;
+ 				
+ 				// Unpack RLE. The data is packed bytewise - except for
+@@ -770,20 +798,14 @@ UnpackBits( FreeImageIO *io, fi_handle handle, FIBITMAP* dib, MacRect* bounds, W
+ 							
+ 							// This is slow for some formats...
+ 							if (pixelSize == 16) {
+-								expandBuf( io, handle, 1, pixelSize, dst );
+-								for ( int k = 1; k < len; k++ ) { 
+-									// Repeat the pixel len times.
+-									memcpy( dst+(k*4*PixelPerRLEUnit), dst,	4*PixelPerRLEUnit);
+-								}
+-								dst += len*4*PixelPerRLEUnit;
++								expandBuf( io, handle, 1, pixelSize, unit );
+ 							}
+ 							else {
+-								expandBuf8( io, handle, 1, pixelSize, dst );
+-								for ( int k = 1; k < len; k++ ) { 
+-									// Repeat the expanded byte len times.
+-									memcpy( dst+(k*PixelPerRLEUnit), dst, PixelPerRLEUnit);
+-								}
+-								dst += len*PixelPerRLEUnit;
++								expandBuf8( io, handle, 1, pixelSize, unit );
++							}
++							for ( int k = 0; k < len; k++ ) { 
++								// Repeat the expanded unit len times.
++								dst = copyToRow( dst, dst_row_end, unit, unitBytes );
+ 							}
+ 							j += pkpixsize + 1;
+ 						}
+@@ -791,13 +813,14 @@ UnpackBits( FreeImageIO *io, fi_handle handle, FIBITMAP* dib, MacRect* bounds, W
+ 					else { 
+ 						// Unpacked data
+ 						int len = (FlagCounter & 255) + 1;
+-						if (pixelSize == 16) {
+-							expandBuf( io, handle, len, pixelSize, dst );
+-							dst += len*4*PixelPerRLEUnit;
+-						}
+-						else {
+-							expandBuf8( io, handle, len, pixelSize, dst );
+-							dst += len*PixelPerRLEUnit;
++						for ( int k = 0; k < len; k++ ) {
++							if (pixelSize == 16) {
++								expandBuf( io, handle, 1, pixelSize, unit );
++							}
++							else {
++								expandBuf8( io, handle, 1, pixelSize, unit );
++							}
++							dst = copyToRow( dst, dst_row_end, unit, unitBytes );
+ 						}
+ 						j += ( len * pkpixsize ) + 1;
+ 					}

@@ -1,0 +1,20 @@
+--- a/Source/FreeImage/PluginIFF.cpp
++++ b/Source/FreeImage/PluginIFF.cpp
+@@ -360,12 +360,13 @@
+ 						FreeImage_Unload(dib);
+ 						return NULL;
+ 					}
+-					BYTE *dest = FreeImage_GetBits(dib);
+-
+-					dest += FreeImage_GetPitch(dib) * height;
+ 
+ 					for (unsigned y = 0; y < height; y++) {
+-						dest -= FreeImage_GetPitch(dib);
++						// FreeImage_GetScanLine() computes the offset in size_t. The
++						// unsigned product pitch * height wraps when the dib is
++						// larger than 4GB, and the rows are then written outside
++						// the dib.
++						BYTE *dest = FreeImage_GetScanLine(dib, (int)(height - 1 - y));
+ 
+ 						// read all planes in one hit,
+ 						// 'coz PSP compresses across planes...

@@ -1,0 +1,19 @@
+--- a/Source/FreeImage/PSDParser.cpp
++++ b/Source/FreeImage/PSDParser.cpp
+@@ -327,7 +327,15 @@
+ 				FreeImage_OutputMessageProc(FIF_PSD, "Warning: file header reserved member is not equal to zero");
+ 			}
+ 			// read the header
+-			_Channels = (short)psdGetValue( header.Channels, sizeof(header.Channels) );
++			// The channel count is an unsigned 16-bit field. Reading it
++			// through a signed short turns 0x8000 into -32768, which the
++			// pixel loops later read back as a huge unsigned value. PSD and
++			// PSB allow 1 to 56 channels, so reject anything outside that.
++			const unsigned channels = psdGetValue( header.Channels, sizeof(header.Channels) );
++			if (channels < 1 || channels > 56) {
++				return false;
++			}
++			_Channels = (short)channels;
+ 			_Height = psdGetValue( header.Rows, sizeof(header.Rows) );
+ 			_Width = psdGetValue( header.Columns, sizeof(header.Columns) );
+ 			_BitsPerChannel = (short)psdGetValue( header.Depth, sizeof(header.Depth) );

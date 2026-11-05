@@ -1,0 +1,28 @@
+--- a/Source/FreeImage/PluginPICT.cpp
++++ b/Source/FreeImage/PluginPICT.cpp
+@@ -1213,6 +1213,8 @@ Load(FreeImageIO *io, fi_handle handle, int page, int flags, void *data) {
+ 							Read8( io, handle );
+ 							i++;
+ 						}
++					} else {
++						break;
+ 					}
+ 				}
+ 				
+@@ -1232,9 +1234,15 @@ Load(FreeImageIO *io, fi_handle handle, int page, int flags, void *data) {
+ 			else if ((opcode >= 0xb0 && opcode <= 0xcf) || (opcode >= 0x8000 && opcode <= 0x80ff)) {
+ 				// just a reserved opcode, no data
+ 			}
+-			else if ((opcode >= 0xd0 && opcode <= 0xfe) || opcode >= 8100) {
++			else if ((opcode >= 0xd0 && opcode <= 0xfe) || opcode >= 0x8100) {
+ 				// reserved
++				// The length is a signed value. A negative length moves back,
++				// and two such opcodes can jump between each other forever,
++				// which the check at the end of the loop cannot see.
+ 				LONG len = Read32( io, handle );
++				if (len < 0) {
++					throw "Invalid PICT opcode length";
++				}
+ 				io->seek_proc(handle, len, SEEK_CUR);
+ 			}
+ 			else if (opcode >= 0x100 && opcode <= 0x7fff) {

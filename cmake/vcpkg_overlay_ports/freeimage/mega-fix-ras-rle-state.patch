@@ -1,0 +1,114 @@
+--- a/Source/FreeImage/PluginRAS.cpp
++++ b/Source/FreeImage/PluginRAS.cpp
+@@ -90,34 +90,41 @@
+ // Internal functions
+ // ==========================================================
+ 
++// State of the RLE decoder. A run may go on into the next row, so the state
++// is kept between ReadData() calls. Load() keeps one for each image. If it
++// were static, a run left over from one image would go into the next image,
++// and two threads that load at the same time would race on it.
++struct RLEState {
++	BYTE repchar;
++	BYTE remaining;
++};
++
+ static void
+-ReadData(FreeImageIO *io, fi_handle handle, BYTE *buf, DWORD length, BOOL rle) {
++ReadData(FreeImageIO *io, fi_handle handle, BYTE *buf, DWORD length, BOOL rle, RLEState *state) {
+ 	// Read either Run-Length Encoded or normal image data
+ 
+-	static BYTE repchar, remaining= 0;
+-
+ 	if (rle) {
+ 		// Run-length encoded read
+ 
+ 		while(length--) {
+-			if (remaining) {
+-				remaining--;
+-				*(buf++)= repchar;
++			if (state->remaining) {
++				state->remaining--;
++				*(buf++)= state->repchar;
+ 			} else {
+-				io->read_proc(&repchar, 1, 1, handle);
++				io->read_proc(&state->repchar, 1, 1, handle);
+ 
+-				if (repchar == RESC) {
+-					io->read_proc(&remaining, 1, 1, handle);
++				if (state->repchar == RESC) {
++					io->read_proc(&state->remaining, 1, 1, handle);
+ 
+-					if (remaining == 0) {
++					if (state->remaining == 0) {
+ 						*(buf++)= RESC;
+ 					} else {
+-						io->read_proc(&repchar, 1, 1, handle);
++						io->read_proc(&state->repchar, 1, 1, handle);
+ 
+-						*(buf++)= repchar;
++						*(buf++)= state->repchar;
+ 					}
+ 				} else {
+-					*(buf++)= repchar;
++					*(buf++)= state->repchar;
+ 				}
+ 			}
+ 		}
+@@ -198,6 +205,7 @@
+ 	BOOL rle;			// TRUE if RLE file
+ 	BOOL isRGB;			// TRUE if file type is RT_FORMAT_RGB
+ 	BYTE fillchar;
++	RLEState rlestate = { 0, 0 };
+ 
+ 	FIBITMAP *dib = NULL;
+ 	BYTE *bits;			// Pointer to dib data
+@@ -414,10 +422,10 @@
+ 				for (y = 0; y < header.height; y++) {
+ 					bits = FreeImage_GetScanLine(dib, (int)(header.height - 1 - y));
+ 
+-					ReadData(io, handle, bits, linelength, rle);
++					ReadData(io, handle, bits, linelength, rle, &rlestate);
+ 
+ 					if (fill) {
+-						ReadData(io, handle, &fillchar, fill, rle);
++						ReadData(io, handle, &fillchar, fill, rle, &rlestate);
+ 					}
+ 				}
+ 
+@@ -438,7 +446,7 @@
+ 				for (y = 0; y < header.height; y++) {
+ 					bits = FreeImage_GetScanLine(dib, (int)(header.height - 1 - y));
+ 
+-					ReadData(io, handle, buf, header.width * 3, rle);
++					ReadData(io, handle, buf, header.width * 3, rle, &rlestate);
+ 
+ 					bp = buf;
+ 
+@@ -461,7 +469,7 @@
+ 					}
+ 
+ 					if (fill) {
+-						ReadData(io, handle, &fillchar, fill, rle);
++						ReadData(io, handle, &fillchar, fill, rle, &rlestate);
+ 					}
+ 				}
+ 
+@@ -483,7 +491,7 @@
+ 				for (y = 0; y < header.height; y++) {
+ 					bits = FreeImage_GetScanLine(dib, (int)(header.height - 1 - y));
+ 
+-					ReadData(io, handle, buf, header.width * 4, rle);
++					ReadData(io, handle, buf, header.width * 4, rle, &rlestate);
+ 
+ 					bp = buf;
+ 
+@@ -510,7 +518,7 @@
+ 					}
+ 
+ 					if (fill) {
+-						ReadData(io, handle, &fillchar, fill, rle);
++						ReadData(io, handle, &fillchar, fill, rle, &rlestate);
+ 					}
+ 				}
+ 

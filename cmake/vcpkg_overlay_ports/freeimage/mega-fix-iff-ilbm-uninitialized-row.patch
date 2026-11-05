@@ -1,0 +1,17 @@
+--- a/Source/FreeImage/PluginIFF.cpp
++++ b/Source/FreeImage/PluginIFF.cpp
+@@ -353,7 +353,13 @@
+ 					unsigned n_width=(width+15)&~15;
+ 					unsigned plane_size = n_width/8;
+ 					unsigned src_size = plane_size * planes;
+-					BYTE *src = (BYTE*)malloc(src_size);
++					// A short file leaves the buffer unfilled. calloc() makes sure
++					// that old heap memory does not end up in the image.
++					BYTE *src = (BYTE*)calloc(src_size, 1);
++					if (src == NULL) {
++						FreeImage_Unload(dib);
++						return NULL;
++					}
+ 					BYTE *dest = FreeImage_GetBits(dib);
+ 
+ 					dest += FreeImage_GetPitch(dib) * height;
