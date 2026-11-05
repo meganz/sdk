@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -18,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace
@@ -83,11 +85,19 @@ struct FtpUploadSource
 {
     const std::string* data{nullptr};
     size_t offset{0};
+    // Runs once, when libcurl first asks for data. STOR has been answered by then and the data
+    // connection is open, but the server has not received anything yet.
+    std::function<void()> beforeData;
 };
 
 size_t ftpReadCallback(char* buffer, size_t size, size_t nitems, void* userdata)
 {
     auto* source = static_cast<FtpUploadSource*>(userdata);
+    if (source->beforeData)
+    {
+        std::exchange(source->beforeData, nullptr)();
+    }
+
     const size_t remaining = source->data->size() - source->offset;
     const size_t chunk = std::min(size * nitems, remaining);
     if (chunk)
@@ -179,12 +189,12 @@ public:
 
     // The same, for commands that have to share one connection, such as a PASV that
     // sets up a transfer and the command that then asks for it. afterCommand, when given, runs
-    // once each command has been answered, so a test can change the server state in the middle of
-    // a sequence that has to stay on one connection.
-    static FtpExchange
-        rawControlCommands(const std::string& baseUrl,
-                           const std::vector<std::string>& commands,
-                           const std::function<void(size_t commandIndex)>& afterCommand = {})
+    // once each command has been answered, with that reply, so a test can change the server state
+    // or use the data connection in the middle of a sequence that has to stay on one connection.
+    static FtpExchange rawControlCommands(
+        const std::string& baseUrl,
+        const std::vector<std::string>& commands,
+        const std::function<void(size_t commandIndex, const std::string& reply)>& afterCommand = {})
     {
         FtpExchange exchange;
         sdk_test::EasyCurl easyCurl;
@@ -279,11 +289,66 @@ public:
 
             if (afterCommand)
             {
-                afterCommand(commandIndex);
+                afterCommand(commandIndex, reply);
             }
         }
 
         return exchange;
+    }
+
+    // Connects to the data port a PASV reply names and returns what the server sends on it until it
+    // closes the connection or the budget runs out. libcurl only opens the TCP connection here, so
+    // no byte goes to the server.
+    static std::string readPassiveData(const std::string& pasvReply)
+    {
+        const size_t open = pasvReply.find('(');
+        int fields[6];
+        if (open == std::string::npos || std::sscanf(pasvReply.c_str() + open + 1,
+                                                     "%d,%d,%d,%d,%d,%d",
+                                                     &fields[0],
+                                                     &fields[1],
+                                                     &fields[2],
+                                                     &fields[3],
+                                                     &fields[4],
+                                                     &fields[5]) != 6)
+        {
+            return {};
+        }
+
+        sdk_test::EasyCurl easyCurl;
+        CURL* curl = easyCurl.curl();
+        const std::string url =
+            "http://127.0.0.1:" + std::to_string(fields[4] * 256 + fields[5]) + "/";
+        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
+        curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
+        if (curl_easy_perform(curl) != CURLE_OK)
+        {
+            return {};
+        }
+
+        std::string data;
+        for (size_t attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            char buffer[4096];
+            size_t received = 0;
+            const CURLcode code = curl_easy_recv(curl, buffer, sizeof(buffer), &received);
+            if (code == CURLE_AGAIN)
+            {
+                std::this_thread::sleep_for(attemptWait);
+                continue;
+            }
+
+            if (code != CURLE_OK || !received)
+            {
+                break;
+            }
+
+            data.append(buffer, received);
+        }
+
+        return data;
     }
 
     // Runs control commands and then lists the working directory, so a test can CWD into a folder
@@ -319,13 +384,18 @@ public:
 
     // Uploads content to url via STOR. The path in url decides the target: a bare
     // filename on the base url stores into the login directory (the account root),
-    // while a filename under the served folder path stores inside it.
-    static FtpExchange upload(const std::string& url, const std::string& content)
+    // while a filename under the served folder path stores inside it. fileMethod decides whether
+    // STOR names a bare file after changing into its folder, or the whole path. beforeData runs
+    // once STOR has been answered, before the server receives any data.
+    static FtpExchange upload(const std::string& url,
+                              const std::string& content,
+                              long fileMethod = CURLFTPMETHOD_DEFAULT,
+                              std::function<void()> beforeData = {})
     {
         FtpExchange exchange;
         sdk_test::EasyCurl easyCurl;
         CURL* curl = easyCurl.curl();
-        FtpUploadSource source{&content, 0};
+        FtpUploadSource source{&content, 0, std::move(beforeData)};
 
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
@@ -335,6 +405,7 @@ public:
         curl_easy_setopt(curl, CURLOPT_READFUNCTION, ftpReadCallback);
         curl_easy_setopt(curl, CURLOPT_READDATA, &source);
         curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(content.size()));
+        curl_easy_setopt(curl, CURLOPT_FTP_FILEMETHOD, fileMethod);
         curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
         curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, ftpControlCallback);
         curl_easy_setopt(curl, CURLOPT_DEBUGDATA, &exchange.controlLog);
@@ -3303,19 +3374,19 @@ TEST_F(SdkFtpServerTest, RenameNeedsAnAuthorizedSessionAtBothCommands)
     // Revoking the link between the two commands leaves the session holding a token the server no
     // longer honours, so the rename it already started must not go through.
     {
-        const FtpExchange rename =
-            FtpTestClient::rawControlCommands(baseUrl,
-                                              {"CWD " + servedPath + "\r\n",
-                                               "RNFR " + revokedName + "\r\n",
-                                               "RNTO revoked_rename.txt\r\n"},
-                                              [api, servedHandle](const size_t commandIndex)
-                                              {
-                                                  constexpr size_t rnfrIndex = 1;
-                                                  if (commandIndex == rnfrIndex)
-                                                  {
-                                                      api->ftpServerRemoveAllowedNode(servedHandle);
-                                                  }
-                                              });
+        const FtpExchange rename = FtpTestClient::rawControlCommands(
+            baseUrl,
+            {"CWD " + servedPath + "\r\n",
+             "RNFR " + revokedName + "\r\n",
+             "RNTO revoked_rename.txt\r\n"},
+            [api, servedHandle](const size_t commandIndex, const std::string&)
+            {
+                constexpr size_t rnfrIndex = 1;
+                if (commandIndex == rnfrIndex)
+                {
+                    api->ftpServerRemoveAllowedNode(servedHandle);
+                }
+            });
         ASSERT_EQ(CURLE_OK, rename.curlCode)
             << "Rename failed: " << curl_easy_strerror(rename.curlCode) << "\n"
             << rename.controlLog;
@@ -3554,6 +3625,234 @@ TEST_F(SdkFtpServerTest, FailedRenameDoesNotDeleteItsDestinationLater)
     EXPECT_EQ("b.txt", std::string{renamed->getName() ? renamed->getName() : ""});
     auto inner = makeUniqueFrom(api->getNodeByHandle(innerNode->getHandle()));
     EXPECT_TRUE(inner) << "A later rename deleted the destination of a rename that failed";
+}
+
+/**
+ * A command sent without its argument names no node.
+ *
+ * Without an argument the path is empty, and an empty path used to resolve to the working
+ * directory without the checks every other path goes through. So once the link of the working
+ * directory was revoked, DELE, RMD and SIZE without an argument still acted on it.
+ */
+TEST_F(SdkFtpServerTest, ArgumentlessCommandsDoNotReachARevokedWorkingDirectory)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> file = uploadFile(0, "argumentless_file.txt", "argumentless");
+    ASSERT_NE(file, nullptr);
+    std::unique_ptr<MegaNode> folder = createFolder(0, "argumentless_folder");
+    ASSERT_NE(folder, nullptr);
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    // Changes into the link of node, revokes it once the server has answered, then sends the
+    // remaining commands on the same connection.
+    const auto runAfterRevoking = [api](MegaNode* node, const std::vector<std::string>& commands)
+    {
+        std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(node));
+        EXPECT_NE(link, nullptr);
+        if (!link)
+        {
+            return FtpExchange{};
+        }
+
+        std::vector<std::string> sequence{"CWD /" + linkToken(link.get()) + "/" +
+                                          base64Handle(node) + "\r\n"};
+        sequence.insert(sequence.end(), commands.begin(), commands.end());
+        const MegaHandle handle = node->getHandle();
+        return FtpTestClient::rawControlCommands(
+            ftpBaseUrl(link.get()),
+            sequence,
+            [api, handle](const size_t commandIndex, const std::string&)
+            {
+                if (commandIndex == 0)
+                {
+                    api->ftpServerRemoveAllowedNode(handle);
+                }
+            });
+    };
+
+    const FtpExchange onFile = runAfterRevoking(file.get(), {"SIZE\r\n", "DELE\r\n"});
+    ASSERT_EQ(CURLE_OK, onFile.curlCode) << onFile.controlLog;
+    ASSERT_EQ(3u, onFile.replies.size()) << onFile.controlLog;
+    EXPECT_EQ(0u, onFile.replies[0].rfind("250", 0)) << onFile.controlLog;
+    EXPECT_EQ(0u, onFile.replies[1].rfind("550", 0)) << "SIZE reached the revoked file:\n"
+                                                     << onFile.controlLog;
+    EXPECT_EQ(0u, onFile.replies[2].rfind("550", 0)) << "DELE reached the revoked file:\n"
+                                                     << onFile.controlLog;
+    std::unique_ptr<MegaNode> fileAfter(api->getNodeByHandle(file->getHandle()));
+    EXPECT_NE(fileAfter, nullptr) << "DELE deleted the revoked file";
+
+    const FtpExchange onFolder = runAfterRevoking(folder.get(), {"RMD\r\n"});
+    ASSERT_EQ(CURLE_OK, onFolder.curlCode) << onFolder.controlLog;
+    ASSERT_EQ(2u, onFolder.replies.size()) << onFolder.controlLog;
+    EXPECT_EQ(0u, onFolder.replies[1].rfind("550", 0)) << "RMD reached the revoked folder:\n"
+                                                       << onFolder.controlLog;
+    std::unique_ptr<MegaNode> folderAfter(api->getNodeByHandle(folder->getHandle()));
+    EXPECT_NE(folderAfter, nullptr) << "RMD deleted the revoked folder";
+}
+
+/**
+ * The data connection streams only the file the last RETR named, and only while its link is
+ * authorized.
+ *
+ * Streaming starts when the client connects to the data port, after RETR has answered. A RETR
+ * that failed used to leave the file of an earlier RETR in place, and a link revoked in between
+ * was not checked again, so either way the data connection could still deliver a file the session
+ * was no longer allowed to read.
+ *
+ * Nothing is streamed when the test passes. Streaming is what aborts a build with assertions, see
+ * FtpServerDownloadsAFile, so without the fix the test crashes instead of failing an expectation.
+ */
+TEST_F(SdkFtpServerTest, DataConnectionStreamsOnlyAnAuthorizedDownload)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> folder = createFolder(0, "data_connection_folder");
+    ASSERT_NE(folder, nullptr);
+    const std::string canary = "data connection canary";
+    ASSERT_NE(uploadFile(0, "canary.txt", canary, folder.get()), nullptr);
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    // Runs the commands on one connection. After command dataIndex, revokes the folder when asked,
+    // then reads the data port that the PASV at index 1 opened.
+    const auto readAfter = [api, &folder](const std::vector<std::string>& commands,
+                                          const size_t dataIndex,
+                                          const bool revoke,
+                                          std::string& data)
+    {
+        std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(folder.get()));
+        EXPECT_NE(link, nullptr);
+        if (!link)
+        {
+            return FtpExchange{};
+        }
+
+        // The handle directory holds the folder by name, its files are one level below.
+        std::vector<std::string> sequence{"CWD /" + linkToken(link.get()) + "/" +
+                                              base64Handle(folder.get()) + "/" + folder->getName() +
+                                              "\r\n",
+                                          "PASV\r\n"};
+        sequence.insert(sequence.end(), commands.begin(), commands.end());
+        std::string pasvReply;
+        const MegaHandle handle = folder->getHandle();
+        return FtpTestClient::rawControlCommands(
+            ftpBaseUrl(link.get()),
+            sequence,
+            [&, handle](const size_t commandIndex, const std::string& reply)
+            {
+                if (commandIndex == 1)
+                {
+                    pasvReply = reply;
+                }
+
+                if (commandIndex == dataIndex)
+                {
+                    if (revoke)
+                    {
+                        api->ftpServerRemoveAllowedNode(handle);
+                    }
+                    data = FtpTestClient::readPassiveData(pasvReply);
+                }
+            });
+    };
+
+    // The link is revoked between RETR and the data connection.
+    {
+        std::string data;
+        const FtpExchange exchange = readAfter({"RETR canary.txt\r\n"}, 2, true, data);
+        ASSERT_EQ(CURLE_OK, exchange.curlCode) << exchange.controlLog;
+        EXPECT_NE(exchange.controlLog.find("150 "), std::string::npos) << exchange.controlLog;
+        EXPECT_EQ(data.find(canary), std::string::npos) << "A revoked download was streamed";
+    }
+
+    // A RETR that fails after one that succeeded.
+    {
+        std::string data;
+        const FtpExchange exchange =
+            readAfter({"RETR canary.txt\r\n", "RETR missing.txt\r\n"}, 3, false, data);
+        ASSERT_EQ(CURLE_OK, exchange.curlCode) << exchange.controlLog;
+        ASSERT_EQ(4u, exchange.replies.size()) << exchange.controlLog;
+        EXPECT_EQ(0u, exchange.replies[3].rfind("550", 0)) << exchange.controlLog;
+        EXPECT_EQ(data.find(canary), std::string::npos)
+            << "A failed RETR streamed the file of the RETR before it";
+    }
+}
+
+/**
+ * STOR is authorized again when its upload starts.
+ *
+ * STOR only names the destination folder. The data comes later on the data connection, and the
+ * upload starts when that connection closes. The link may be revoked or expire in between, and the
+ * upload must then be refused, the same way a download is refused when its link goes away before
+ * streaming starts. Both forms of STOR are covered: a bare name after changing into the folder,
+ * authorized by the token of the session, and a whole path, authorized by the token it carries.
+ */
+TEST_F(SdkFtpServerTest, StorIsAuthorizedAgainWhenItsUploadStarts)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    MegaApi* api = megaApi[0].get();
+
+    std::unique_ptr<MegaNode> folder = createFolder(0, "stor_reauthorized_folder");
+    ASSERT_NE(folder, nullptr);
+
+    auto server = scopedFtpServer(api);
+    ASSERT_TRUE(server);
+
+    const MegaHandle handle = folder->getHandle();
+    const std::string content = "stor reauthorization payload";
+    const auto store = [&](const std::string& name, const long fileMethod, const bool revoke)
+    {
+        std::unique_ptr<char[]> link(api->ftpServerGetLocalLink(folder.get()));
+        EXPECT_NE(link, nullptr);
+        if (!link)
+        {
+            return FtpExchange{};
+        }
+
+        return FtpTestClient::upload(std::string(link.get()) + "/" + name,
+                                     content,
+                                     fileMethod,
+                                     [api, handle, revoke]()
+                                     {
+                                         if (revoke)
+                                         {
+                                             api->ftpServerRemoveAllowedNode(handle);
+                                         }
+                                     });
+    };
+
+    for (const long fileMethod: {CURLFTPMETHOD_MULTICWD, CURLFTPMETHOD_NOCWD})
+    {
+        SCOPED_TRACE(fileMethod == CURLFTPMETHOD_NOCWD ? "STOR of a whole path" :
+                                                         "STOR of a bare name");
+        const std::string suffix = std::to_string(fileMethod) + ".txt";
+
+        // The final reply comes once the upload has finished, so the node would already exist.
+        const std::string revokedName = "revoked_" + suffix;
+        const FtpExchange revoked = store(revokedName, fileMethod, true);
+        EXPECT_NE(revoked.controlLog.find("150 Opening data connection for storing"),
+                  std::string::npos)
+            << revoked.controlLog;
+        EXPECT_EQ(550, revoked.ftpCode) << revoked.controlLog;
+        std::unique_ptr<MegaNode> revokedNode(api->getChildNode(folder.get(), revokedName.c_str()));
+        EXPECT_EQ(revokedNode, nullptr) << "STOR uploaded into a folder revoked after STOR";
+
+        // Positive control: the same upload without the revoke is stored.
+        const std::string keptName = "kept_" + suffix;
+        const FtpExchange kept = store(keptName, fileMethod, false);
+        EXPECT_EQ(250, kept.ftpCode) << kept.controlLog;
+        std::unique_ptr<MegaNode> keptNode(api->getChildNode(folder.get(), keptName.c_str()));
+        EXPECT_NE(keptNode, nullptr) << "An authorized STOR stored nothing";
+    }
 }
 
 /**

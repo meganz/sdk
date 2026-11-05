@@ -7418,7 +7418,6 @@ protected:
     MegaNode* getBaseFolderNode(std::string path);
     MegaNode* getNodeByFullFtpPath(std::string path);
     bool isFtpSessionAuthorizedForHandle(MegaFTPContext* ftpctx, handle h);
-    bool isFtpTokenAuthorizedForHandle(const std::string& token, handle h);
     void getPermissionsString(int permissions, char* permsString);
 
     // virtual methods:
@@ -7446,6 +7445,9 @@ public:
 
     static void returnFtpCodeAsyncBasedOnRequestError(MegaFTPContext* ftpctx, MegaError *e);
     static void returnFtpCodeAsync(MegaFTPContext* ftpctx, int errorCode, std::string errorMessage = string());
+    // Whether token authorizes the node, through the node itself or one of its served ancestors.
+    // Public so the data server can check a download again when it starts streaming it.
+    bool isFtpTokenAuthorizedForHandle(const std::string& token, handle h);
     // Resolves a path a command carried and authorizes it. A token the path carries authorizes
     // this lookup only, and the session token covers a path without one. authorizingToken, when
     // given, receives the token that was used, for a later check of the same node.
@@ -7492,7 +7494,11 @@ public:
     std::string linkTokenToDownload;
     std::string remotePathToUpload;
     std::string newNameToUpload;
+    // Folder that STOR authorized and the token that authorized it. The upload starts only when the
+    // data connection closes, so it is checked again then. Guarded by mutex_nodeToDownload of the
+    // control context.
     MegaHandle newParentNodeHandle;
+    std::string linkTokenToUpload;
     m_off_t rangeStartREST;
     void sendData();
     bool notifyNewConnectionRequired;

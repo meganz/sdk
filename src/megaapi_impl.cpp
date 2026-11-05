@@ -42454,21 +42454,11 @@ MegaNode* MegaFTPServer::getNodeByFtpPath(MegaFTPContext* ftpctx,
         }
         return toret;
     }
-    else // it should only enter here if path == ""
-    {
-        MegaNode* n = ftpctx->megaApi->getNodeByHandle(ftpctx->cwd);
-        if (!n)
-        {
-            return NULL;
-        }
-        MegaNode *toret = ftpctx->megaApi->getNodeByPath(path.c_str(), n);
-        delete n;
-        if (toret && authorizingToken)
-        {
-            *authorizingToken = ftpctx->linktoken;
-        }
-        return toret;
-    }
+
+    // toAbsoluteFtpPath() turns every other path absolute, so only an empty one is left: a command
+    // sent without its argument. It names no node. Resolving it to the working directory would hand
+    // that node out without the authorization above, after its link was revoked or expired.
+    return NULL;
 }
 
 bool MegaFTPServer::isFtpSessionAuthorizedForHandle(MegaFTPContext* ftpctx, handle h)
@@ -43521,19 +43511,21 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
 
             string nodeToken;
             MegaNode* node = getNodeByFtpPath(ftpctx, ftpctx->arg1, &nodeToken);
+            const bool isFile = node && node->isFile();
+
+            // A RETR that fails still wakes the data channel, so it must not leave the node of an
+            // earlier RETR behind to be streamed in place of the one it named.
+            uv_mutex_lock(&ftpctx->mutex_nodeToDownload);
+            MegaNode* oldNodeToDownload = ftpctx->ftpDataServer->nodeToDownload;
+            ftpctx->ftpDataServer->nodeToDownload = isFile ? node : nullptr;
+            ftpctx->ftpDataServer->linkTokenToDownload = isFile ? nodeToken : string();
+            delete oldNodeToDownload;
+            uv_mutex_unlock(&ftpctx->mutex_nodeToDownload);
+
             if (node)
             {
-                if (node->isFile())
+                if (isFile)
                 {
-                    uv_mutex_lock(&ftpctx->mutex_nodeToDownload);
-
-                    MegaNode *oldNodeToDownload = ftpctx->ftpDataServer->nodeToDownload;
-                    ftpctx->ftpDataServer->nodeToDownload = node;
-                    ftpctx->ftpDataServer->linkTokenToDownload = nodeToken;
-                    delete oldNodeToDownload;
-
-                    uv_mutex_unlock(&ftpctx->mutex_nodeToDownload);
-
                     response = "150 Here comes the file: ";
                     if (auto* name = node->getName())
                     {
@@ -43568,6 +43560,8 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
             }
 
             MegaNode *newParentNode = NULL;
+            handle newParentHandle = UNDEF;
+            string newParentToken;
             size_t seppos = ftpctx->arg1.find_last_of("/");
             ftpctx->ftpDataServer->newNameToUpload = ftpctx->arg1;
             if (seppos == string::npos)
@@ -43577,7 +43571,8 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                 // without this the session could write there whenever the root is itself served.
                 if (isFtpSessionAuthorizedForHandle(ftpctx, ftpctx->cwd))
                 {
-                    ftpctx->ftpDataServer->newParentNodeHandle = ftpctx->cwd;
+                    newParentHandle = ftpctx->cwd;
+                    newParentToken = ftpctx->linktoken;
                 }
                 else
                 {
@@ -43598,10 +43593,10 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                     ftpctx->ftpDataServer->newNameToUpload = ftpctx->ftpDataServer->newNameToUpload.substr(seppos + 1);
                 }
                 string newparentpath = ftpctx->arg1.substr(0, seppos);
-                newParentNode = getNodeByFtpPath(ftpctx, newparentpath);
+                newParentNode = getNodeByFtpPath(ftpctx, newparentpath, &newParentToken);
                 if (newParentNode)
                 {
-                    ftpctx->ftpDataServer->newParentNodeHandle = newParentNode->getHandle();
+                    newParentHandle = newParentNode->getHandle();
                     delete newParentNode;
                 }
                 else
@@ -43609,6 +43604,11 @@ void MegaFTPServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nread, c
                     ftpctx->ftpDataServer->newNameToUpload = ""; //empty
                 }
             }
+
+            uv_mutex_lock(&ftpctx->mutex_nodeToDownload);
+            ftpctx->ftpDataServer->newParentNodeHandle = newParentHandle;
+            ftpctx->ftpDataServer->linkTokenToUpload = newParentToken;
+            uv_mutex_unlock(&ftpctx->mutex_nodeToDownload);
 
             if (ftpctx->ftpDataServer->newNameToUpload.size())
             {
@@ -44463,7 +44463,25 @@ void MegaFTPDataServer::processReceivedData(MegaTCPContext *tcpctx, ssize_t nrea
         LOG_verbose << "FTP Data Channel received invalid read size: " << nread << ". Closing connection";
         if (ftpdatactx->tmpFileName.size())
         {
-            std::unique_ptr<MegaNode> newParentNode {ftpdatactx->megaApi->getNodeByHandle(fds->newParentNodeHandle)};
+            uv_mutex_lock(&fds->controlftpctx->mutex_nodeToDownload);
+            const handle newParentHandle = fds->newParentNodeHandle;
+            const string newParentToken = fds->linkTokenToUpload;
+            uv_mutex_unlock(&fds->controlftpctx->mutex_nodeToDownload);
+
+            // STOR authorized the folder, but the upload starts only now, when the data connection
+            // closes. The link may have been revoked or expired in between.
+            auto ftpServer = dynamic_cast<MegaFTPServer*>(fds->controlftpctx->server);
+            std::unique_ptr<MegaNode> newParentNode;
+            if (ftpServer &&
+                ftpServer->isFtpTokenAuthorizedForHandle(newParentToken, newParentHandle))
+            {
+                newParentNode.reset(ftpdatactx->megaApi->getNodeByHandle(newParentHandle));
+            }
+            else
+            {
+                LOG_warn << "FTP upload refused: its destination folder is no longer authorized";
+            }
+
             if (newParentNode)
             {
                 LOG_debug << "Starting upload of file " << fds->newNameToUpload;
@@ -44540,6 +44558,21 @@ void MegaFTPDataServer::processAsyncEvent(MegaTCPContext *tcpctx)
     {
         if (!ftpdatactx->node || rangeStartREST) //alterantive to || rangeStart, define aborted?
         {
+            // RETR authorized the node, but streaming starts later: when the client connects, or
+            // when REST restarts it. The link may have been revoked or expired in between.
+            auto ftpServer = dynamic_cast<MegaFTPServer*>(fds->controlftpctx->server);
+            if (!ftpServer ||
+                !ftpServer->isFtpTokenAuthorizedForHandle(linkTokenToDownload,
+                                                          nodeToDownload->getHandle()))
+            {
+                LOG_warn << "FTP download refused: its node is no longer authorized";
+                rangeStartREST = 0;
+                ftpdatactx->setControlCodeUponDataClose(550, "Not authorized");
+                uv_mutex_unlock(&fds->controlftpctx->mutex_nodeToDownload);
+                closeConnection(ftpdatactx);
+                return;
+            }
+
             if (!rangeStartREST)
             {
                 LOG_debug << "Initiating node download via port " << fds->port;
