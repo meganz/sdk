@@ -57,6 +57,7 @@ target_sources(test_unit
     TransferQuotaChecker_test.cpp
     Transfer_test.cpp
     Transferstats_test.cpp
+    UserAlerts_test.cpp
     User_test.cpp
     user_attributes_test.cpp
     impl/share_test.cpp

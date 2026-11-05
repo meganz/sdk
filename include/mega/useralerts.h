@@ -28,6 +28,8 @@
 #include "utils.h"
 
 #include <bitset>
+#include <optional>
+#include <unordered_map>
 
 namespace mega {
 
@@ -322,6 +324,55 @@ enum userAlertsSubtype : uint8_t
         static SetTakedown* unserialize(string*, unsigned id);
     };
 
+    // Activity (views and downloads) on a public link owned by the user.
+    // The API sends it only in the sc50 response, with the current totals.
+    struct LinkActivityStats: public Base
+    {
+        handle publicHandle = UNDEF;
+        handle nodeHandle = UNDEF;
+        int64_t views = 0;
+        int64_t downloads = 0;
+        m_time_t firstAccessTime = 0;
+
+        LinkActivityStats(UserAlertRaw& un, unsigned int id);
+        LinkActivityStats(handle ph,
+                          handle nh,
+                          int64_t viewCount,
+                          int64_t downloadCount,
+                          m_time_t firstAccess,
+                          m_time_t timestamp,
+                          unsigned int id);
+        void text(string& header, string& title, MegaClient* mc) override;
+
+        // look up the node of the public link, if it is still unknown
+        void updateEmail(MegaClient* mc) override;
+
+        bool serialize(string*) const override;
+        static LinkActivityStats* unserialize(string*, unsigned id);
+    };
+
+    // Files or folders uploaded to a file request of the user by somebody without a MEGA session
+    struct PublicUpload: public Base
+    {
+        handle parentHandle = UNDEF;
+        vector<handle> fileNodeHandles;
+        vector<handle> folderNodeHandles;
+
+        PublicUpload(UserAlertRaw& un, unsigned int id);
+        PublicUpload(handle ph,
+                     m_time_t timestamp,
+                     unsigned int id,
+                     vector<handle>&& fileHandles,
+                     vector<handle>&& folderHandles);
+        void text(string& header, string& title, MegaClient* mc) override;
+
+        // look up the parent folder and the folder nodes from the uploaded nodes, if still unknown
+        void updateEmail(MegaClient* mc) override;
+
+        bool serialize(string*) const override;
+        static PublicUpload* unserialize(string*, unsigned id);
+    };
+
 #ifdef ENABLE_CHAT
     struct ScheduledMeetingAlert: public Base
     {
@@ -581,16 +632,44 @@ private:
     using notedShNodesMap = map<pair<handle, handle>, ff>; // <<userhandle, parenthandle>,ff>
     notedShNodesMap notedSharedNodes;
     notedShNodesMap deletedSharedNodesStash;
+
+    struct NotedOwnNode
+    {
+        handle nodeHandle;
+        handle parentHandle;
+        m_time_t timestamp;
+        bool isFolder;
+    };
+
+    // New nodes owned by this user, noted while a "t" action packet is processed. They make a
+    // PublicUpload alert only if the packet has the public handle of a file request folder.
+    // Most packets do not have it, and a move or a copy can have a large tree, so the nodes
+    // are only stored here, and grouped only for a packet that has the handle.
+    vector<NotedOwnNode> notedOwnNodes;
+    handle notedPublicUploadFolder = UNDEF;
+    bool notingOwnNodes = false;
     bool notingSharedNodes;
     handle ignoreNodesUnderShare;
+
+    // Node handles by public handle, for link activity alerts. It is absent until
+    // nodeHandleForPublicLink() loads it. procsc_useralert() drops it before and after a catchup,
+    // and clear() drops it. Alerts loaded from the cache after a session resume can also load
+    // it. Then it is kept until the next catchup or logout, and it misses links created later.
+    std::optional<std::unordered_map<handle, handle>> mNodeHandleByPublicHandle;
 
     bool isUnwantedAlert(nameid type, int action);
     bool isConvertReadyToAdd(handle originatinguser) const;
     void convertNotedSharedNodes(bool added);
     void clearNotedSharedMembers();
+    void addPublicUploadAlerts();
+    void clearNotedOwnMembers();
 
     void trimAlertsToMaxCount(); // mark as removed the excess from 200
     void notifyAlert(UserAlert::Base* alert, bool seen, int tag);
+
+    // Adds the nodes of a new alert to the previous one, and deletes the new alert
+    template<typename NodesAlert>
+    void combineNodeAlerts(NodesAlert* previous, NodesAlert* added);
 
     UserAlert::Base* findAlertToCombineWith(const UserAlert::Base* a, nameid t) const;
 
@@ -618,6 +697,9 @@ public:
     // process notification response from MEGA
     bool procsc_useralert(JSON& jsonsc); // sc50
 
+    // Node handle for a public link. The first call loads all the nodes with links.
+    handle nodeHandleForPublicLink(handle publicHandle);
+
     // add an alert - from alert reply or constructed from actionpackets
     void add(UserAlertRaw& un); // from sc50
     void add(UserAlert::Base*); // from action packet or persistence
@@ -632,6 +714,13 @@ public:
     void convertNotedSharedNodes(bool added, handle originatingUser);
     void ignoreNextSharedNodesUnder(handle h);
 
+    // keep track of new nodes of this user in a "t" action packet, and convert them to a
+    // PublicUpload notification
+    void beginNotingOwnNodes();
+    void noteOwnNode(int type, m_time_t timestamp, Node* n);
+    // the "puf" of a "t" action packet, which only uploads to a file request have
+    void notePublicUploadFolder(handle publicHandle);
+    void convertNotedOwnNodes();
 
     // enter provisional mode, added items will be checked for suitability before actually adding
     void startprovisional();

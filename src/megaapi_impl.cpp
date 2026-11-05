@@ -2863,6 +2863,38 @@ MegaUserAlertPrivate::MegaUserAlertPrivate(UserAlert::Base *b, MegaClient* mc)
         }
     }
     break;
+    case name_id::ls:
+    {
+        UserAlert::LinkActivityStats* p = static_cast<UserAlert::LinkActivityStats*>(b);
+        type = TYPE_LINK_ACTIVITY;
+        nodeHandle = p->nodeHandle;
+        if (shared_ptr<Node> node = mc->nodebyhandle(nodeHandle))
+        {
+            nodePath = node->displaypath();
+            nodeName = node->displayname();
+        }
+        numbers.push_back(p->views);
+        numbers.push_back(p->downloads);
+        timestamps.push_back(p->firstAccessTime);
+        handles.push_back(p->publicHandle);
+    }
+    break;
+    case name_id::puu:
+    {
+        UserAlert::PublicUpload* p = static_cast<UserAlert::PublicUpload*>(b);
+        type = TYPE_PUBLIC_UPLOAD;
+        nodeHandle = p->parentHandle;
+        if (shared_ptr<Node> node = mc->nodebyhandle(nodeHandle))
+        {
+            nodePath = node->displaypath();
+            nodeName = node->displayname();
+        }
+        numbers.push_back(static_cast<int64_t>(p->folderNodeHandles.size()));
+        numbers.push_back(static_cast<int64_t>(p->fileNodeHandles.size()));
+        handles.assign(begin(p->folderNodeHandles), end(p->folderNodeHandles));
+        handles.insert(end(handles), begin(p->fileNodeHandles), end(p->fileNodeHandles));
+    }
+    break;
 #ifdef ENABLE_CHAT
     case name_id::mcsmp:
     {
@@ -2979,6 +3011,10 @@ const char *MegaUserAlertPrivate::getTypeString() const
         return "SET_TAKEDOWN";
     case TYPE_SET_TAKEDOWN_REINSTATED:
         return "SET_TAKEDOWN_REINSTATED";
+    case TYPE_LINK_ACTIVITY:
+        return "LINK_ACTIVITY";
+    case TYPE_PUBLIC_UPLOAD:
+        return "PUBLIC_UPLOAD";
     }
     return "<new type>";
 }

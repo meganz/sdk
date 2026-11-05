@@ -3333,6 +3333,12 @@ void MegaClient::exec()
                 switch (static_cast<reqstatus_t>(pendingscUserAlerts->status))
                 {
                     case REQ_SUCCESS:
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                        if (megaTestHooks.interceptSCUserAlertsResponse)
+                        {
+                            megaTestHooks.interceptSCUserAlertsResponse(pendingscUserAlerts->in);
+                        }
+#endif
                         if (*pendingscUserAlerts->in.c_str() == '{')
                         {
                             JSON json;
@@ -5988,7 +5994,10 @@ std::shared_ptr<Node> MegaClient::sc_procActionPacketWithoutCommonTags(JSON& jso
                 // node addition
                 {
                     if (!loggedIntoFolder())
+                    {
                         useralerts.beginNotingSharedNodes();
+                        useralerts.beginNotingOwnNodes();
+                    }
                     handle originatingUser = sc_newnodes(json);
                     mergenewshares(1);
 
@@ -5998,7 +6007,10 @@ std::shared_ptr<Node> MegaClient::sc_procActionPacketWithoutCommonTags(JSON& jso
                     }
 
                     if (!loggedIntoFolder())
+                    {
                         useralerts.convertNotedSharedNodes(true, originatingUser);
+                        useralerts.convertNotedOwnNodes();
+                    }
                 }
             }
             break;
@@ -7273,6 +7285,10 @@ handle MegaClient::sc_newnodes(JSON& json)
 
             case makeNameid("ou"):
                 originatingUser = json.gethandle(USERHANDLE);
+                break;
+
+            case makeNameid("puf"):
+                useralerts.notePublicUploadFolder(json.gethandle(NODEHANDLE));
                 break;
 
             case EOO:
@@ -11227,6 +11243,10 @@ int MegaClient::readnode(JSON* j,
                 if (u != me && !ISUNDEF(u) && !fetchingnodes && !loggedIntoFolder())
                 {
                     useralerts.noteSharedNode(u, t, ts, n.get(), name_id::put);
+                }
+                else if (u == me && !fetchingnodes && !loggedIntoFolder())
+                {
+                    useralerts.noteOwnNode(t, ts, n.get());
                 }
 
                 if (nn && nni >= 0 && nni < int(nn->size()))
