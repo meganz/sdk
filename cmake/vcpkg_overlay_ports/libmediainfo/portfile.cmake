@@ -1,9 +1,12 @@
 string(REGEX REPLACE "^([0-9]+)[.]([1-9])\$" "\\1.0\\2" MEDIAINFO_VERSION "${VERSION}")
+# Pinned to an upstream master commit after v26.10 (merge of PR #2732) to pick up
+# the AVI vprp OOM fix (b7f8850607) and related parser hardening (PR #2730).
+# Switch back to a release tag once a new upstream release includes them.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO MediaArea/MediaInfoLib
-    REF "v${MEDIAINFO_VERSION}"
-    SHA512 861175390962c29e8cc2df6b3bae322db70b6fd068c79b232faf5c2119770ccbdf208abe07e16e69b95340d32bf406058a913d3a4ed986e6bb867b27dc31c8e0
+    REF 5f5b0ae59b9f9a3b65bd9b75eeab356536f8218a
+    SHA512 bf7e24c1092d76a77ff8b716c98c1ac5a336e6632dbe42938cdb78fe0d4d89fcb8b67e7cd95b7de7ca402c034f773a3664853fb227960359cceb2801c8aa1d87
     HEAD_REF master
     PATCHES
         dependencies.diff
