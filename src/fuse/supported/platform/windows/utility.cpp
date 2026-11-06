@@ -1,4 +1,5 @@
 #include <mega/common/platform/date_time.h>
+#include <mega/fuse/common/constants.h>
 #include <mega/fuse/common/inode_info.h>
 #include <mega/fuse/common/logging.h>
 #include <mega/fuse/platform/mount.h>
@@ -165,6 +166,10 @@ FSP_FSCTL_DIR_INFO* translate(FSP_FSCTL_DIR_INFO& destination,
     // Translate name into a wide string.
     auto name = toWideString(source.mName);
 
+    // Name's too long to be reported.
+    if (name.size() > MaxNameLength)
+        return nullptr;
+
     // Compute buffer's length.
     auto size = sizeof(destination) + sizeof(wchar_t) * name.size();
 
@@ -182,6 +187,10 @@ FSP_FSCTL_DIR_INFO* translate(std::vector<uint8_t>& destination,
 
     // Translate the inode's name into a wide-string.
     auto name_ = toWideString(name);
+
+    // Name's too long to be reported.
+    if (name_.size() > MaxNameLength)
+        return nullptr;
 
     // Make sure our buffer is large enough.
     destination.resize(sizeof(*buffer) + sizeof(wchar_t) * name_.size());

@@ -1,5 +1,6 @@
 #include <mega/fuse/common/directory_inode.h>
 #include <mega/fuse/common/inode_info.h>
+#include <mega/fuse/common/logging.h>
 #include <mega/fuse/platform/directory_context.h>
 #include <mega/fuse/platform/utility.h>
 
@@ -138,11 +139,18 @@ void DirectoryContext::get(const std::string& marker,
         if (index >= mOffset && info.mParentID != mDirectory->id())
             continue;
 
+        // Translate this child's description.
+        auto* entry = translate(storage, mount, j->first, info);
+
+        // Couldn't describe the child.
+        if (!entry)
+        {
+            FUSEDebugF("Couldn't describe child: %s", toString(info.mID).c_str());
+            continue;
+        }
+
         // Try and add this child's description to the buffer.
-        if (!FspFileSystemAddDirInfo(translate(storage, mount, j->first, info),
-                                     buffer,
-                                     length,
-                                     &numWritten))
+        if (!FspFileSystemAddDirInfo(entry, buffer, length, &numWritten))
             return;
     }
 

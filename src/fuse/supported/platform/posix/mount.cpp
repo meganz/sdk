@@ -689,6 +689,13 @@ void Mount::readdir(ReadDirectoryFunctions& functions,
         if (isLink(m))
             info.mName.assign(m + 1, '.');
 
+        // Child's name is too long to be reported.
+        if (info.mName.size() > MaxNameLength)
+        {
+            FUSEDebugF("Couldn't describe child: %s", toString(info.mID).c_str());
+            continue;
+        }
+
         struct stat attributes;
 
         // Translate info into something meaningful.
@@ -1148,12 +1155,20 @@ void Mount::invalidateEntry(const std::string& name, InodeID child, InodeID pare
     assert(child);
     assert(parent);
 
+    // No entry can exist with this name.
+    if (name.size() > MaxNameLength)
+        return;
+
     mInvalidator.invalidateEntry(mActivities, map(child), name, map(parent));
 }
 
 void Mount::invalidateEntry(const std::string& name, InodeID parent)
 {
     assert(parent);
+
+    // No entry can exist with this name.
+    if (name.size() > MaxNameLength)
+        return;
 
     mInvalidator.invalidateEntry(mActivities, map(parent), name);
 }
