@@ -17315,7 +17315,29 @@ error MegaClient::trackKey(attr_t keyType, handle uh, const std::string &pubKey)
                 }
                 return API_EKEY;
             }
-            //else --> verify signature, despite fingerprint does not match (it will be checked again later)
+
+            LOG_err << "Failed to track public key in " << User::attr2string(authringType)
+                    << " for user " << userID << ": fingerprint mismatch";
+            app->key_modified(uh, keyType);
+            sendevent(99451, "Key modification detected");
+
+            // A changed signed key is never re-trusted, so the signature check is skipped now.
+            bool downgraded = false;
+            if (authring->getAuthMethod(uh) == AUTH_METHOD_SIGNATURE)
+            {
+                LOG_warn << "Clearing verified status in " << User::attr2string(authringType)
+                         << " for user " << userID << " after a key changed";
+                authring->update(uh, AUTH_METHOD_UNKNOWN);
+                // apply the downgrade right away, don't wait for it to be persisted
+                updateActiveAuthring(authringType, uh, AUTH_METHOD_UNKNOWN);
+                downgraded = true;
+            }
+
+            if (downgraded || temporalAuthring)
+            {
+                updateAuthring(authring, authringType, temporalAuthring, uh);
+            }
+            return API_EKEY;
         }
         else
         {
@@ -25845,7 +25867,8 @@ string KeyManager::computeSymmetricKey(handle user)
     if (!attribute || !attribute->isValid())
     {
         LOG_warn << "Unable to generate symmetric key. Public key not cached.";
-        if (mClient.statecurrent && mClient.mAuthRingsTemp.find(ATTR_CU25519_PUBK) == mClient.mAuthRingsTemp.end())
+        if (mClient.statecurrent &&
+            mClient.mAuthRingsTemp.find(ATTR_AUTHCU255) == mClient.mAuthRingsTemp.end())
         {
             // if statecurrent=true -> contact keys should have been fetched
             // if no temporal authring for Cu25519 -> contact keys should be in cache
@@ -25853,6 +25876,16 @@ string KeyManager::computeSymmetricKey(handle user)
             assert(false);
             mClient.sendevent(99464, "KeyMgr / Ed/Cu retrieval failed");
         }
+        return std::string();
+    }
+
+    // The authring check and the key used must agree: a cached key that replaced the
+    // signature-verified one is not used until its own signature is verified.
+    if (!isCachedCu25519Verified(user, attribute->value()))
+    {
+        LOG_warn << "Unable to generate symmetric key for " << toHandle(user)
+                 << ": cached Cu25519 key is not the signature-verified one";
+
         return std::string();
     }
 
@@ -25876,6 +25909,14 @@ string KeyManager::computeSymmetricKey(handle user)
 
     sharedKey.resize(CryptoPP::AES::BLOCKSIZE);
     return sharedKey;
+}
+
+bool KeyManager::isCachedCu25519Verified(handle user, const std::string& pubKey) const
+{
+    auto it = mClient.mAuthRings.find(ATTR_AUTHCU255);
+    return it != mClient.mAuthRings.end() &&
+           it->second.getAuthMethod(user) == AUTH_METHOD_SIGNATURE &&
+           it->second.getFingerprint(user) == AuthRing::fingerprint(pubKey);
 }
 
 bool KeyManager::decodeRSAKey()
