@@ -10,6 +10,14 @@ vcpkg_download_distfile(
 
 vcpkg_extract_source_archive(SOURCE_PATH
     ARCHIVE "${ARCHIVE}"
+    PATCHES
+        # Official GNU readline 8.3 patches, converted to unified diffs
+        readline83-001.patch
+        readline83-002.patch
+        readline83-003.patch
+        readline83-004.patch
+        readline83-005.patch
+        readline83-006.patch
 )
 
 vcpkg_make_configure(
