@@ -1,4 +1,3 @@
-#include "DefaultedDbTable.h"
 #include "mega/base64.h"
 #include "mega/command.h"
 #include "mega/db.h"
@@ -8,6 +7,7 @@
 #include "mega/share.h"
 #include "mega/testhooks.h"
 #include "mega/transfer.h"
+#include "NodeManagerTestBase.h"
 #include "sdk_test_utils.h"
 #include "utils.h"
 
@@ -425,42 +425,30 @@ TEST_F(MegaClientTest, ExportNodeChecksExportShareBeforeUsingCachedFolderLink)
     EXPECT_TRUE(completionCalled);
 }
 
-// CommandSetPH needs the exported node in the node manager, which needs a DB table.
-class CommandSetPHTest: public ::testing::Test
+// CommandSetPH looks up the exported node in the node manager.
+class CommandSetPHTest: public mt::NodeManagerTest
 {
 protected:
     void SetUp() override
     {
-        auto* table = new mt::DefaultedDbTable(mRng);
-        client->sctable.reset(table);
-        client->mNodeManager.setTable(table);
-
-        addNode(ROOTNODE, 1);
+        mt::NodeManagerTest::SetUp();
         folder = addNode(FOLDERNODE, 2);
     }
 
     void TearDown() override
     {
         folder.reset();
-        client.reset();
+        mt::NodeManagerTest::TearDown();
     }
 
-    std::shared_ptr<Node> addNode(const nodetype_t type, const handle h)
-    {
-        auto node = mt::makeNode(*client, type, NodeHandle().set6byte(h), nullptr);
-        NodeManager::MissingParentNodes missingParentNodes;
-        client->mNodeManager.addNode(node, false, false, missingParentNodes);
-        return node;
-    }
-
-    // Runs CommandSetPH for a writable export of 'folder' on the reply object of the "l" command,
-    // and returns the error passed to the completion.
-    Error replyToWritableExport(const std::string& reply)
+    // Runs CommandSetPH for a writable export of 'node' ('folder' by default) on the reply object
+    // of the "l" command, and returns the error passed to the completion.
+    Error replyToWritableExport(const std::string& reply, Node* node = nullptr)
     {
         Error result = API_EINTERNAL;
         bool completionCalled = false;
         CommandSetPH command(client.get(),
-                             folder.get(),
+                             node ? node : folder.get(),
                              0 /*del*/,
                              0 /*ets*/,
                              true /*writable*/,
@@ -477,7 +465,10 @@ protected:
         JSON json;
         json.pos = reply.c_str();
         EXPECT_TRUE(json.enterobject());
-        command.procresult(Command::Result(Command::CmdObject), json);
+        // Like the framework, a reply counts as parsed only if procresult() returns true and
+        // leaves the position at the end of the object.
+        EXPECT_TRUE(command.procresult(Command::Result(Command::CmdObject), json));
+        EXPECT_TRUE(json.leaveobject());
 
         EXPECT_TRUE(completionCalled);
         return result;
@@ -490,9 +481,6 @@ protected:
     }
 
     const handle ph = 0x123456;
-    mega::PrnGen mRng;
-    mega::MegaApp app;
-    std::shared_ptr<mega::MegaClient> client = mt::makeClient(app);
     std::shared_ptr<Node> folder;
 };
 
@@ -529,6 +517,82 @@ TEST_F(CommandSetPHTest, FailsWithoutWriteKey)
     folder->setpubliclink(ph, 1, 0, false, "");
     EXPECT_EQ(API_EKEY, replyToWritableExport(replyWithKey("-2")));
     EXPECT_TRUE(folder->plink->mAuthKey.empty());
+}
+
+// The reply is for a link the node no longer has (e.g. another session removed or replaced it in
+// the meantime). The key in the reply is not stored on the node, so the export has no key to
+// report and fails instead of finishing with API_OK.
+TEST_F(CommandSetPHTest, FailsWhenNodeHasNoLinkForReply)
+{
+    ASSERT_EQ(nullptr, folder->plink);
+    EXPECT_EQ(API_EKEY, replyToWritableExport(replyWithKey(R"("someAuthKey")")));
+    EXPECT_EQ(nullptr, folder->plink);
+
+    folder->setpubliclink(ph + 1, 1, 0, false, "otherAuthKey");
+    EXPECT_EQ(API_EKEY, replyToWritableExport(replyWithKey(R"("someAuthKey")")));
+    EXPECT_EQ("otherAuthKey", folder->plink->mAuthKey);
+}
+
+TEST_F(CommandSetPHTest, FailsWhenNodeIsGone)
+{
+    std::shared_ptr<Node> gone = mt::makeNode(*client, FOLDERNODE, NodeHandle().set6byte(3));
+    EXPECT_EQ(API_ENOENT, replyToWritableExport(replyWithKey(R"("someAuthKey")"), gone.get()));
+}
+
+// The ph action packet and the ph elements of fetchnodes carry the error code as a string,
+// "w":"-2", where the "l" reply has a number. Both parsers must keep the folder's key, and the rest
+// of the element still applies.
+class PublicLinkElementTest: public mt::NodeManagerTest
+{
+protected:
+    void SetUp() override
+    {
+        mt::NodeManagerTest::SetUp();
+        folder = addNode(FOLDERNODE, 2);
+        folder->setpubliclink(ph, 1, 0, false, "someAuthKey");
+    }
+
+    void TearDown() override
+    {
+        folder.reset();
+        mt::NodeManagerTest::TearDown();
+    }
+
+    // A ph element for 'folder' with a new expiry and the given JSON value for 'w'.
+    std::string elementWithKey(const std::string& w) const
+    {
+        return R"({"h":")" + std::string{Base64Str<MegaClient::NODEHANDLE>(folder->nodehandle)} +
+               R"(","ph":")" + std::string{Base64Str<MegaClient::NODEHANDLE>(ph)} + R"(","w":)" +
+               w + R"(,"ets":5,"ts":1,"u":1})";
+    }
+
+    const handle ph = 0x123456;
+    std::shared_ptr<Node> folder;
+};
+
+TEST_F(PublicLinkElementTest, ActionPacketIgnoresApiErrorCodeAsFolderAuthKey)
+{
+    const std::string packet = elementWithKey(R"("-2")");
+    JSON json;
+    json.pos = packet.c_str();
+    ASSERT_TRUE(json.enterobject()); // the action packet dispatcher has entered the object
+    client->sc_ph(json);
+
+    ASSERT_NE(nullptr, folder->plink);
+    EXPECT_EQ("someAuthKey", folder->plink->mAuthKey);
+    EXPECT_EQ(5, folder->plink->ets);
+}
+
+TEST_F(PublicLinkElementTest, FetchnodesIgnoresApiErrorCodeAsFolderAuthKey)
+{
+    const std::string element = elementWithKey(R"("-2")");
+    JSON json;
+    json.pos = element.c_str();
+    EXPECT_EQ(1, client->procphelement(&json));
+
+    ASSERT_NE(nullptr, folder->plink);
+    EXPECT_EQ("someAuthKey", folder->plink->mAuthKey);
+    EXPECT_EQ(5, folder->plink->ets);
 }
 
 } // namespace

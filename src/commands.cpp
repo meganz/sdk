@@ -6882,41 +6882,51 @@ bool CommandSetPH::procresult(Result r, JSON& json)
 
             case EOO:
             {
-                if (!authKey.empty() && !ISUNDEF(ph))
+                if (authKey.empty() || ISUNDEF(ph))
                 {
-                    // Normally the ph action packet with the same seqtag has already stored the
-                    // write key on the node. When this command changes nothing in the link, the API
-                    // sends no action packet for it and the key may arrive only in this reply, so
-                    // store it here.
-                    std::shared_ptr<Node> n = client->nodebyhandle(h);
-                    if (n && n->plink && n->plink->ph == ph)
-                    {
-                        const std::string oldAuthKey = n->plink->mAuthKey;
-                        n->setpubliclink(ph,
-                                         n->plink->cts,
-                                         n->plink->ets,
-                                         n->plink->takendown,
-                                         authKey);
-                        if (n->plink->mAuthKey != oldAuthKey)
-                        {
-                            n->changed.publiclink = true;
-                            client->mNodeManager.notifyNode(n);
-                        }
+                    exit = true;
+                    break;
+                }
 
-                        // A writable export must report the write key. It is empty here only when
-                        // the API replied with an error code and this session had no key before.
-                        // Fail rather than finish with API_OK and no key.
-                        if (n->plink->mAuthKey.empty())
-                        {
-                            completion(API_EKEY, h, ph);
-                            return true;
-                        }
-                    }
-                    completion(API_OK, h, ph);
+                std::shared_ptr<Node> n = client->nodebyhandle(h);
+                if (!n)
+                {
+                    completion(API_ENOENT, h, ph);
                     return true;
                 }
-                exit = true;
-                break;
+
+                // Normally the ph action packet with the same seqtag has already stored the
+                // write key on the node. When this command changes nothing in the link, the API
+                // sends no action packet for it and the key may arrive only in this reply, so
+                // store it here.
+                const bool linkMatches = n->plink && n->plink->ph == ph;
+                if (linkMatches)
+                {
+                    const std::string oldAuthKey = n->plink->mAuthKey;
+                    n->setpubliclink(ph,
+                                     n->plink->cts,
+                                     n->plink->ets,
+                                     n->plink->takendown,
+                                     authKey);
+                    if (n->plink->mAuthKey != oldAuthKey)
+                    {
+                        n->changed.publiclink = true;
+                        client->mNodeManager.notifyNode(n);
+                    }
+                }
+
+                // A writable export must report the write key of this link. Fail rather than
+                // finish with API_OK and no key: the API replied with an error code and this
+                // session had no key before, or the node no longer has this link.
+                if (!linkMatches || n->plink->mAuthKey.empty())
+                {
+                    LOG_err << "Writable export of " << toNodeHandle(h)
+                            << " has no write key for link " << toNodeHandle(ph);
+                    completion(API_EKEY, h, ph);
+                    return true;
+                }
+                completion(API_OK, h, ph);
+                return true;
             }
             default:
                 if (!json.storeobject())

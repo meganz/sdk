@@ -16,7 +16,7 @@
  * program.
  */
 
-#include "DefaultedDbTable.h"
+#include "NodeManagerTestBase.h"
 #include "utils.h"
 
 #include <gtest/gtest.h>
@@ -67,38 +67,16 @@ struct ProbeNodeKeyUpdate: CommandNodeKeyUpdate
     }
 };
 
-class NodeKeyValidationTest: public ::testing::Test
+class NodeKeyValidationTest: public mt::NodeManagerTest
 {
 protected:
     void SetUp() override
     {
-        // Pure in-memory node manager backed by a stub DB table.
-        auto* table = new mt::DefaultedDbTable(mRng);
-        client->sctable.reset(table);
-        client->mNodeManager.setTable(table);
+        mt::NodeManagerTest::SetUp();
 
         // Add a root so the node manager can host child nodes.
         addNode(ROOTNODE, 1);
     }
-
-    void TearDown() override
-    {
-        client.reset();
-    }
-
-    std::shared_ptr<Node> addNode(const nodetype_t type, const handle h)
-    {
-        auto node = mt::makeNode(*client, type, NodeHandle().set6byte(h), nullptr);
-
-        NodeManager::MissingParentNodes missingParentNodes;
-        client->mNodeManager.addNode(node, false, false, missingParentNodes);
-
-        return node;
-    }
-
-    mega::PrnGen mRng;
-    mega::MegaApp app;
-    std::shared_ptr<mega::MegaClient> client = mt::makeClient(app);
 };
 
 TEST_F(NodeKeyValidationTest, KeyAppliedReflectsKeyLength)

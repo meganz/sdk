@@ -3,9 +3,9 @@
  * @brief Unit tests for MAC comparison functions used in upload deduplication.
  */
 
-#include "DefaultedDbTable.h"
 #include "DefaultedFileAccess.h"
 #include "megaapi_impl.h"
+#include "NodeManagerTestBase.h"
 #include "utils.h"
 
 #include <gtest/gtest.h>
@@ -533,15 +533,12 @@ TEST(MacComparison, ReadErrorWinsWhenReadAlsoCancelsToken)
 namespace
 {
 
-class UploadDedupMacTest: public ::testing::Test
+class UploadDedupMacTest: public mt::NodeManagerTest
 {
 protected:
     void SetUp() override
     {
-        // Pure in-memory node manager backed by a stub DB table.
-        auto* table = new mt::DefaultedDbTable(mRng);
-        client->sctable.reset(table);
-        client->mNodeManager.setTable(table);
+        mt::NodeManagerTest::SetUp();
 
         // A real local file, since the function opens the path through client->fsaccess.
         // Contents and size are irrelevant beyond being non-empty: a pre-cancelled token stops
@@ -568,18 +565,14 @@ protected:
     void TearDown() override
     {
         mNode.reset();
-        client.reset();
         std::remove(mFileName);
+        mt::NodeManagerTest::TearDown();
     }
 
     const char* mFileName{"MacComparison_uploadDedup.tmp"};
     LocalPath mPath;
     FileFingerprint mLocalFp;
     std::shared_ptr<Node> mNode;
-
-    PrnGen mRng;
-    MegaApp app;
-    std::shared_ptr<MegaClient> client = mt::makeClient(app);
 };
 
 } // anonymous namespace
