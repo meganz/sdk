@@ -17,6 +17,7 @@
 #include <mega/file_service/file_service_result.h>
 #include <mega/file_service/file_service_result_or.h>
 #include <mega/file_service/file_verification.h>
+#include <mega/fuse/common/constants.h>
 #include <mega/fuse/common/inode_info.h>
 #include <mega/fuse/common/mount_flags.h>
 #include <mega/fuse/common/mount_result.h>
@@ -38,6 +39,7 @@
 #include <ios>
 #include <malloc.h>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -587,6 +589,61 @@ TEST_P(FUSEPlatformTests, delete_file_succeeds)
 
     EXPECT_FALSE(ClientW()->get("/x/s/sf0"));
     EXPECT_FALSE(fs::exists(MountPathO() / "sf0"));
+}
+
+TEST_P(FUSEPlatformTests, find_files_skips_overlong_names)
+{
+    // Names are measured in UTF-16 units: each of these characters needs two.
+    const std::string character = "\xF0\x9F\x98\x80";
+
+    std::string name255;
+    std::string name256;
+
+    for (auto i = 0u; i < MaxNameLength / 2; ++i)
+        name255 += character;
+
+    name256 = name255 + character;
+    name255 += "a";
+
+    // Long enough that the size of its directory entry overflows a UINT16.
+    const auto nameWrap =
+        std::string((0x10000 - sizeof(FSP_FSCTL_DIR_INFO)) / sizeof(wchar_t), 'c');
+
+    // Create a directory to contain our children.
+    const auto parent = randomName();
+
+    ASSERT_EQ(ClientW()->makeDirectory(parent, "/x/s").errorOr(API_OK), API_OK);
+
+    // Create children, witness last so we know when the others are visible.
+    const auto parentPath = "/x/s/" + parent;
+
+    for (const auto& name: {name255, name256, nameWrap, std::string("witness")})
+        ASSERT_EQ(ClientW()->makeDirectory(name, parentPath).errorOr(API_OK), API_OK);
+
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            std::error_code error;
+
+            return fs::exists(MountPathW() / parent / "witness", error);
+        },
+        mDefaultTimeout));
+
+    // Enumerate the directory's entries.
+    std::set<std::string> names;
+
+    auto info = WIN32_FIND_DATAW();
+    auto handle = FindFirstFileP(MountPathW() / parent / "*", &info);
+
+    ASSERT_TRUE(handle);
+
+    for (auto more = true; more; more = FindNextFileW(handle.get(), &info) != FALSE)
+        names.emplace(fromWideString(info.cFileName));
+
+    EXPECT_EQ(GetLastError(), ERROR_NO_MORE_FILES);
+
+    // Overlong names are skipped, everything else is listed.
+    EXPECT_EQ(names, (std::set<std::string>{".", "..", name255, "witness"}));
 }
 
 TEST_P(FUSEPlatformTests, find_first_file_fails_when_no_match)

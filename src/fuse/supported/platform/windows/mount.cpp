@@ -292,7 +292,8 @@ try
         return STATUS_OBJECT_NAME_NOT_FOUND;
 
     // Latch the child's description.
-    translate(info, *this, ref->info());
+    if (!translate(info, *this, ref->info()))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
 
     // Let the caller know the request was successful.
     return STATUS_SUCCESS;
