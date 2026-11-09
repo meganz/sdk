@@ -46,8 +46,10 @@ Some common development tools should be available in the system to be able to bu
 Ensure you have installed Visual Studio, with the necessary components for building C++ sources, and the Windows SDK on your system:
 
  - [Visual Studio 2022](https://visualstudio.microsoft.com/vs/)
- - MSVC v142
+ - MSVC v143
  - Windows 10 SDK (10.0.22621.0)
+
+**Note**: ARM64 builds require MSVC v143 14.40 (Visual Studio 2022 17.10) or newer.
 
 #### MacOS
 

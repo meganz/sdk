@@ -19,10 +19,7 @@ Logger::Logger(const char* subsystemName)
 {
 }
 
-std::runtime_error Logger::error(const char* filename,
-                                 const char* format,
-                                 unsigned int line,
-                                 ...) const
+LoggedError Logger::error(const char* filename, const char* format, unsigned int line, ...) const
 {
     std::va_list arguments;
 
@@ -34,7 +31,7 @@ std::runtime_error Logger::error(const char* filename,
     va_end(arguments);
 
     // Instantiate exception.
-    std::runtime_error exception(message);
+    LoggedError exception(message);
 
     // Emit log message.
     log(filename, message, line, logError);

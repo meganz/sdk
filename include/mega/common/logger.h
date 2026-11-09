@@ -13,6 +13,19 @@ namespace mega
 namespace common
 {
 
+// Exception returned by Logger::error().
+//
+// It is a distinct type rather than std::runtime_error itself because the MSVC 14.4x STL marks the
+// standard exception classes [[nodiscard]]. Logger::error() is designed to be called both as
+// `throw LogErrorF(...)` and as a plain log statement whose result is dropped. With a nodiscard
+// return type every log-only call would raise C4834, which /WX turns into an error. [[nodiscard]]
+// is not inherited, so returning this subclass keeps both usages warning-free.
+class LoggedError: public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+}; // LoggedError
+
 class Logger
 {
     // The name of the subsystem we're logging for.
@@ -28,10 +41,7 @@ public:
     Logger& operator=(const Logger& rhs) = delete;
 
     // Emit an error message.
-    std::runtime_error error(const char* filename,
-                             const char* format,
-                             unsigned int line,
-                             ...) const;
+    LoggedError error(const char* filename, const char* format, unsigned int line, ...) const;
 
     // Emit a log message.
     void log(const char* filename,
