@@ -5367,6 +5367,11 @@ void MegaClient::locallogout(bool removecaches, [[maybe_unused]] bool keepSyncsC
 #ifdef USE_MEDIAINFO
     mediaFileInfo = MediaFileInfo();
 #endif
+    // drop pending Set/SetElement notifications before destroying the objects
+    // they point to, otherwise notifypurgesets() / notifypurgesetelements() /
+    // updatescsets() / updatescsetelements() would dereference dangling pointers
+    setnotify.clear();
+    setelementnotify.clear();
     mSets.clear();
     mSetElements.clear();
     stopSetPreview();
@@ -21627,6 +21632,13 @@ bool MegaClient::procaesp(JSON& j)
 
         if (ok)
         {
+            // Sets/SetElements notified before this point (e.g. by `asp`/`ass` action
+            // packets queued while notifypurge() was blocked during fetchnodes) point
+            // into the maps replaced below and would be left dangling, drop them, the
+            // app will reload all Sets after fetchnodes anyway
+            setnotify.clear();
+            setelementnotify.clear();
+
             // save new data
             mSets.swap(newSets);
             mSetElements.swap(newElements);
