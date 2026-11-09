@@ -768,6 +768,12 @@ bool Node::serialize(string* d) const
 // decrypt attrstring and check magic number prefix
 byte* Node::decryptattr(SymmCipher* key, const char* attrstring, size_t attrstrlen)
 {
+    if (!key)
+    {
+        LOG_err << "decryptattr: no cipher available to decrypt node attributes";
+        return nullptr;
+    }
+
     if (attrstrlen)
     {
         int l = int(attrstrlen * 3 / 4 + 3);

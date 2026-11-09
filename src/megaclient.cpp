@@ -21739,10 +21739,13 @@ size_t MegaClient::decryptAllSets(map<handle, Set>& newSets, map<handle, element
                 e = decryptElementData(itE->second, itS->second.key());
                 if (e != API_OK)
                 {
-                    LOG_err << "Failed to decrypt element attributes. "
-                            << "Element id = " << toHandle(itE->first) << ", Element key << " << Base64::btoa(itE->second.key())
-                            << ", Set id = " << toHandle(itS->first) << ", Set key = " << Base64::btoa(itS->second.key()) << ", e = " << e;
-                    assert(false && "failed to decrypt Element attributes"); // failed to decrypt Element attributes
+                    // Not asserting here: in public Set preview the Element data comes from
+                    // another user, so a failure to decrypt it is a valid (untrusted input) path
+                    LOG_err << "Failed to decrypt element data. "
+                            << "Element id = " << toHandle(itE->first)
+                            << ", Element key length = " << itE->second.key().size()
+                            << ", Set id = " << toHandle(itS->first)
+                            << ", Set key length = " << itS->second.key().size() << ", e = " << e;
 
                     itE = itEls->second.erase(itE);
                     continue;
@@ -21767,8 +21770,10 @@ size_t MegaClient::decryptAllSets(map<handle, Set>& newSets, map<handle, element
                     if (!itE->second.nodeMetadata())
                     {
                         LOG_err << "Invalid node for element. "
-                                << "Element id = " << toHandle(itE->first) << ", Element key << " << Base64::btoa(itE->second.key())
-                                << ", Set id = " << toHandle(itS->first) << ", Set key = " << Base64::btoa(itS->second.key());
+                                << "Element id = " << toHandle(itE->first)
+                                << ", Element key length = " << itE->second.key().size()
+                                << ", Set id = " << toHandle(itS->first)
+                                << ", Set key length = " << itS->second.key().size();
                         itE = itEls->second.erase(itE);
                         continue;
                     }
@@ -21817,7 +21822,16 @@ error MegaClient::decryptSetData(Set& s)
         }
 
         // decrypt Set key using the master key
+        const size_t encryptedKeyLength = s.key().size();
         s.setKey(decryptKey(s.key(), key));
+        if (s.key().size() != SETNODEKEYLENGTH)
+        {
+            // decryptKey() returns an empty string for a non block-aligned input
+            LOG_err << "Sets: Set key rejected [encrypted length = " << encryptedKeyLength
+                    << ", decrypted length = " << s.key().size()
+                    << ", Set id = " << toHandle(s.id()) << "]";
+            return API_EKEY;
+        }
     }
 
     // decrypt attrs
@@ -21842,8 +21856,29 @@ error MegaClient::decryptElementData(SetElement& el, const string& setKey)
         return API_EINTERNAL;
     }
 
-    tmpnodecipher.setkey(&setKey);
+    if (!tmpnodecipher.setkey(&setKey))
+    {
+        LOG_err << "Sets: Set key has invalid length " << setKey.size()
+                << " when decrypting Element key [el.id = " << toHandle(el.id())
+                << ", set = " << toHandle(el.set()) << "]";
+        return API_EKEY;
+    }
+
+    const size_t encryptedKeyLength = el.key().size();
     el.setKey(decryptKey(el.key(), tmpnodecipher));
+
+    // The decrypted Element key is the key of the referenced file node, and it will be used
+    // to set up a SymmCipher (which only accepts 16 or 32 bytes). Reject anything else here,
+    // so that an invalid key (e.g. supplied by the owner of a shared Set) never reaches
+    // the crypto primitives.
+    if (el.key().size() != FILENODEKEYLENGTH && el.key().size() != FOLDERNODEKEYLENGTH)
+    {
+        // decryptKey() returns an empty string for a non block-aligned input
+        LOG_err << "Sets: Element key rejected [encrypted length = " << encryptedKeyLength
+                << ", decrypted length = " << el.key().size() << ", el.id = " << toHandle(el.id())
+                << ", set = " << toHandle(el.set()) << "]";
+        return API_EKEY;
+    }
 
     // decrypt attrs
     if (el.hasEncrAttrs())
@@ -21861,6 +21896,13 @@ error MegaClient::decryptElementData(SetElement& el, const string& setKey)
 
 string MegaClient::decryptKey(const string& encryptedKey, SymmCipher& cipher) const
 {
+    // AES-CBC without padding requires whole blocks. Not logging here: callers
+    // know the context (Set / Element id) and report the rejection themselves.
+    if (encryptedKey.empty() || (encryptedKey.size() % SymmCipher::BLOCKSIZE) != 0)
+    {
+        return string();
+    }
+
     unique_ptr<byte[]> decrKey(new byte[encryptedKey.size()]{0});
     std::copy_n(encryptedKey.begin(), encryptedKey.size(), decrKey.get());
     if (!cipher.cbc_decrypt(decrKey.get(), encryptedKey.size()))
@@ -22187,6 +22229,13 @@ bool MegaClient::decryptNodeMetadata(SetElement::NodeMetadata& nodeMeta,
                                      const string& encryptionKey)
 {
     SymmCipher* cipher = getRecycledTemporaryNodeCipher(&encryptionKey);
+    if (!cipher) // key length not accepted by SymmCipher (only 16 or 32 bytes are valid)
+    {
+        LOG_err << "Sets: invalid key length " << encryptionKey.size()
+                << " when decrypting node attributes. Node Handle = " << toNodeHandle(nodeMeta.h);
+        return false;
+    }
+
     std::unique_ptr<byte[]> buf;
     buf.reset(Node::decryptattr(cipher, nodeMeta.at.c_str(), nodeMeta.at.size()));
     if (!buf)
