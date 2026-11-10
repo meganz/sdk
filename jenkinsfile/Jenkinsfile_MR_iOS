@@ -173,6 +173,8 @@ pipeline {
                         timeout(time: 200, unit: 'MINUTES')
                     }
                     steps{
+                        // iOS develop defaults to prebuilt SDK and MEGAchat. Build them from the checked-out sources.
+                        sh "./scripts/switch-sdk-mode.sh dev"
                         sh "bundle config set --local path 'vendor/bundle'"
                         sh "bundle install"
                         dir("${megachat_sources_workspace}/src"){
