@@ -4750,10 +4750,10 @@ void expectLeakAndNoGlobalCleanup(const char* cell,
  * @brief SDK-6515: a WS upload engine leaked at locallogout (a worker parked in a blocking file
  * read) still owns a live libcurl easy handle. Destroying the last MegaApi — and with it the
  * process's last CurlHttpIO — must therefore NOT run curl_global_cleanup(): the orphan's later
- * ~WsConn -> curl_easy_cleanup() would run against a torn-down TLS backend, and on Windows
- * curl_global_cleanup() also WSACleanup()s under any socket call the orphan is parked in (it
- * frees secur32 and NULLs Curl_pSecFn, which Schannel then dereferences unguarded: a
- * deterministic access violation). Nothing is freed observably on Linux/OpenSSL, so the oracle
+ * ~WsConn, which destroys its libcurl handles, would run against a torn-down TLS backend, and on
+ * Windows curl_global_cleanup() also WSACleanup()s under any socket call the orphan is parked in
+ * (it NULLs Curl_pSecFn, which Schannel then dereferences unguarded: an access violation the next
+ * time the orphan calls SSPI). Nothing is freed observably on Linux/OpenSSL, so the oracle
  * is the ordering seam in ~CurlHttpIO, not a crash.
  *
  * Both premises are checked (non-fatally, so the account reclaim below always runs) BEFORE the
@@ -4871,8 +4871,8 @@ TEST_F(SdkWsUploadTest, LeakedEngineOutlivesCurlGlobalCleanup)
                "may have quiesced and the intentional-leak branch may never have run — SDK-6515";
         EXPECT_FALSE(cleanupPerformed.load())
             << "curl_global_cleanup() ran while a WS upload engine leaked at locallogout still "
-               "owns a live libcurl easy handle: the orphan's deferred curl_easy_cleanup() now "
-               "runs against a torn-down TLS backend (deterministic access violation on "
+               "owns a live libcurl easy handle: the orphan's deferred libcurl teardown now runs "
+               "against a torn-down TLS backend (an access violation on its next SSPI call on "
                "Schannel) — SDK-6515";
     }
     LOG_info << "[LeakedEngineOutlivesCurlGlobalCleanup] blockedReads=" << blockedReads->load()
@@ -4881,9 +4881,9 @@ TEST_F(SdkWsUploadTest, LeakedEngineOutlivesCurlGlobalCleanup)
              << " sharedProcess=" << sharedProcess;
 
     // Unpark the orphan and let its read return BEFORE the reclaim below re-initialises libcurl:
-    // on develop/Windows its curl_easy_cleanup() against the torn-down TLS backend is the access
-    // violation this cell exists to provoke, and a new CurlHttpIO would repopulate Curl_pSecFn
-    // first. The seam assertions above are the verdict on every platform.
+    // on an unfixed Windows build its libcurl teardown against the torn-down TLS backend is the
+    // access violation this cell exists to provoke, and a new CurlHttpIO would repopulate
+    // Curl_pSecFn first. The seam assertions above are the verdict on every platform.
     releaseReader.set_value();
     const bool readDone = WaitFor(
         [readReturned]()

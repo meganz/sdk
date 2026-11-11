@@ -1696,14 +1696,14 @@ void MegaClient::wsLocallogoutCleanup()
         {
             LOG_err << "WsUpload: engine workers did not quiesce at locallogout — "
                        "intentionally leaking the engine to avoid an unbounded thread "
-                       "join (stuck filesystem IO?) (Cluster E, S12)"
+                       "join (worker blocked in file IO or in a TLS send) (Cluster E, S12)"
                     << " [liveWorkers=" << m_wsEngine->liveWorkerCount()
                     << " managerLive=" << m_wsEngine->managerThreadLive()
                     << " elapsedMs=" << phaseMs() << "]";
-            // SDK-6515: the orphaned worker still owns a live libcurl easy handle and runs
-            // curl_easy_cleanup() when it unblocks, so libcurl's global state must now outlive
+            // SDK-6515: the orphaned worker still owns a live libcurl easy handle and destroys
+            // its libcurl handles when it unblocks, so libcurl's global state must now outlive
             // every CurlHttpIO — curl_global_cleanup() would tear the TLS backend down under
-            // that handle (deterministic access violation on Schannel).
+            // that handle (an access violation the next time the orphan calls SSPI on Schannel).
             CurlHttpIO::keepGlobalStateAlive();
             MEGA_WS_LSAN_IGNORE(m_wsEngine.release());
         }
