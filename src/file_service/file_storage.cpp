@@ -143,6 +143,10 @@ bool FileStorage::removeFile(FileID id, std::nothrow_t)
     if (mFilesystem->unlinklocal(path))
         return true;
 
+    // There's nothing to remove as nothing exists at the file's path.
+    if (auto file = mFilesystem->newfileaccess(false); !file->isfile(path) && !file->isfolder(path))
+        return true;
+
     // Couldn't remove the file from storage.
     FSWarningF("Couldn't remove file: %s", path.toPath(false).c_str());
 
