@@ -96,7 +96,9 @@ macro(load_sdklib_libraries)
             target_link_libraries(SDKlib PRIVATE Readline::Readline)
 
             # Curses is needed by Readline
+            # The vcpkg ncurses port only ships the wide-character build (libncursesw).
             set(CURSES_NEED_NCURSES TRUE)
+            set(CURSES_NEED_WIDE TRUE)
             find_package(Curses REQUIRED)
             target_include_directories(SDKlib PRIVATE ${CURSES_INCLUDE_DIRS})
             target_compile_options(SDKlib PRIVATE ${CURSES_CFLAGS})

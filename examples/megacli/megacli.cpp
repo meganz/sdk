@@ -11769,7 +11769,7 @@ void megacli()
         saved_line = rl_copy_text(0, rl_end);
 
         // remove prompt
-        rl_save_prompt();
+        rl_set_prompt("");
         rl_replace_line("", 0);
         rl_redisplay();
 #endif
