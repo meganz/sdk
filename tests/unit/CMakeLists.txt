@@ -40,6 +40,7 @@ target_sources(test_unit
     Logging_test.cpp
     MediaProperties_test.cpp
     MegaApi_test.cpp
+    KeyManagerPendingInShares_test.cpp
     NodeKeyValidation_test.cpp
     NodesMatchedByFsid_test.cpp
     JSON_test.cpp

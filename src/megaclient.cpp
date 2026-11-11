@@ -467,6 +467,13 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
                      << toNodeHandle(s->h);
             auth = false;
         }
+        else if (s->outgoing == 0 && checkaccess(n.get(), OWNERPRELOGIN))
+        {
+            // Inbound share keys are only valid for nodes shared with us.
+            LOG_warn << "Attempt to set an inbound sharekey on an own node foiled: "
+                     << toNodeHandle(s->h);
+            auth = false;
+        }
 
         // if the sharekey can decrypt encrypted node's attributes (if still encrypted)...
         if (auth && n->testShareKey(s->key))
@@ -695,6 +702,15 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
                         {
                             n->inshare.reset(new Share(finduser(s->peer, 1), s->access, s->ts, NULL));
                             n->inshare->user->sharing.insert(n->nodehandle);
+
+                            // The key for this inshare may have been received before the share
+                            // itself. Retry its promotion once this batch of action packets is
+                            // processed.
+                            if (statecurrent &&
+                                mKeyManager.isUnverifiedInShare(n->nodehandle, s->peer))
+                            {
+                                mKeyManager.requestPendingInSharesPromotion();
+                            }
                         }
 
                         if (notify)
@@ -5767,6 +5783,19 @@ void MegaClient::sc_procEoo(std::unique_lock<recursive_mutex>& nodeTreeIsChangin
               << " finished.  More to follow: " << insca_notlast;
     mergenewshares(1);
     applykeys();
+
+    // An inshare whose key was pending may have been merged in this batch.
+    // We can promote it now.
+    if (mKeyManager.takePendingInSharesPromotionRequest() && mKeyManager.promotePendingInShares())
+    {
+        LOG_debug << "Promoting pending inshares after processing action packets";
+        mKeyManager.commit(
+            [this]()
+            {
+                // Changes to apply in the commit
+                mKeyManager.promotePendingInShares();
+            }); // No completion callback in this case
+    }
 
     // with actionpacket spoonfeeding, just finishing a batch does not mean we
     // are up to date yet - keep going while "ir":1
@@ -24385,6 +24414,37 @@ bool KeyManager::addPendingOutShare(handle sharehandle, std::string uid)
 
 bool KeyManager::addPendingInShare(std::string sharehandle, handle userHandle, std::string encrytedKey)
 {
+    handle nodeHandle = 0;
+    Base64::atob(sharehandle.c_str(), (byte*)&nodeHandle, MegaClient::NODEHANDLE);
+
+    switch (checkPendingInShareBinding(nodeHandle, userHandle))
+    {
+        case PendingInShareBinding::OWN_NODE:
+            // Keys for own nodes are never received from other users
+            LOG_err << "Discarding inshare key for node " << sharehandle << " from "
+                    << toHandle(userHandle) << ": node is in own tree";
+            return false;
+
+        case PendingInShareBinding::SENDER_MISMATCH:
+        {
+            // Do not let a user who has not shared the node replace the key sent by someone else
+            // (typically the sharer) while it is still pending.
+            auto it = mPendingInShares.find(sharehandle);
+            if (it != mPendingInShares.end() && it->second.first != userHandle)
+            {
+                LOG_warn << "Not replacing pending inshare key for node " << sharehandle << " from "
+                         << toHandle(it->second.first) << " with a key from "
+                         << toHandle(userHandle) << ": node not shared by the sender";
+                return false;
+            }
+            break;
+        }
+
+        case PendingInShareBinding::VALID:
+        case PendingInShareBinding::UNKNOWN:
+            break;
+    }
+
     mPendingInShares[sharehandle] = pair<handle, string>(userHandle, encrytedKey);
     return true;
 }
@@ -24676,7 +24736,6 @@ void KeyManager::propagateKeysForNestedShares(handle promotedNodeHandle,
 bool KeyManager::promotePendingShares()
 {
     bool attributeUpdated = false;
-    bool newshares = false;
     std::vector<std::string> keysToDelete;
 
     for (const auto& [nodehandle, newShareeUIDList]: mPendingOutShares)
@@ -24714,6 +24773,57 @@ bool KeyManager::promotePendingShares()
         keysToDelete.clear();
     }
 
+    if (promotePendingInShares())
+    {
+        attributeUpdated = true;
+    }
+
+    return attributeUpdated;
+}
+
+KeyManager::PendingInShareBinding KeyManager::checkPendingInShareBinding(handle nodeHandle,
+                                                                         handle sender)
+{
+    std::shared_ptr<Node> node =
+        mClient.mNodeManager.getNodeByHandle(NodeHandle().set6byte(nodeHandle));
+    if (!node)
+    {
+        // The node may arrive later (e.g. the key was received before the node itself)
+        return PendingInShareBinding::UNKNOWN;
+    }
+
+    // Share keys for our own nodes are never received from other users
+    if (mClient.checkaccess(node.get(), OWNERPRELOGIN))
+    {
+        return PendingInShareBinding::OWN_NODE;
+    }
+
+    // Only the user who shared the (nearest) inshare with us can send keys for nodes within it.
+    // This covers inshare roots, nested inshares and keys propagated for nested shares (see
+    // propagateKeysForNestedShares()).
+    for (const Node* p = node.get(); p; p = p->parent.get())
+    {
+        if (p->inshare)
+        {
+            if (!p->inshare->user)
+            {
+                return PendingInShareBinding::UNKNOWN;
+            }
+            return p->inshare->user->userhandle == sender ? PendingInShareBinding::VALID :
+                                                            PendingInShareBinding::SENDER_MISMATCH;
+        }
+    }
+
+    // Not in own tree and no inshare in the ancestry: the inshare has not been merged yet
+    return PendingInShareBinding::UNKNOWN;
+}
+
+bool KeyManager::promotePendingInShares()
+{
+    bool attributeUpdated = false;
+    bool newshares = false;
+    std::vector<std::string> keysToDelete;
+
     for (const auto& it : mPendingInShares)
     {
         handle nodeHandle = 0;
@@ -24721,6 +24831,34 @@ bool KeyManager::promotePendingShares()
 
         handle userHandle = it.second.first;
         std::string encryptedShareKey = it.second.second;
+
+        // Make sure the key is bound to a node that the sender has actually shared with us.
+        switch (checkPendingInShareBinding(nodeHandle, userHandle))
+        {
+            case PendingInShareBinding::VALID:
+                break;
+
+            case PendingInShareBinding::OWN_NODE:
+                LOG_err << "Discarding pending inshare key for node " << toNodeHandle(nodeHandle)
+                        << " from " << toHandle(userHandle) << ": node is in own tree";
+                keysToDelete.push_back(it.first);
+                attributeUpdated = true;
+                continue;
+
+            case PendingInShareBinding::SENDER_MISMATCH:
+                // Not applied, but not discarded either: it cannot be ruled out that the key
+                // becomes valid later (e.g. local tree not up to date, nested shares involving
+                // other accounts). It is replaced if the sharer sends a key for the same node.
+                LOG_debug << "Skipping pending inshare key for node " << toNodeHandle(nodeHandle)
+                          << " from " << toHandle(userHandle) << ": node not shared by the sender";
+                continue;
+
+            case PendingInShareBinding::UNKNOWN:
+                LOG_verbose << "Keeping pending inshare key for node " << toNodeHandle(nodeHandle)
+                            << " from " << toHandle(userHandle)
+                            << ": node or its share not available yet";
+                continue;
+        }
 
         auto skit = mShareKeys.find(nodeHandle);
         if (!verificationRequired(userHandle))
@@ -24834,6 +24972,13 @@ bool KeyManager::isUnverifiedInShare(handle nodeHandle, handle userHandle)
     return false;
 }
 
+bool KeyManager::takePendingInSharesPromotionRequest()
+{
+    bool requested = mPendingInSharesPromotionRequested;
+    mPendingInSharesPromotionRequested = false;
+    return requested;
+}
+
 void KeyManager::loadShareKeys()
 {
     for (const auto& it : mShareKeys)
@@ -24844,6 +24989,13 @@ void KeyManager::loadShareKeys()
         std::shared_ptr<Node> n = mClient.nodebyhandle(sharehandle);
         if (n && !n->sharekey)
         {
+            // Do not set the share key on own nodes that are not shared (no outshares, pending
+            // outshares or folder links).
+            if (!n->isShared() && mClient.checkaccess(n.get(), OWNERPRELOGIN))
+            {
+                continue;
+            }
+
             std::unique_ptr<NewShare> newShare(new NewShare(sharehandle, n->inshare ? 0 : -1,
                                                      UNDEF, ACCESS_UNKNOWN,
                                                      0, (byte *)shareKey.data()));
@@ -24900,6 +25052,7 @@ void KeyManager::reset()
     mPostRegistration = false;
     nextQueue.clear();
     activeQueue.clear();
+    mPendingInSharesPromotionRequested = false;
 }
 
 string KeyManager::toString() const
