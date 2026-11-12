@@ -7799,9 +7799,21 @@ namespace mega
             return true;
         }
 
+        // The countdown hooks below inject errors only into binary requests sent to storage
+        // servers: transfer and streaming chunks, and file attribute uploads. The reqstat request
+        // is also a binary POST, but it goes to the API server. Normally it is sent once and the
+        // client then keeps a GET open to the reqstat server, which does not pass through the
+        // hook. While the reqstat server fails, the client sends a new reqstat POST after every
+        // failure, and those must not consume the countdowns.
+        static bool isStorageServerRequest(const HttpReq& req)
+        {
+            const bool toApiServer = req.httpio && req.posturl.rfind(req.httpio->APIURL, 0) == 0;
+            return req.type == REQ_BINARY && !toApiServer;
+        }
+
         static bool onHttpReqPost509(HttpReq* req)
         {
-            if (!req || req->type != REQ_BINARY || countdownToOverquota-- != 0)
+            if (!req || !isStorageServerRequest(*req) || countdownToOverquota-- != 0)
                 return false;
 
             req->httpstatus = 509;
@@ -7815,7 +7827,7 @@ namespace mega
             if (!req)
                 return false;
 
-            if (req->type == REQ_BINARY)
+            if (isStorageServerRequest(*req))
             {
                 if (countdownTo404-- == 0) {
                     req->httpstatus = 404;
@@ -7848,7 +7860,10 @@ namespace mega
 
         static bool onHttpReqPostTimeout(HttpReq* req)
         {
-            if (req->type == REQ_BINARY)
+            if (!req)
+                return false;
+
+            if (isStorageServerRequest(*req))
             {
                 if (countdownToTimeout-- == 0) {
                     req->lastdata = Waiter::ds;
@@ -8905,6 +8920,78 @@ TEST_F(SdkTest, SdkTestCloudraidTransferResumeFromNonRaid)
 }
 #endif
 
+/**
+ * @brief TEST_F SdkTestDebugHooksIgnoreReqstatRequests
+ *
+ * The hooks that inject errors into transfer requests after a countdown must not count the
+ * reqstat request. During a reqstat outage the client sends it again after every failure, and
+ * counting those retries made SdkTestOverquotaCloudraid and SdkTestOverquotaNonCloudraid fail.
+ */
+#ifdef DEBUG
+TEST_F(SdkTest, SdkTestDebugHooksIgnoreReqstatRequests)
+{
+    LOG_info << "___TEST SdkTestDebugHooksIgnoreReqstatRequests";
+    ASSERT_TRUE(DebugTestHook::resetForTests()) << "SDK test hooks are not enabled in release mode";
+    const auto hooksCleanup = makeScopedDestructor(
+        []
+        {
+            DebugTestHook::resetForTests();
+        });
+
+    // HttpReq::post() sets the request's HttpIO before it calls the hook, and the hooks only read
+    // its API URL, so an HttpIO that sends nothing is enough: no client or login is needed.
+    struct NoopHttpIO: HttpIO
+    {
+        void post(HttpReq*, const char*, size_t) override {}
+
+        void cancel(HttpReq*) override {}
+
+        m_off_t postpos(void*) override
+        {
+            return 0;
+        }
+
+        bool doio() override
+        {
+            return false;
+        }
+
+        void setuseragent(string*) override {}
+
+        void addevents(Waiter*, int) override {}
+    } httpio;
+
+    // Same URL and content type as the reqstat request sent by MegaClient::exec().
+    HttpReq reqstat(true);
+    reqstat.type = REQ_BINARY;
+    reqstat.httpio = &httpio;
+    reqstat.posturl = httpio.APIURL + "cs/rs?sid=x";
+
+    // A download chunk request to a storage server.
+    HttpReq chunk(true);
+    chunk.type = REQ_BINARY;
+    chunk.httpio = &httpio;
+    chunk.posturl = "https://gfs.userstorage.mega.co.nz/dl/x/0-1023";
+
+    DebugTestHook::countdownToOverquota = 0;
+    EXPECT_FALSE(DebugTestHook::onHttpReqPost509(&reqstat));
+    EXPECT_EQ(DebugTestHook::countdownToOverquota, 0);
+    EXPECT_TRUE(DebugTestHook::onHttpReqPost509(&chunk));
+    EXPECT_EQ(DebugTestHook::countdownToOverquota, -1);
+
+    DebugTestHook::countdownTo404 = 0;
+    EXPECT_FALSE(DebugTestHook::onHttpReqPostError(&reqstat));
+    EXPECT_EQ(DebugTestHook::countdownTo404, 0);
+    EXPECT_TRUE(DebugTestHook::onHttpReqPostError(&chunk));
+    EXPECT_EQ(DebugTestHook::countdownTo404, -1);
+
+    DebugTestHook::countdownToTimeout = 0;
+    EXPECT_FALSE(DebugTestHook::onHttpReqPostTimeout(&reqstat));
+    EXPECT_EQ(DebugTestHook::countdownToTimeout, 0);
+    EXPECT_TRUE(DebugTestHook::onHttpReqPostTimeout(&chunk));
+    EXPECT_EQ(DebugTestHook::countdownToTimeout, -1);
+}
+#endif
 
 /**
 * @brief TEST_F SdkTestOverquotaNonCloudraid
