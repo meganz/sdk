@@ -1,0 +1,130 @@
+Restore the MSVC (cl.exe) code paths that upstream removed in
+https://pdfium-review.googlesource.com/c/pdfium/+/127990 and
+https://pdfium-review.googlesource.com/c/pdfium/+/127991 (bug 389951208,
+January/February 2025). Upstream only builds pdfium with clang (clang-cl on
+Windows); this overlay builds it with the MSVC toolset, so the explicit MSVC
+branches are needed again:
+
+ - byteorder.h: _byteswap_ushort/_byteswap_ulong instead of __builtin_bswap*.
+ - immediate_crash.h: __debugbreak() instead of inline asm (not available on
+   x64 cl.exe).
+ - safe_math_shared_impl.h: cl.exe has no __builtin_*_overflow, use the
+   portable checked-math implementation like the wasm build does. Upstream
+   dropped this MSVC fallback separately, in 864375ab (July 2025).
+ - compiler_specific.h: __declspec(noinline) for NOINLINE.
+ - fx_memory_wrappers.h: MSVC's debug STL instantiates the allocator with its
+   own internal types, so the static_assert only holds in release builds.
+
+--- a/core/fxcrt/byteorder.h
++++ b/core/fxcrt/byteorder.h
+@@ -10,28 +10,43 @@
+ #include "build/build_config.h"
+ #include "core/fxcrt/span.h"
+ 
++#if defined(COMPILER_MSVC)
++#include <stdlib.h>
++#endif
++
+ namespace fxcrt {
+ 
+ namespace internal {
+ 
++#if defined(COMPILER_MSVC) && !defined(__clang__)
++// TODO(thestig): See
++// https://developercommunity.visualstudio.com/t/Mark-some-built-in-functions-as-constexp/362558
++// https://developercommunity.visualstudio.com/t/constexpr-byte-swapping-optimization/983963
++#define FXCRT_BYTESWAPS_CONSTEXPR
++#else
++#define FXCRT_BYTESWAPS_CONSTEXPR constexpr
++#endif
++
+ // Returns a value with all bytes in |x| swapped, i.e. reverses the endianness.
+ // TODO(thestig): Once C++23 is available, replace with std::byteswap.
+-inline constexpr uint16_t ByteSwap(uint16_t x) {
++inline FXCRT_BYTESWAPS_CONSTEXPR uint16_t ByteSwap(uint16_t x) {
+ #if defined(COMPILER_MSVC) && !defined(__clang__)
+-#error "MSVC is not supported."
++  return _byteswap_ushort(x);
+ #else
+   return __builtin_bswap16(x);
+ #endif
+ }
+ 
+-inline constexpr uint32_t ByteSwap(uint32_t x) {
++inline FXCRT_BYTESWAPS_CONSTEXPR uint32_t ByteSwap(uint32_t x) {
+ #if defined(COMPILER_MSVC) && !defined(__clang__)
+-#error "MSVC is not supported."
++  return _byteswap_ulong(x);
+ #else
+   return __builtin_bswap32(x);
+ #endif
+ }
+ 
++#undef FXCRT_BYTESWAPS_CONSTEXPR
++
+ }  // namespace internal
+ 
+ // NOTE: Prefer From*() methods when data is known to be aligned.
+--- a/core/fxcrt/compiler_specific.h
++++ b/core/fxcrt/compiler_specific.h
+@@ -29,6 +29,8 @@
+ #define NOINLINE [[clang::noinline]]
+ #elif defined(COMPILER_GCC) && HAS_ATTRIBUTE(noinline)
+ #define NOINLINE __attribute__((noinline))
++#elif defined(COMPILER_MSVC)
++#define NOINLINE __declspec(noinline)
+ #else
+ #define NOINLINE
+ #endif
+--- a/core/fxcrt/fx_memory_wrappers.h
++++ b/core/fxcrt/fx_memory_wrappers.h
+@@ -33,9 +33,11 @@
+ template <class T, void* Alloc(size_t, size_t), void Free(void*)>
+ struct FxPartitionAllocAllocator {
+  public:
++#if !defined(COMPILER_MSVC) || defined(NDEBUG)
+   static_assert(std::is_arithmetic<T>::value || std::is_enum<T>::value ||
+                     IsFXDataPartitionException<T>::value,
+                 "Only numeric types allowed in this partition");
++#endif
+ 
+   using value_type = T;
+   using pointer = T*;
+--- a/core/fxcrt/immediate_crash.h
++++ b/core/fxcrt/immediate_crash.h
+@@ -85,7 +85,13 @@
+ 
+ #elif defined(COMPILER_MSVC)
+ 
+-#if defined(ARCH_CPU_ARM64)
++#if !defined(__clang__)
++
++// MSVC x64 doesn't support inline asm, so use the MSVC intrinsic.
++#define TRAP_SEQUENCE1_() __debugbreak()
++#define TRAP_SEQUENCE2_()
++
++#elif defined(ARCH_CPU_ARM64)
+ 
+ // Windows ARM64 uses "BRK #F000" as its breakpoint instruction, and
+ // __debugbreak() generates that in both VC++ and clang.
+@@ -100,7 +106,7 @@
+ #define TRAP_SEQUENCE1_() asm volatile("int3")
+ #define TRAP_SEQUENCE2_() asm volatile("ud2")
+ 
+-#endif  // defined(ARCH_CPU_ARM64)
++#endif  // __clang__
+ 
+ #else
+ 
+--- a/core/fxcrt/numerics/safe_math_shared_impl.h
++++ b/core/fxcrt/numerics/safe_math_shared_impl.h
+@@ -13,7 +13,8 @@
+ #include "build/build_config.h"
+ #include "core/fxcrt/numerics/safe_conversions.h"
+ 
+-#if defined(__asmjs__) || defined(__wasm__)
++#if defined(__asmjs__) || defined(__wasm__) || \
++    (defined(_MSC_VER) && !defined(__clang__))
+ // Optimized safe math instructions are incompatible with asmjs.
+ #define BASE_HAS_OPTIMIZED_SAFE_MATH (0)
+ #else

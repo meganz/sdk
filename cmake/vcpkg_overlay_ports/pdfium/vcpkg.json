@@ -1,18 +1,20 @@
 {
   "name": "pdfium",
-  "version": "6778",
-  "port-version": 1,
+  "version": "8078",
+  "port-version": 0,
   "description": "Library to render PDF files",
   "homepage": "https://pdfium.googlesource.com/pdfium/",
-  "license": " Apache-2.0",
+  "license": "BSD-3-Clause",
   "dependencies": [
     {"name" : "vcpkg-cmake", "host" : true },
     {"name": "vcpkg-cmake-config", "host": true },
+    "freetype",
+    {"name": "harfbuzz", "default-features": false},
     "icu",
     "lcms",
     "libjpeg-turbo",
-    "openjpeg",
     "libpng",
-    "freetype"
+    "openjpeg",
+    "zlib"
   ]
 }

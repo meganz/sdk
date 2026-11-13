@@ -108,6 +108,12 @@ target_sources_conditional(test_unit
 )
 
 target_sources_conditional(test_unit
+    FLAG USE_PDFIUM
+    PRIVATE
+    PdfiumReader_test.cpp
+)
+
+target_sources_conditional(test_unit
     FLAG ENABLE_ISOLATED_GFX
     PRIVATE
     Isolatedprocess_test.cpp
