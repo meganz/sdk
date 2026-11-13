@@ -25,6 +25,7 @@
 #include <mega/fuse/platform/request.h>
 #include <mega/fuse/platform/service_context.h>
 #include <mega/fuse/platform/utility.h>
+#include <mega/testhooks.h>
 
 #include <cassert>
 #include <chrono>
@@ -77,11 +78,6 @@ public:
 template<typename Derived>
 class RespondOnExceptionBase
 {
-    Derived& rebind()
-    {
-        return static_cast<Derived&>(*this);
-    }
-
     // What request were we executing?
     Request mRequest;
 
@@ -91,11 +87,17 @@ class RespondOnExceptionBase
     // So we can tell if we're being destroyed due to an exception.
     int mUncaughtExceptions;
 
+    // What error code should we report to the kernel?
+    //
+    // Stored here as the subclass is already destroyed when our destructor runs.
+    const int mErrorCode;
+
 protected:
-    RespondOnExceptionBase(Request request, const char* requestType):
+    RespondOnExceptionBase(Request request, const char* requestType, int errorCode = 0):
         mRequest(std::move(request)),
         mRequestType(requestType),
-        mUncaughtExceptions(std::uncaught_exceptions())
+        mUncaughtExceptions(std::uncaught_exceptions()),
+        mErrorCode(errorCode)
     {}
 
     ~RespondOnExceptionBase()
@@ -110,8 +112,12 @@ protected:
                    mRequest.get(),
                    exceptionMessage().c_str());
 
+        // The request has already been replied to.
+        if (mRequest.replied())
+            return;
+
         // Ask subclass to respond to the kernel.
-        rebind().reply(mRequest);
+        Derived::reply(mRequest, mErrorCode);
     }
 }; // RespondOnExceptionBase
 
@@ -124,16 +130,15 @@ class RespondOnException<int>: RespondOnExceptionBase<RespondOnException<int>>
     // So RespondOnExceptionBase can call reply(...).
     friend class RespondOnExceptionBase;
 
-    // What error code should we report to the kernel?
-    const int mErrorCode;
-
     // Called to send our error code to the kernel.
-    void reply(Request&) {}
+    static void reply(Request& request, int errorCode)
+    {
+        request.replyError(errorCode);
+    }
 
 public:
     RespondOnException(int errorCode, Request request, const char* requestType):
-        RespondOnExceptionBase(std::move(request), requestType),
-        mErrorCode(errorCode)
+        RespondOnExceptionBase(std::move(request), requestType, errorCode)
     {}
 }; // RespondOnException<int>
 
@@ -144,7 +149,7 @@ class RespondOnException<void>: RespondOnExceptionBase<RespondOnException<void>>
     friend class RespondOnExceptionBase;
 
     // Called to respond to the kernel.
-    void reply(Request& request)
+    static void reply(Request& request, int)
     {
         request.replyNone();
     }
@@ -154,6 +159,55 @@ public:
         RespondOnExceptionBase(std::move(request), requestType)
     {}
 }; // RespondOnException<void>
+
+// This class ensures that the kernel gets a reply when the callback of an
+// asynchronous request is destroyed before it replies. This happens when the
+// callback throws, as the File Service swallows the exception, or when the
+// callback is never called.
+//
+// Share one instance between all copies of the callback.
+class RespondOnDestruction
+{
+    // Keeps the mount and its session alive until we have replied.
+    Activity mActivity;
+
+    // What error code should we report to the kernel?
+    const int mErrorCode;
+
+    // What request are we waiting to complete?
+    Request mRequest;
+
+    // What type of request are we waiting to complete?
+    const char* mRequestType;
+
+public:
+    RespondOnDestruction(Activity activity,
+                         int errorCode,
+                         Request request,
+                         const char* requestType):
+        mActivity(std::move(activity)),
+        mErrorCode(errorCode),
+        mRequest(std::move(request)),
+        mRequestType(requestType)
+    {}
+
+    RespondOnDestruction(const RespondOnDestruction&) = delete;
+
+    RespondOnDestruction& operator=(const RespondOnDestruction&) = delete;
+
+    ~RespondOnDestruction()
+    {
+        // The request has already been replied to.
+        if (mRequest.replied())
+            return;
+
+        // Leave a log message for debugging.
+        FUSEErrorF("Couldn't complete %s request: %p", mRequestType, mRequest.get());
+
+        // Let the kernel know that the request has failed.
+        mRequest.replyError(mErrorCode);
+    }
+}; // RespondOnDestruction
 
 void Mount::access(Request request, MountInodeID inode, int mask)
 {
@@ -253,6 +307,8 @@ void Mount::doUnlink(Request request,
 void Mount::lookup(Request request, MountInodeID parent, const std::string& name)
 {
     RespondOnException<int> responder(EIO, request, "lookup");
+
+    DEBUG_TEST_HOOK_FUSE_REQUEST("lookup");
 
     // Reject if the originating process is self
     if (isSelfForbidden(request))
@@ -368,8 +424,12 @@ void Mount::fsync(Request request, MountInodeID, bool, fuse_file_info& info)
     // Sanity.
     assert(context);
 
+    // Make sure the kernel gets a reply even if flushed throws or is never called.
+    auto fallback =
+        std::make_shared<RespondOnDestruction>(mActivities.begin(), EIO, request, "fsync");
+
     // Called when our flush has completed.
-    auto flushed = [request](auto&, auto result) mutable
+    auto flushed = [fallback, request](auto&, auto result) mutable
     {
         request.replyError(translate(result));
     }; // flushed
@@ -381,6 +441,8 @@ void Mount::fsync(Request request, MountInodeID, bool, fuse_file_info& info)
 void Mount::getattr(Request request, MountInodeID inode)
 {
     RespondOnException<int> responder(EIO, request, "getattr");
+
+    DEBUG_TEST_HOOK_FUSE_REQUEST("getattr");
 
     // Reject if the originating process is self
     if (isSelfForbidden(request))
@@ -416,6 +478,10 @@ void Mount::mkdir(Request request, MountInodeID parent, const std::string& name,
 
 void Mount::mknod(Request request, MountInodeID parent, const std::string& name, mode_t mode)
 {
+    RespondOnException<int> responder(EIO, request, "mknod");
+
+    DEBUG_TEST_HOOK_FUSE_REQUEST("mknod");
+
     // Reject if the originating process is self
     if (isSelfForbidden(request))
         return request.replyError(EPERM);
@@ -586,6 +652,8 @@ void Mount::read(Request request,
 {
     RespondOnException<int> responder(EIO, request, "read");
 
+    DEBUG_TEST_HOOK_FUSE_REQUEST("read");
+
     // Reject if the originating process is self
     if (isSelfForbidden(request))
         return request.replyError(EPERM);
@@ -596,8 +664,12 @@ void Mount::read(Request request,
     // Sanity.
     assert(context);
 
+    // Make sure the kernel gets a reply even if read throws or is never called.
+    auto fallback =
+        std::make_shared<RespondOnDestruction>(mActivities.begin(), EIO, request, "read");
+
     // Called when our read has completed.
-    auto read = [request](auto&, auto result) mutable
+    auto read = [fallback, request](auto&, auto result) mutable
     {
         // Couldn't read the file.
         if (!result)
@@ -1063,8 +1135,12 @@ void Mount::write(Request request,
     // Sanity.
     assert(context);
 
+    // Make sure the kernel gets a reply even if written throws or is never called.
+    auto fallback =
+        std::make_shared<RespondOnDestruction>(mActivities.begin(), EIO, request, "write");
+
     // Called when our write has completed.
-    auto written = [data, request](auto&, auto result) mutable
+    auto written = [data, fallback, request](auto&, auto result) mutable
     {
         // Couldn't write any data to the file.
         if (!result)
