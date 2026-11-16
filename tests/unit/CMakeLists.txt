@@ -8,6 +8,7 @@ target_sources(test_unit
     DefaultedFileAccess.h
     DefaultedFileSystemAccess.h
     FsNode.h
+    NodeManagerTestBase.h
     NotImplemented.h
     utils.h
     WsUploadFilenoHarness.h

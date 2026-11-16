@@ -6583,6 +6583,152 @@ TEST_F(SdkTest, SdkTestWritableLinkForFileIsRejected)
     ASSERT_EQ(nullptr, fileNode->getWritableLinkAuthKey()) << "Auth key stored for a file node";
 }
 
+/**
+ * @brief TEST_F SdkTest.SdkTestWritableFolderLinkKeepsAuthKeyWhenExpiryChanges
+ *
+ * - Login 1 account (made PRO: link expiry is PRO-only) and a second session of the same account
+ * - Create a folder and a writable link to it, which gives the write key
+ * - Export it again, still writable, with an expiry:
+ *   - the request must report the same write key
+ *   - both sessions must keep the write key and see the new expiry
+ * - A guest logged into the link with the write key can create a subfolder
+ *
+ * The API answers a second "w":"1" on a link that already has a write key with an error code in
+ * the 'w' field ("-2"), which was stored and reported as the write key. Found by QA as FILE-27
+ * (ATT-3175): `rclone link --expire 720h` on a writable folder link.
+ */
+TEST_F(SdkTest, SdkTestWritableFolderLinkKeepsAuthKeyWhenExpiryChanges)
+{
+    LOG_info << "___TEST WritableFolderLinkKeepsAuthKeyWhenExpiryChanges___";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    // link expiry is a PRO feature
+    auto accountRestorer = scopedToPro(*megaApi[0]);
+    ASSERT_EQ(result(accountRestorer), API_OK);
+
+    // a second session of the same account, to check what other sessions store
+    ASSERT_NO_FATAL_FAILURE(loginSameAccountsForTest(0));
+    const unsigned otherIdx = 1;
+
+    std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+    const MegaHandle folderHandle = createFolder(0, "writable-link-expiry", rootnode.get());
+    ASSERT_NE(UNDEF, folderHandle);
+    std::unique_ptr<MegaNode> folderNode{megaApi[0]->getNodeByHandle(folderHandle)};
+    ASSERT_THAT(folderNode, ::testing::NotNull());
+
+    // writable link without expiry: the API creates the write key
+    RequestTracker createTracker(megaApi[0].get());
+    megaApi[0]->exportNode(folderNode.get(),
+                           0,
+                           true /*writable*/,
+                           false /*megaHosted*/,
+                           &createTracker);
+    ASSERT_EQ(API_OK, createTracker.waitForResult());
+    ASSERT_NE(nullptr, createTracker.request->getPrivateKey()) << "No write key for a new link";
+    const std::string authKey{createTracker.request->getPrivateKey()};
+    const std::string link{createTracker.request->getLink()};
+
+    // same link, still writable, now with an expiry
+    const int64_t expiry = m_time() + 30 * 24 * 3600;
+    RequestTracker expiryTracker(megaApi[0].get());
+    megaApi[0]->exportNode(folderNode.get(),
+                           expiry,
+                           true /*writable*/,
+                           false /*megaHosted*/,
+                           &expiryTracker);
+    ASSERT_EQ(API_OK, expiryTracker.waitForResult());
+    ASSERT_NE(nullptr, expiryTracker.request->getPrivateKey()) << "Write key lost";
+    EXPECT_EQ(authKey, expiryTracker.request->getPrivateKey()) << "Write key not reported";
+
+    folderNode.reset(megaApi[0]->getNodeByHandle(folderHandle));
+    ASSERT_THAT(folderNode, ::testing::NotNull());
+    EXPECT_EQ(expiry, folderNode->getExpirationTime());
+    ASSERT_NE(nullptr, folderNode->getWritableLinkAuthKey()) << "Write key lost";
+    EXPECT_EQ(authKey, folderNode->getWritableLinkAuthKey()) << "Write key not kept";
+
+    // the other session gets the same update through the ph action packet
+    ASSERT_TRUE(WaitFor(
+        [this, folderHandle, expiry]()
+        {
+            std::unique_ptr<MegaNode> n{megaApi[otherIdx]->getNodeByHandle(folderHandle)};
+            return n && n->getExpirationTime() == expiry;
+        },
+        60 * 1000))
+        << "Second session did not see the new expiry";
+    std::unique_ptr<MegaNode> otherNode{megaApi[otherIdx]->getNodeByHandle(folderHandle)};
+    ASSERT_THAT(otherNode, ::testing::NotNull());
+    ASSERT_NE(nullptr, otherNode->getWritableLinkAuthKey()) << "Second session lost the write key";
+    EXPECT_EQ(authKey, otherNode->getWritableLinkAuthKey()) << "Second session: wrong write key";
+
+    // the kept key is the real write key: a guest logged into the link with it can write
+    const unsigned guestIdx = 2;
+    mApi.resize(guestIdx + 1);
+    megaApi.resize(guestIdx + 1);
+    configureTestInstance(guestIdx, "", "", false /*checkCredentials*/);
+
+    RequestTracker loginToFolderTracker{megaApi[guestIdx].get()};
+    megaApi[guestIdx]->loginToFolder(link.c_str(), authKey.c_str(), &loginToFolderTracker);
+    ASSERT_EQ(API_OK, loginToFolderTracker.waitForResult()) << "Guest: login to " << link;
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(guestIdx));
+
+    std::unique_ptr<MegaNode> guestRoot{megaApi[guestIdx]->getRootNode()};
+    ASSERT_THAT(guestRoot, ::testing::NotNull());
+    ASSERT_EQ(folderHandle, guestRoot->getHandle());
+    RequestTracker createSubfolderTracker(megaApi[guestIdx].get());
+    megaApi[guestIdx]->createFolder("written-by-guest", guestRoot.get(), &createSubfolderTracker);
+    ASSERT_EQ(API_OK, createSubfolderTracker.waitForResult()) << "Guest: cannot write with the key";
+}
+
+/**
+ * @brief TEST_F SdkTest.SdkTestFolderLinkReadOnlyToWritableGivesAuthKey
+ *
+ * - Login 1 account
+ * - Create a folder and a read-only link to it, without expiry: no write key
+ * - Export it again as writable, still without expiry:
+ *   - the link stays the same
+ *   - the request reports the write key, and the node has the same key
+ *
+ * The second export changes nothing in the link itself. Older API versions sent no ph action
+ * packet for it, so the write key came only in the response to the "l" command.
+ */
+TEST_F(SdkTest, SdkTestFolderLinkReadOnlyToWritableGivesAuthKey)
+{
+    LOG_info << "___TEST FolderLinkReadOnlyToWritableGivesAuthKey___";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+    const MegaHandle folderHandle = createFolder(0, "read-only-to-writable-link", rootnode.get());
+    ASSERT_NE(UNDEF, folderHandle);
+    std::unique_ptr<MegaNode> folderNode{megaApi[0]->getNodeByHandle(folderHandle)};
+    ASSERT_THAT(folderNode, ::testing::NotNull());
+
+    RequestTracker readOnlyTracker(megaApi[0].get());
+    megaApi[0]->exportNode(folderNode.get(),
+                           0,
+                           false /*writable*/,
+                           false /*megaHosted*/,
+                           &readOnlyTracker);
+    ASSERT_EQ(API_OK, readOnlyTracker.waitForResult());
+    ASSERT_EQ(nullptr, readOnlyTracker.request->getPrivateKey()) << "Write key for read-only link";
+    const std::string link{readOnlyTracker.request->getLink()};
+
+    RequestTracker writableTracker(megaApi[0].get());
+    megaApi[0]->exportNode(folderNode.get(),
+                           0,
+                           true /*writable*/,
+                           false /*megaHosted*/,
+                           &writableTracker);
+    ASSERT_EQ(API_OK, writableTracker.waitForResult());
+    EXPECT_EQ(link, writableTracker.request->getLink()) << "Link changed";
+    ASSERT_NE(nullptr, writableTracker.request->getPrivateKey()) << "Write key not reported";
+    const std::string authKey{writableTracker.request->getPrivateKey()};
+
+    folderNode.reset(megaApi[0]->getNodeByHandle(folderHandle));
+    ASSERT_THAT(folderNode, ::testing::NotNull());
+    ASSERT_NE(nullptr, folderNode->getWritableLinkAuthKey()) << "Write key not stored";
+    EXPECT_EQ(authKey, folderNode->getWritableLinkAuthKey());
+}
+
 string localpathToUtf8Leaf(const LocalPath& itemlocalname)
 {
     return itemlocalname.leafName().toPath(false);
