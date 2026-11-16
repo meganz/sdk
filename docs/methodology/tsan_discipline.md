@@ -44,7 +44,7 @@ Recommended TSAN_OPTIONS (matches the Jenkinsfile lines ~420):
 ## Surface filter vs full sweep
 
 The full TSAN sweep is expensive. For per-commit gates, use the
-12-cell **WS-upload surface filter** (matches the Jenkinsfile
+15-cell **WS-upload surface filter** (matches the Jenkinsfile
 `TSAN_SURFACE_FILTER` — the single source of truth; this list mirrors it):
 
 ```
@@ -60,13 +60,16 @@ SdkWsUploadTest.LocallogoutCancelsBlackholedHandshake         # SDK-6476 stop-aw
 SdkWsUploadTest.LeakedEngineOutlivesCurlGlobalCleanup        # SDK-6515 leaked engine vs curl_global_cleanup at logout
 SdkWsUploadTest.QuitWithSendParkedWorkerTwoApis              # SDK-6515 two-MegaApi quit, send-parked worker
 SdkWsUploadTest.LocallogoutThenQuitWithSendParkedWorker      # SDK-6515 logout then quit, send-parked worker
+SdkWsUploadTest.LeakedReaderDoesNotUseDestroyedClientAtFirstOpen # SDK-6515 leaked reader, first open
+SdkWsUploadTest.LeakedReaderDoesNotUseDestroyedClientAtPeriodicStat # SDK-6515 leaked reader, periodic stat
+SdkWsUploadTest.LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure # SDK-6515 leaked worker, pinned-URL invalidation
 ```
 
 This is the minimum surface that exercises the WS pool + worker thread
 + session URL fallback + watchdog + quota-hold paths where new races
 would land. (History: 4-cell through S11; S12 added the watchdog pair;
-SDK-6298 added the two quota cells; SDK-6476 the stop-aware handshake cell; SDK-6515 the leaked-engine cell and the two
-send-parked quit cells.)
+SDK-6298 added the two quota cells; SDK-6476 the stop-aware handshake cell; SDK-6515 the leaked-engine cell, the two
+send-parked quit cells and the three cells that park a leaked worker past the engine's stop check.)
 
 For final session sweeps, extend with the full `SdkWsUploadTest.*`
 suite at lower n.
@@ -125,7 +128,7 @@ input. Lines unique to one input are flagged.
 
 ## Coverage today vs expansion ideas
 
-**What the surface filter actually exercises today.** The 12 cells of
+**What the surface filter actually exercises today.** The 15 cells of
 `TSAN_SURFACE_FILTER` (`ActivePoolUsesParallelConnections`,
 `InvalidPinnedSessionFallsBackToFreshSession`, `OverquotaDuringTransfer`,
 `RepeatedPauseResumeMixedPools`, `AckStallForceReconnectsHungConnection`,
@@ -135,7 +138,10 @@ input. Lines unique to one input are flagged.
 `LocallogoutCancelsBlackholedHandshake`,
 `LeakedEngineOutlivesCurlGlobalCleanup`,
 `QuitWithSendParkedWorkerTwoApis`,
-`LocallogoutThenQuitWithSendParkedWorker`; the live MR
+`LocallogoutThenQuitWithSendParkedWorker`,
+`LeakedReaderDoesNotUseDestroyedClientAtFirstOpen`,
+`LeakedReaderDoesNotUseDestroyedClientAtPeriodicStat`,
+`LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure`; the live MR
 Jenkinsfiles are the source of truth) together cover the WS pool lifecycle,
 worker thread spin-up/tear-down, session URL fallback, pause/resume rotation,
 the ack-stall and tail-completion watchdogs, overquota / quota-hold

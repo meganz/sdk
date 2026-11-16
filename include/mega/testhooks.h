@@ -655,6 +655,16 @@ namespace mega {
         Requeue,
     };
 
+    // SDK-6515: the WS engine sites that use MegaClient after the engine's stop check, as reported
+    // by onWsPastStopGateForTesting and onWsClientUseForTesting. Always-compiled, like the WS enums
+    // above.
+    enum class WsClientUseSite
+    {
+        FirstOpen, // WsUploadFile::readData, first open: mClient.fsaccess->newfileaccess()
+        PeriodicStat, // WsUploadFile::readData, periodic stat: mClient.fsaccess->newfileaccess()
+        InvalidatePinned, // UploadEngine::Impl::invalidatePinnedSessionUrl: wsPostToClientThread
+    };
+
     struct MegaTestHooks
     {
         // O-13: guards whole-struct assignment (e.g. `globalMegaTestHooks = MegaTestHooks();`
@@ -749,6 +759,16 @@ namespace mega {
         // lambda sleeps to simulate the stuck read; the locallogout path must stay
         // bounded regardless.
         std::function<void(std::uint32_t /*fileno*/)> onWsUploadBlockingReadForTesting;
+        // SDK-6515 seams around each WsClientUseSite, on the worker thread. id is the upload's
+        // fileno (for InvalidatePinned, the first victim's). onWsPastStopGateForTesting fires once
+        // the site has passed the engine's stop check, with the upload mutex released, and may
+        // block: a parked worker is in the state of one descheduled there. onWsClientUseForTesting
+        // fires immediately before the MegaClient use; returning true makes the site take its
+        // existing stop-bail return instead, so a test can record a use after the engine leaked
+        // without executing it.
+        std::function<void(WsClientUseSite /*site*/, std::uint32_t /*id*/)>
+            onWsPastStopGateForTesting;
+        std::function<bool(WsClientUseSite /*site*/, std::uint32_t /*id*/)> onWsClientUseForTesting;
         // S16 Gate-3 seam: fired from WsUploadFile::queueConfirmedChunkMacs whenever a
         // server-confirmed chunkmac map is queued (worker thread, pre-drain) — the
         // deterministic mid-transfer statecache exercise keys its commit+logout on it.
@@ -984,6 +1004,8 @@ namespace mega {
                 std::move(other.onWsUploadSustainedHandshakeFailureWindowDs);
             onWsHandshakeFailureCandidateVeto = std::move(other.onWsHandshakeFailureCandidateVeto);
             onWsUploadBlockingReadForTesting = std::move(other.onWsUploadBlockingReadForTesting);
+            onWsPastStopGateForTesting = std::move(other.onWsPastStopGateForTesting);
+            onWsClientUseForTesting = std::move(other.onWsClientUseForTesting);
             onWsConfirmedMacsQueuedForTesting =
                 std::move(other.onWsConfirmedMacsQueuedForTesting);
             onWsUploadFailureDetached = std::move(other.onWsUploadFailureDetached);
@@ -1413,6 +1435,32 @@ namespace mega {
             } \
             if (_fn) \
                 _fn((FILENO)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(SITE, ID) \
+        do \
+        { \
+            std::function<void(WsClientUseSite, std::uint32_t)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsPastStopGateForTesting; \
+            } \
+            if (_fn) \
+                _fn((SITE), (ID)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_CLIENT_USE(SITE, ID, OUT_BAIL) \
+        do \
+        { \
+            std::function<bool(WsClientUseSite, std::uint32_t)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsClientUseForTesting; \
+            } \
+            if (_fn) \
+                (OUT_BAIL) = _fn((SITE), (ID)); \
         } \
         while (0)
 
@@ -1858,6 +1906,8 @@ namespace mega {
 #define DEBUG_TEST_HOOK_WSPOOL_RECONNECT_ATTEMPT(POOLPTR, RETRYCOUNT, FIRSTFAILUREDS)
 #define DEBUG_TEST_HOOK_WS_HANDSHAKE_FAILURE_CANDIDATE_VETO(POOLPTR, FILENO, OUTVETO)
 #define DEBUG_TEST_HOOK_WSUPLOAD_BLOCKING_READ(FILENO)
+#define DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(SITE, ID)
+#define DEBUG_TEST_HOOK_WS_CLIENT_USE(SITE, ID, OUT_BAIL)
 #define DEBUG_TEST_HOOK_WS_CONFIRMED_MACS_QUEUED(FILENO, QUEUEDMAPS)
 #define DEBUG_TEST_HOOK_WS_ACKSTALL_FORCE_RECONNECT(CONNPTR, POOLPTR)
 #define DEBUG_TEST_HOOK_WS_TAILCOMPLETION_RECOVERY(FILENO, POOLPTR)

@@ -1435,6 +1435,9 @@ void UploadEngine::Impl::invalidatePinnedSessionUrl(const std::string& url)
     };
 
     std::vector<Victim> victims;
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    std::uint32_t seamId = 0; // SDK-6515 seams: the first victim's fileno
+#endif
     {
         std::unique_lock<std::mutex> lk(uploadMutex);
         for (auto it = files.begin(); it != files.end(); ++it)
@@ -1443,6 +1446,12 @@ void UploadEngine::Impl::invalidatePinnedSessionUrl(const std::string& url)
             const auto& uf = it->second;
             if (uf && uf->sessionUrlHint() == url)
             {
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                if (victims.empty())
+                {
+                    seamId = uf->fileno();
+                }
+#endif
                 victims.push_back(Victim{tp->type, tp->uploadhandle, tp});
             }
         }
@@ -1490,6 +1499,17 @@ void UploadEngine::Impl::invalidatePinnedSessionUrl(const std::string& url)
         bumpQueueVersion();
     }
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // SDK-6515 seams: past the stop check, then the MegaClient use. A test bail returns, as the
+    // stop check above does.
+    DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(WsClientUseSite::InvalidatePinned, seamId);
+    bool clientUseBail = false;
+    DEBUG_TEST_HOOK_WS_CLIENT_USE(WsClientUseSite::InvalidatePinned, seamId, clientUseBail);
+    if (clientUseBail)
+    {
+        return;
+    }
+#endif
     client.wsPostToClientThread(
         [victims, url](MegaClient& client, TransferDbCommitter& committer)
         {

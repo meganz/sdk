@@ -5401,6 +5401,408 @@ TEST_F(SdkWsUploadTest, SendDeadlineCensus)
         << maxOkAgeMs << ")";
 }
 
+// =================================================================================================
+// SDK-6515 T4: a worker of a leaked engine must not use MegaClient after the engine's stop check.
+// readData (first open, periodic stat) and invalidatePinnedSessionUrl check stopping() and then
+// use MegaClient. If that use is not under the uploadMutex that stop() waits on, a worker
+// descheduled between the check and the use can resume after the engine leaked at locallogout and
+// MegaClient was destroyed. The seams onWsPastStopGateForTesting (the park) and
+// onWsClientUseForTesting (the oracle, which makes the site bail once the engine leaked, so the
+// unfixed build never executes the use) make that interleaving deterministic:
+//  1. park the first worker past the stop check at the cell's site;
+//  2. order oracle: at the park, the site has already used MegaClient (fixed: the use precedes the
+//     uploadMutex release) or not yet (unfixed: it follows the park);
+//  3. quitApi(0): the parked worker is live, so the quiesce fails, the engine leaks and MegaClient
+//     is destroyed;
+//  4. unpark, then the final oracle: no MegaClient use at the site after the leak.
+// Premises: the park returned; the quiesce reported quiesced=false with a live worker. No R-9 skip:
+// nothing here depends on the process's CurlHttpIO count.
+// =================================================================================================
+namespace
+{
+
+// What the T4 seams saw. Shared-owned, like SendBoundaryState: an orphan of a leaked engine may
+// still be inside a hook when the cell ends.
+struct ClientUseState
+{
+    struct Use
+    {
+        WsClientUseSite site{WsClientUseSite::FirstOpen};
+        std::uint32_t id{0};
+        bool afterLeak{false};
+    };
+
+    // Park configuration: set before the hooks are installed, read-only afterwards.
+    WsClientUseSite parkSite{WsClientUseSite::FirstOpen};
+    std::shared_future<void> release;
+
+    std::atomic<bool> leaked{false}; // latched by the quiesce seam when the engine leaks
+    std::atomic<bool> parkClaimed{false};
+    std::atomic<bool> parked{false}; // set once parkedId and usesAtPark are valid
+    std::atomic<bool> parkReturned{false};
+    std::atomic<std::uint32_t> parkedId{0};
+    std::atomic<int> usesAtPark{-1}; // uses of (parkSite, parkedId) before the leak, at the park
+
+    mutable std::mutex mutex;
+    std::vector<Use> uses; // guarded by mutex
+
+    int countUses(WsClientUseSite site, std::uint32_t id, bool afterLeak) const
+    {
+        std::lock_guard<std::mutex> g(mutex);
+        return static_cast<int>(std::count_if(uses.begin(),
+                                              uses.end(),
+                                              [site, id, afterLeak](const Use& u)
+                                              {
+                                                  return u.site == site && u.id == id &&
+                                                         u.afterLeak == afterLeak;
+                                              }));
+    }
+
+    void onPastStopGate(WsClientUseSite site, std::uint32_t id)
+    {
+        if (site != parkSite || parkClaimed.exchange(true))
+        {
+            return;
+        }
+        parkedId.store(id);
+        usesAtPark.store(countUses(site, id, /*afterLeak*/ false));
+        parked.store(true);
+        // The park: this worker is past the stop check with the upload mutex released, the state
+        // of a worker descheduled there. The bound is a wedge guard.
+        (void)release.wait_for(std::chrono::seconds(120));
+        parkReturned.store(true);
+    }
+
+    // Returns true (bail) once the engine leaked: the use is recorded, not executed.
+    bool onClientUse(WsClientUseSite site, std::uint32_t id)
+    {
+        const bool afterLeak = leaked.load();
+        std::lock_guard<std::mutex> g(mutex);
+        uses.push_back(Use{site, id, afterLeak});
+        return afterLeak;
+    }
+};
+
+// Installs the two T4 seams and chains onto the quiesce seam that QuitCellHooks installed (so it
+// must be constructed after it), to latch the leak before MegaClient is destroyed.
+class ClientUseHooks
+{
+public:
+    ClientUseHooks(WsClientUseSite parkSite, std::shared_future<void> release)
+    {
+        mState->parkSite = parkSite;
+        mState->release = std::move(release);
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsPastStopGateForTesting =
+            [state = mState](WsClientUseSite site, std::uint32_t id)
+        {
+            state->onPastStopGate(site, id);
+        };
+        globalMegaTestHooks.onWsClientUseForTesting =
+            [state = mState](WsClientUseSite site, std::uint32_t id)
+        {
+            return state->onClientUse(site, id);
+        };
+        mPrevQuiesce = globalMegaTestHooks.onWsEngineQuiesceOutcome;
+        globalMegaTestHooks.onWsEngineQuiesceOutcome =
+            [state = mState, next = mPrevQuiesce](bool quiesced, int liveWorkers, std::int64_t ms)
+        {
+            if (!quiesced)
+            {
+                state->leaked.store(true);
+            }
+            if (next)
+            {
+                next(quiesced, liveWorkers, ms);
+            }
+        };
+    }
+
+    ClientUseHooks(const ClientUseHooks&) = delete;
+    ClientUseHooks& operator=(const ClientUseHooks&) = delete;
+
+    ~ClientUseHooks()
+    {
+        clear();
+    }
+
+    // Idempotent. Must run before the slot is reclaimed: the latched leak flag would otherwise
+    // make the new engine's uploads bail.
+    void clear()
+    {
+        if (mCleared)
+        {
+            return;
+        }
+        mCleared = true;
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsPastStopGateForTesting = {};
+        globalMegaTestHooks.onWsClientUseForTesting = {};
+        globalMegaTestHooks.onWsEngineQuiesceOutcome = mPrevQuiesce;
+    }
+
+    ClientUseState& state() const
+    {
+        return *mState;
+    }
+
+private:
+    std::shared_ptr<ClientUseState> mState{std::make_shared<ClientUseState>()};
+    std::function<void(bool, int, std::int64_t)> mPrevQuiesce;
+    bool mCleared{false};
+};
+
+// Steps 2-4 of a T4 cell once a worker is parked, then the hooks are cleared and slot 0 is
+// reclaimed. EXPECTs only after quitApi: the slot must always be reclaimed.
+void quitWithWorkerPastStopGate(SdkTest& t,
+                                const char* cell,
+                                ParkGate& gate,
+                                ClientUseHooks& useHooks,
+                                const QuitCellHooks& quitHooks,
+                                const char* session)
+{
+    ClientUseState& use = useHooks.state();
+    const WsClientUseSite site = use.parkSite;
+    const std::uint32_t id = use.parkedId.load();
+    const int usesAtPark = use.usesAtPark.load();
+    EXPECT_GE(usesAtPark, 1)
+        << cell << ": ORDER ORACLE: the worker passed the stop check before using MegaClient ("
+        << usesAtPark << " uses at the park), so the use is not ordered before stop() returns and "
+        << "a worker descheduled here resumes into a destroyed MegaClient - SDK-6515";
+
+    // ~MegaClient: stop(), then the 3 s quiesce fails on the parked worker and the engine leaks.
+    quitApi(t, 0);
+
+    const auto outcomes = quitHooks.quiesceOutcomes();
+    const bool quiesced = !outcomes.empty() && outcomes.front().first;
+    const int liveWorkers = outcomes.empty() ? -1 : outcomes.front().second;
+    EXPECT_FALSE(outcomes.empty())
+        << cell << ": PREMISE BROKEN: wsLocallogoutCleanup never reported a quiesce outcome";
+    EXPECT_FALSE(quiesced) << cell
+                           << ": PREMISE BROKEN: the engine quiesced, so nothing leaked (vacuous)";
+    EXPECT_GE(liveWorkers, 1) << cell
+                              << ": PREMISE BROKEN: no live worker at the end of the quiesce";
+
+    gate.release();
+    const bool parkReturned = SdkTest::WaitFor(
+        [&use]()
+        {
+            return use.parkReturned.load();
+        },
+        30000);
+    EXPECT_TRUE(parkReturned) << cell << ": PREMISE BROKEN: the parked worker never left the seam";
+    // Up to 10 s for the orphan to reach its MegaClient use (unfixed) or to go on without one.
+    (void)SdkTest::WaitFor(
+        [&use, site, id]()
+        {
+            return use.countUses(site, id, /*afterLeak*/ true) > 0;
+        },
+        10000);
+    const int usesAfterLeak = use.countUses(site, id, /*afterLeak*/ true);
+    EXPECT_EQ(usesAfterLeak, 0)
+        << cell << ": ORACLE: the leaked worker reached its MegaClient use " << usesAfterLeak
+        << " time(s) after MegaClient was destroyed (the seam made it bail; without the seam this "
+        << "would use the destroyed MegaClient) - SDK-6515";
+    LOG_info << "[SDK-6515][" << cell << "] parkedId=" << id << " usesAtPark=" << usesAtPark
+             << " quiesced=" << quiesced << " liveWorkers=" << liveWorkers
+             << " parkReturned=" << parkReturned << " usesAfterLeak=" << usesAfterLeak;
+
+    useHooks.clear();
+    EXPECT_NO_FATAL_FAILURE(reclaimApi(t, 0, session));
+}
+
+// The two readData cells: one upload, park the first worker past the stop check at site.
+void runLeakedReaderCell(SdkTest& t,
+                         const char* cell,
+                         WsClientUseSite site,
+                         std::size_t fileSize,
+                         const std::string& prefix)
+{
+    const std::string fileName = uniqueUploadName(prefix);
+    ASSERT_TRUE(t.createFileWithSize(fileName, fileSize, "T")) << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [&t, &fileName]()
+        {
+            t.deleteFile(fileName);
+        });
+    std::unique_ptr<char[]> session{t.dumpSession(0)};
+    ASSERT_TRUE(session);
+
+    ParkGate gate;
+    QuitCellHooks quitHooks(/*park*/ false);
+    ClientUseHooks useHooks(site, gate.future());
+    {
+        std::unique_ptr<MegaNode> rootnode{t.megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        auto uploadOptions = makeDefaultUploadOptions();
+        t.megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, nullptr);
+        ASSERT_TRUE(SdkTest::WaitFor(
+            [&useHooks]()
+            {
+                return useHooks.state().parked.load();
+            },
+            60000))
+            << cell << ": PREMISE BROKEN: no WS reader passed the stop check at the site in 60 s";
+    }
+    quitWithWorkerPastStopGate(t, cell, gate, useHooks, quitHooks, session.get());
+}
+
+} // namespace
+
+/**
+ * @brief SDK-6515 T4 (R1g): readData's first open. A reader past the unlocked stop check must not
+ * call mClient.fsaccess->newfileaccess() once the engine leaked and MegaClient was destroyed.
+ * Fixed: the FileAccess is created under the uploadMutex, before the park point. 2 MiB upload.
+ */
+TEST_F(SdkWsUploadTest, LeakedReaderDoesNotUseDestroyedClientAtFirstOpen)
+{
+    LOG_info << "___TEST SdkWsUploadLeakedReaderDoesNotUseDestroyedClientAtFirstOpen___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    ASSERT_NO_FATAL_FAILURE(runLeakedReaderCell(*this,
+                                                "LeakedReaderDoesNotUseDestroyedClientAtFirstOpen",
+                                                WsClientUseSite::FirstOpen,
+                                                2 * 1024 * 1024,
+                                                "ws_firstopenleak_"));
+}
+
+/**
+ * @brief SDK-6515 T4 (R2g): readData's periodic stat, as the first-open cell. 3 MiB (2 MiB plus
+ * one 1 MiB chunk) crosses the 2 MiB stat interval of a file below 8 MiB exactly once
+ * (ws_upload_file.h STAT_INTERVAL_SMALL), so no second stat can pre-empt the order oracle.
+ */
+TEST_F(SdkWsUploadTest, LeakedReaderDoesNotUseDestroyedClientAtPeriodicStat)
+{
+    LOG_info << "___TEST SdkWsUploadLeakedReaderDoesNotUseDestroyedClientAtPeriodicStat___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    ASSERT_NO_FATAL_FAILURE(
+        runLeakedReaderCell(*this,
+                            "LeakedReaderDoesNotUseDestroyedClientAtPeriodicStat",
+                            WsClientUseSite::PeriodicStat,
+                            3 * 1024 * 1024,
+                            "ws_periodicstatleak_"));
+}
+
+/**
+ * @brief SDK-6515 T4 (W4): invalidatePinnedSessionUrl. The pinned pool's worker, past the unlocked
+ * stop check, must not post to the destroyed MegaClient (client.wsPostToClientThread). Fixed: the
+ * stop check and the post are both under the uploadMutex. As in
+ * InvalidPinnedSessionFallsBackToFreshSession, the upload's session URL is pinned to a dead
+ * endpoint and the session resumed; the seam onWsHandshake fails every handshake to it, so the
+ * worker invalidates the pin after 3 failures over 60 s (WsPool::poolWorkerThread). About 70 s; no
+ * env vars.
+ */
+TEST_F(SdkWsUploadTest, LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure)
+{
+    LOG_info
+        << "___TEST SdkWsUploadLeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    constexpr const char* kCell = "LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure";
+
+    const std::string fileName = uniqueUploadName("ws_pinnedleak_");
+    ASSERT_TRUE(createFileWithSize(fileName, kWsUploadDefaultFileSize, "P"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+
+    RequestTracker setConnections(megaApi[0].get());
+    megaApi[0]->setMaxConnections(1, &setConnections);
+    ASSERT_EQ(API_OK, setConnections.waitForResult(60)) << "setMaxConnections(1) failed";
+
+    const std::string invalidPinnedUrl = "wss://127.0.0.1:1/ul/invalid-pinned-session-url";
+    auto clearHandshakeHook = makeScopedDestructor(
+        []()
+        {
+            std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+            globalMegaTestHooks.onWsHandshake = {};
+        });
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsHandshake =
+            [invalidPinnedUrl](const std::string& url, long, std::string& err)
+        {
+            if (url != invalidPinnedUrl)
+            {
+                return false;
+            }
+            err = "SDK-6515 test: forced handshake failure on the pinned URL";
+            return true;
+        };
+    }
+
+    // Pin the upload's session URL to the dead endpoint, then locallogout + resume: the restored
+    // transfer reconnects through a pinned pool.
+    std::unique_ptr<char[]> session;
+    {
+        ScopedUploadSpeedLimit cap{*megaApi[0], 100000}; // keeps the upload alive until the pin
+        std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        TransferTracker ut(megaApi[0].get()); // ~TransferTracker needs a live megaApi[0]
+        auto uploadOptions = makeDefaultUploadOptions();
+        megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, &ut);
+        ASSERT_TRUE(WaitFor(
+            [&ut]()
+            {
+                return ut.started || ut.finished;
+            },
+            90000))
+            << "Upload did not start in time";
+        ASSERT_FALSE(ut.finished) << "Upload ended too early, with " << ut.waitForResult();
+
+        // The engine's onStart writes the real session URL into the transfer
+        // (wsPostTransferUpdate), overwriting any override made before it. Wait for that write,
+        // then override: nothing else rewrites the URL before the locallogout below.
+        WsUploadTransferSnapshot snapshot{};
+        ASSERT_TRUE(WaitFor(
+            [this, &snapshot, &invalidPinnedUrl]()
+            {
+                return fetchBestWsUploadTransferSnapshot(*megaApi[0], snapshot, 1) &&
+                       snapshot.found && snapshot.wsFileno > 0 &&
+                       !snapshot.serializedWsSessionUrl.empty() &&
+                       snapshot.serializedWsSessionUrl != invalidPinnedUrl;
+            },
+            30000))
+            << kCell << ": PREMISE BROKEN: onStart never recorded the upload's session URL";
+        ASSERT_TRUE(WaitFor(
+            [this, &snapshot, &invalidPinnedUrl]()
+            {
+                return overrideFirstUploadSessionUrlForTesting(*megaApi[0], invalidPinnedUrl, 5) &&
+                       fetchBestWsUploadTransferSnapshot(*megaApi[0], snapshot, 1) &&
+                       snapshot.found && snapshot.serializedWsSessionUrl == invalidPinnedUrl;
+            },
+            15000))
+            << kCell << ": PREMISE BROKEN: the session-URL override did not become observable";
+
+        session.reset(dumpSession());
+        ASSERT_TRUE(session);
+        ASSERT_NO_FATAL_FAILURE(locallogout());
+        const int interrupted = ut.waitForResult();
+        ASSERT_TRUE(interrupted == API_EACCESS || interrupted == API_EINCOMPLETE)
+            << "Upload interrupted with unexpected code: " << interrupted;
+    }
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get()));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+
+    // Installed after the locallogout above, so the quiesce outcome they see is the quit's.
+    ParkGate gate;
+    QuitCellHooks quitHooks(/*park*/ false);
+    ClientUseHooks useHooks(WsClientUseSite::InvalidatePinned, gate.future());
+    ASSERT_TRUE(WaitFor(
+        [&useHooks]()
+        {
+            return useHooks.state().parked.load();
+        },
+        210000))
+        << kCell
+        << ": PREMISE BROKEN: the pinned pool's worker did not invalidate the pin in 210 s";
+    quitWithWorkerPastStopGate(*this, kCell, gate, useHooks, quitHooks, session.get());
+}
+
 /**
  * @brief Cluster-E guard (SDK-5360 fu8 S12): locallogout stays BOUNDED when a WS upload's
  * source read is stuck in a filesystem syscall.

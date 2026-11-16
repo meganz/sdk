@@ -117,7 +117,7 @@ uses a separate build dir with the flag ON.
 
 ## What does TSAN actually cover today?
 
-The `--tsan` stage runs a narrow **WS-upload surface filter** — the 12
+The `--tsan` stage runs a narrow **WS-upload surface filter** — the 15
 cells named by `TSAN_SURFACE_FILTER` in the MR Jenkinsfiles, covering the
 WS pool / worker threads / session URL fallback / overquota + quota-hold
 signalling / watchdog recovery / logout and quit teardown state machines.
@@ -140,6 +140,9 @@ sync):
 | `SdkWsUploadTest.LeakedEngineOutlivesCurlGlobalCleanup` | Leaked engine (file-read park) vs `curl_global_cleanup()` (SDK-6515) |
 | `SdkWsUploadTest.QuitWithSendParkedWorkerTwoApis` | Two-MegaApi quit with a send-parked worker (SDK-6515) |
 | `SdkWsUploadTest.LocallogoutThenQuitWithSendParkedWorker` | Logout-then-quit with a send-parked worker (SDK-6515) |
+| `SdkWsUploadTest.LeakedReaderDoesNotUseDestroyedClientAtFirstOpen` | Leaked reader past the stop check at the first open must not use MegaClient (SDK-6515) |
+| `SdkWsUploadTest.LeakedReaderDoesNotUseDestroyedClientAtPeriodicStat` | Leaked reader past the stop check at the periodic stat must not use MegaClient (SDK-6515) |
+| `SdkWsUploadTest.LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure` | Leaked worker invalidating a pinned URL must not post to MegaClient (SDK-6515) |
 
 `SdkWsUploadTest.B9ClosedThrottleReconnectPacing` is no longer in the
 filter; run it as a standalone HR43 timing cell instead

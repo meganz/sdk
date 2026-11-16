@@ -156,9 +156,9 @@ stage('TSAN Sweep') {
         TSAN_OPTIONS = 'halt_on_error=0:second_deadlock_stack=1:history_size=7:report_thread_leaks=0'
         // Surface filter (your project: customise the cell list). Keep this in
         // sync with the LIVE MR Jenkinsfiles' TSAN_SURFACE_FILTER — the live
-        // files are the source of truth (12 cells as of SDK-6515; see
+        // files are the source of truth (15 cells as of SDK-6515; see
         // docs/methodology/tsan_discipline.md "Surface filter vs full sweep").
-        TSAN_SURFACE_FILTER = "SdkWsUploadTest.ActivePoolUsesParallelConnections:SdkWsUploadTest.InvalidPinnedSessionFallsBackToFreshSession:SdkWsUploadTest.OverquotaDuringTransfer:SdkWsUploadTest.RepeatedPauseResumeMixedPools:SdkWsUploadTest.AckStallForceReconnectsHungConnection:SdkWsUploadTest.TailCompletionWatchdogRecoversDroppedCompletion:SdkWsUploadTest.QuotaCrossPoolHoldDoesNotBlockOtherPool:SdkWsUploadTest.QuotaAccountRedOverquotaCoexistsWithPredictiveHolds:SdkWsUploadTest.LocallogoutCancelsBlackholedHandshake:SdkWsUploadTest.LeakedEngineOutlivesCurlGlobalCleanup:SdkWsUploadTest.QuitWithSendParkedWorkerTwoApis:SdkWsUploadTest.LocallogoutThenQuitWithSendParkedWorker"
+        TSAN_SURFACE_FILTER = "SdkWsUploadTest.ActivePoolUsesParallelConnections:SdkWsUploadTest.InvalidPinnedSessionFallsBackToFreshSession:SdkWsUploadTest.OverquotaDuringTransfer:SdkWsUploadTest.RepeatedPauseResumeMixedPools:SdkWsUploadTest.AckStallForceReconnectsHungConnection:SdkWsUploadTest.TailCompletionWatchdogRecoversDroppedCompletion:SdkWsUploadTest.QuotaCrossPoolHoldDoesNotBlockOtherPool:SdkWsUploadTest.QuotaAccountRedOverquotaCoexistsWithPredictiveHolds:SdkWsUploadTest.LocallogoutCancelsBlackholedHandshake:SdkWsUploadTest.LeakedEngineOutlivesCurlGlobalCleanup:SdkWsUploadTest.QuitWithSendParkedWorkerTwoApis:SdkWsUploadTest.LocallogoutThenQuitWithSendParkedWorker:SdkWsUploadTest.LeakedReaderDoesNotUseDestroyedClientAtFirstOpen:SdkWsUploadTest.LeakedReaderDoesNotUseDestroyedClientAtPeriodicStat:SdkWsUploadTest.LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure"
     }
     steps {
         timeout(time: 120, unit: 'MINUTES') {

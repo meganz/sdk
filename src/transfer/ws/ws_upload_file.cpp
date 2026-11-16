@@ -104,6 +104,23 @@ bool WsUploadFile::readData(char* buf,
             }
             return false;
         }
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6515 seams: past the stop check, then the MegaClient use. A test bail takes the
+        // stop-bail return above.
+        DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(WsClientUseSite::FirstOpen, fileno());
+        bool clientUseBail = false;
+        DEBUG_TEST_HOOK_WS_CLIENT_USE(WsClientUseSite::FirstOpen, fileno(), clientUseBail);
+        if (clientUseBail)
+        {
+            ioLock.unlock();
+            engineMutex.lock();
+            if (interruptedByStateChange)
+            {
+                *interruptedByStateChange = true;
+            }
+            return false;
+        }
+#endif
         auto fa = mClient.fsaccess->newfileaccess();
         fa->mShareDelete =
             true; // Allow file to be moved/deleted while WS upload holds the handle
@@ -218,6 +235,22 @@ bool WsUploadFile::readData(char* buf,
             }
             return false;
         }
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6515 seams: past the stop check, then the MegaClient use. A test bail takes the
+        // stop-bail return above.
+        DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(WsClientUseSite::PeriodicStat, fileno());
+        bool clientUseBail = false;
+        DEBUG_TEST_HOOK_WS_CLIENT_USE(WsClientUseSite::PeriodicStat, fileno(), clientUseBail);
+        if (clientUseBail)
+        {
+            engineMutex.lock();
+            if (interruptedByStateChange)
+            {
+                *interruptedByStateChange = true;
+            }
+            return false;
+        }
+#endif
         auto checkFA = mClient.fsaccess->newfileaccess();
         checkFA->mShareDelete = true;
         bool exists = checkFA->fopen(path, FSLogging::logOnError);
