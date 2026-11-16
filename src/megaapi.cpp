@@ -49,9 +49,9 @@ MegaProxy::MegaProxy()
 
 MegaProxy::~MegaProxy()
 {
-	delete username;
-	delete password;
-	delete proxyURL;
+    delete[] username;
+    delete[] password;
+    delete[] proxyURL;
 }
 
 void MegaProxy::setProxyType(int newProxyType)
@@ -62,7 +62,7 @@ void MegaProxy::setProxyType(int newProxyType)
 void MegaProxy::setProxyURL(const char* newProxyURL)
 {
     if (proxyURL)
-        delete proxyURL;
+        delete[] proxyURL;
 
     proxyURL = MegaApi::strdup(newProxyURL);
 }
@@ -70,10 +70,10 @@ void MegaProxy::setProxyURL(const char* newProxyURL)
 void MegaProxy::setCredentials(const char* newUsername, const char* newPassword)
 {
     if (username)
-        delete username;
+        delete[] username;
 
     if (password)
-        delete password;
+        delete[] password;
 
     username = MegaApi::strdup(newUsername);
     password = MegaApi::strdup(newPassword);
