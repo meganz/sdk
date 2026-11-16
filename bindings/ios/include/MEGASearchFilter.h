@@ -38,11 +38,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface MEGASearchFilter : NSObject
 
-@property NSString * term;
-@property NSString * _Nullable searchDescription;
-@property NSString * _Nullable searchTag;
-@property MEGASearchFilterTimeFrame * _Nullable creationTimeFrame;
-@property MEGASearchFilterTimeFrame * _Nullable modificationTimeFrame;
+@property (nonatomic, copy) NSString * term;
+@property (nonatomic, copy) NSString * _Nullable searchDescription;
+@property (nonatomic, copy) NSString * _Nullable searchTag;
+@property (nonatomic, strong) MEGASearchFilterTimeFrame * _Nullable creationTimeFrame;
+@property (nonatomic, strong) MEGASearchFilterTimeFrame * _Nullable modificationTimeFrame;
 @property uint64_t parentNodeHandle;
 
 /**
