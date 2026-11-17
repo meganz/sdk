@@ -781,10 +781,13 @@ private:
     bool mCanChangeVault;
 
     const char* getJSON(MegaClient* clientOfRequest) override;
+    void failGeneration(error e);
 
     Completion completion;
 
 public:
+    ~CommandSetAttr() override;
+
     bool procresult(Result, JSON&) override;
     // Apply the internal attr_map updates to the provided attrMap
     void applyUpdatesTo(AttrMap& attrMap) const;

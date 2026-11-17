@@ -24,9 +24,12 @@
 #include <mega/json.h>
 #include <mega/megaapp.h>
 #include <mega/megaclient.h>
+#include <mega/node.h>
+#include <mega/nodemanager.h>
 #include <mega/types.h>
 
 #include <memory>
+#include <string>
 
 using namespace std;
 using namespace mega;
@@ -873,6 +876,122 @@ TEST(Commands, CommandDiscountCodeGetInfo_escapesTheCode)
         EXPECT_EQ(R"("a":"dci","dc":")" + escaped + R"(","extra":1)",
                   std::string(command.getJSON(client.get())));
     }
+}
+
+std::shared_ptr<Node> addFolderNode(MegaClient& client, uint64_t handle, bool withKey)
+{
+    const auto nh = NodeHandle().set6byte(handle);
+    auto node =
+        withKey ?
+            mt::makeNode(client, FOLDERNODE, nh, nullptr) :
+            std::make_shared<Node>(client, nh, NodeHandle(), FOLDERNODE, -1, UNDEF, nullptr, 0);
+    NodeManager::MissingParentNodes missingParentNodes;
+    client.mNodeManager.addNode(node, false, false, missingParentNodes);
+    return node;
+}
+
+std::unique_ptr<CommandSetAttr>
+    makeSetAttr(MegaClient& client, std::shared_ptr<Node> node, attr_map updates, Error& result)
+{
+    auto command = std::make_unique<CommandSetAttr>(
+        &client,
+        std::move(node),
+        std::move(updates),
+        [&result](NodeHandle, Error e)
+        {
+            result = e;
+        },
+        false);
+    command->client = &client;
+    return command;
+}
+
+attr_map smallUpdate()
+{
+    attr_map updates;
+    updates[AttrMap::string2nameid("t")] = "1";
+    return updates;
+}
+
+void finish(Command& command)
+{
+    JSON json;
+    command.procresult(Command::Result(Command::CmdError, API_OK), json);
+}
+
+TEST(Commands, CommandSetAttr_noKeyClearsPendingChanges)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = addFolderNode(*client, 1, false);
+    Error result = API_OK;
+    auto command = makeSetAttr(*client, node, smallUpdate(), result);
+    ASSERT_FALSE(node->mPendingChanges.empty());
+
+    static_cast<Command&>(*command).getJSON(client.get());
+    EXPECT_TRUE(node->mPendingChanges.empty());
+
+    finish(*command);
+    EXPECT_EQ(API_EKEY, error(result));
+}
+
+TEST(Commands, CommandSetAttr_oversizedClearsPendingChanges)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = addFolderNode(*client, 1, true);
+    Error result = API_OK;
+    attr_map updates;
+    updates[AttrMap::string2nameid("t")] = std::string(MAX_NODE_ATTRIBUTE_SIZE, 'x');
+    auto command = makeSetAttr(*client, node, std::move(updates), result);
+
+    static_cast<Command&>(*command).getJSON(client.get());
+    EXPECT_TRUE(node->mPendingChanges.empty());
+
+    finish(*command);
+    EXPECT_EQ(API_EARGS, error(result));
+}
+
+TEST(Commands, CommandSetAttr_nodeNotInManagerClearsPendingChanges)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = mt::makeNode(*client, FOLDERNODE, NodeHandle().set6byte(1), nullptr);
+    Error result = API_OK;
+    auto command = makeSetAttr(*client, node, smallUpdate(), result);
+
+    static_cast<Command&>(*command).getJSON(client.get());
+    EXPECT_TRUE(node->mPendingChanges.empty());
+
+    finish(*command);
+    EXPECT_EQ(API_ENOENT, error(result));
+}
+
+TEST(Commands, CommandSetAttr_destroyedWithoutResultClearsPendingChanges)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = addFolderNode(*client, 1, true);
+    Error result = API_OK;
+    makeSetAttr(*client, node, smallUpdate(), result).reset();
+
+    EXPECT_TRUE(node->mPendingChanges.empty());
+}
+
+TEST(Commands, CommandSetAttr_successClearsPendingChangesOnResult)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = addFolderNode(*client, 1, true);
+    Error result = API_EINTERNAL;
+    auto command = makeSetAttr(*client, node, smallUpdate(), result);
+
+    static_cast<Command&>(*command).getJSON(client.get());
+    EXPECT_FALSE(node->mPendingChanges.empty());
+
+    finish(*command);
+    EXPECT_TRUE(node->mPendingChanges.empty());
+    EXPECT_EQ(API_OK, error(result));
 }
 
 } // anonymous
