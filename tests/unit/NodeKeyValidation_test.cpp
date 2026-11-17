@@ -31,12 +31,15 @@
 #include <mega/types.h>
 #include <mega/utils.h>
 
+#include <iterator>
 #include <megaapi.h>
 #include <megaapi_impl.h>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <variant>
+#include <vector>
 
 using namespace mega;
 
@@ -485,6 +488,54 @@ TEST_F(NodeKeyValidationTest, ShareNodeKeysRejectsUnappliedKey)
     snk.get(&probe);
     EXPECT_FALSE(probe.emittedCr())
         << "ShareNodeKeys emitted a key for a node whose key was not applied";
+}
+
+// A node modified by this client whose attributes cannot be decrypted makes NodeManager queue a
+// "NK" report (cs "clog" plus "log" event). At that point the node key is already decrypted, so
+// the report must not carry it (nor the attribute blob, which the API already stores).
+TEST_F(NodeKeyValidationTest, NoKeyReportDoesNotIncludeNodeKey)
+{
+    auto node = addNode(FILENODE, 14);
+    ASSERT_TRUE(node->keyApplied()); // nodekeydata holds the decrypted key
+    node->size = 1234;
+    node->attrstring = std::make_unique<std::string>("undecryptable-attributes");
+    node->changed.attrs = true;
+    node->changed.modifiedByThisClient = true;
+
+    ASSERT_FALSE(client->fetchingnodes);
+    client->mNodeManager.notifyNode(node);
+
+    // notifyNode queued the report commands. Serialize the next cs request (nothing is sent:
+    // the unit test HttpIO is a stub and MegaClient::exec never runs).
+    bool includesFetchingNodes = false;
+    std::string idempotenceId;
+    const std::string request =
+        client->reqs.serverrequest(includesFetchingNodes, client.get(), idempotenceId);
+
+    ASSERT_NE(request.find(R"("a":"clog")"), std::string::npos) << request;
+    ASSERT_NE(request.find(R"("a":"log")"), std::string::npos) << request;
+
+    const std::string keyB64 = Base64::btoa(node->nodekeyUnchecked());
+    const std::string attrsB64 = Base64::btoa(*node->attrstring);
+    EXPECT_EQ(request.find(keyB64), std::string::npos) << request;
+    EXPECT_EQ(request.find(attrsB64), std::string::npos) << request;
+
+    // Report payload: "<handle> <type> <size> <attrstring length> <changed flags>"
+    const std::string reportPrefix = R"("t":"NK","d":")";
+    size_t pos = request.find(reportPrefix);
+    ASSERT_NE(pos, std::string::npos) << request;
+    pos += reportPrefix.size();
+    const std::string report = request.substr(pos, request.find('"', pos) - pos);
+
+    std::istringstream reportStream(report);
+    const std::vector<std::string> fields{std::istream_iterator<std::string>(reportStream),
+                                          std::istream_iterator<std::string>()};
+    ASSERT_EQ(fields.size(), 5u) << report;
+    EXPECT_EQ(fields[0], std::string(Base64Str<MegaClient::NODEHANDLE>(node->nodehandle)));
+    EXPECT_EQ(fields[1], std::to_string(FILENODE));
+    EXPECT_EQ(fields[2], "1234");
+    EXPECT_EQ(fields[3], std::to_string(node->attrstring->size()));
+    EXPECT_EQ(fields[4], "2"); // only changed.attrs (bit 1) is set
 }
 
 } // anonymous namespace
