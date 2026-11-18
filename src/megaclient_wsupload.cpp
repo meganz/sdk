@@ -1498,7 +1498,7 @@ bool MegaClient::prepareUploadForWs(Transfer& t)
             MemAccess::get<uint64_t>((const char*)keyctriv + SymmCipher::KEYLENGTH));
         LOG_debug << "[MegaClient::prepareUploadForWs] generated transferkey/ctriv [t.localfilename"
                      " = "
-                  << t.localfilename << "]";
+                  << t.localfilename << "] [tag=" << t.tag << "] [fileno=" << t.ws_fileno << "]";
     }
 
     // 1) Ensure localfilename is prepared

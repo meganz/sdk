@@ -430,6 +430,12 @@ public:
                !mUploadFailedTime;
     }
 
+    // The completion frame arrived (uploadCompleted). Caller must hold uploadMutex.
+    bool uploadCompletedLocked() const noexcept
+    {
+        return mUploadCompletionTime != 0;
+    }
+
     // Silent-byte-shortfall watchdog candidate check (SDK-6298 F-2). True when the file is
     // uploading-active, every byte + EOF has been SENT (nothing left to send normally), yet the
     // server-confirmed byte COUNT froze below size and no completion/failure arrived — the
@@ -514,6 +520,11 @@ public:
             invalidateOutstandingWork();
             closeFA();
         }
+    }
+
+    bool quotaHeld() const noexcept
+    {
+        return mQuotaHeld;
     }
 
     bool aborted() const noexcept

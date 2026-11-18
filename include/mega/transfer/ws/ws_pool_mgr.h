@@ -32,6 +32,9 @@
 
 #include <curl/curl.h>
 
+// SDK-6775: EngineRateTracker, WsRefreshReason.
+#include "mega/transfer/ws/ws_restore_policy.h"
+
 namespace mega
 {
 namespace ws
@@ -106,6 +109,17 @@ struct WsPoolMgr
     // (a trivial counter); read on the client thread under uploadMutex, incremented on the
     // manager thread under the same lock.
     std::uint64_t mRefreshPoolsCount{0};
+
+    // SDK-6775 engine-wide credit (both ack sites, under uploadMutex): cumulative confirmed
+    // bytes, the time of the last credit, and the rates checkPools samples from them.
+    std::uint64_t mEngineCreditBytes{0};
+    dstime mEngineLastCreditDs{0};
+    EngineRateTracker mEngineRate;
+    // SDK-6775, manager thread under uploadMutex: the end of the last freeze its curl poll
+    // detected (pollOverrunIsFreeze; 0 = none), and the total length of the detected freezes
+    // (subtracted from the steady clock where only the time the process ran counts).
+    dstime mResumeDs{0};
+    dstime mFrozenTotalDs{0};
 #ifndef NDEBUG
     // Persistent fold of retired pools' test-stats (SDK-5360 fu8 N4 fix). cleanupRetiringPools
     // folds each pool here BEFORE erasing it from mPools, so getWsUploadStatsForTesting's
@@ -120,9 +134,10 @@ struct WsPoolMgr
 
     void curlIO(std::unique_lock<std::mutex>& lk);
     void checkPools(UploadEngine::Impl& impl);
-    // fromDistress: the trigger was a server event=5 Distress (ws_conn.cpp). Arms a one-shot
+    // reason / trigger: what asked for the refresh and the pool it came from (nullptr: none),
+    // logged for admitted refreshes. A server event=5 Distress (ws_conn.cpp) arms a one-shot
     // clamp of retiring-but-draining pools to base in applyRefreshedUrls (SDK-5360 / macos_9808).
-    void refreshPools(bool fromDistress = false);
+    void refreshPools(WsRefreshReason reason, const WsPool* trigger = nullptr);
     void applyRefreshBackoff(Error e);
 
     // Shared tail for USC refresh responses (parsing can be done via string parsing or JSON).
@@ -134,6 +149,16 @@ struct WsPoolMgr
     void markPoolRetiring(WsPool& pool);
     bool poolHasNoWork(const WsPool& pool) const;
     bool pinnedPoolHasReference(const WsPool& pool, const UploadEngine::Impl& impl) const;
+
+    // One scan of the files for a pinned pool: a reference is a file bound to it or hinted at its
+    // URL; a live reference is one whose completion frame has not arrived.
+    struct PinnedReferences
+    {
+        bool any{false};
+        bool live{false};
+    };
+
+    PinnedReferences pinnedPoolReferences(const WsPool& pool, const UploadEngine::Impl& impl) const;
     void retireUnusedPinnedPools(UploadEngine::Impl& impl);
     void cleanupRetiringPools();
 

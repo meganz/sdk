@@ -4559,6 +4559,9 @@ void MegaClient::dispatchTransfers()
                     memcpy(nexttransfer->transferkey.data(), keyctriv, SymmCipher::KEYLENGTH);
                     nexttransfer->ctriv = static_cast<int64_t>(
                         MemAccess::get<uint64_t>((const char*)keyctriv + SymmCipher::KEYLENGTH));
+                    LOG_debug << "[Transfer] keygen path=dispatch tag=" << nexttransfer->tag
+                              << " fileno=" << nexttransfer->ws_fileno
+                              << " ws=" << (isWsPut ? 1 : 0);
                 }
                 else
                 {

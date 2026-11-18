@@ -30,6 +30,7 @@
 #include "mega/logging.h"
 #include "mega/transfer/ws/ws_curl_handles.h" // WsCurlHandles, destroyWsCurlHandles, kWsCurlPollSliceMs
 #include "mega/transfer/ws/ws_pool_mgr.h"
+#include "mega/transfer/ws/ws_restore_policy.h" // PinnedStallState, WsCloseReason, wsUrlHash8
 #include "mega/types.h" // chunkmac_map, dstime, m_off_t
 #include "mega/wsupload.h" // UploadEngine, InboundFrameValidationResult, etc.
 
@@ -193,6 +194,9 @@ struct WsChunk
     // Number of times this chunk has been requeued via retryChunkLocked (opcode 3
     // CrcFailed). Value travels with the chunk through mToResend and mChunksInFlight.
     unsigned retryCount{0};
+    // SDK-6775: when the chunk last entered a connection's mChunksInFlight (SteadyTime::ds(),
+    // uploadMutex held), re-stamped at every staging; 0 = never staged.
+    dstime stagedDs{0};
 };
 
 struct WsBuf
@@ -360,6 +364,31 @@ struct WsConn
     // uploadMutex released), relaxed = value not a sync signal.
     std::atomic<dstime> mLastSendProgressDs{0};
     std::atomic<bool> mForceReconnect{false};
+    // SDK-6775 connection stamps, relaxed values like the two above:
+    //  - mOpenedDs: when the connection last reached OPEN (worker, onopen);
+    //  - mOpenSeq: the pool's open sequence (WsPool::mConnOpenSeq) taken at that onopen;
+    //  - mSendEnteredDs / mSendEnteredBytes: set while the worker is inside curlSend (0 outside),
+    //    with the bytes of the frame it entered with; checkPools logs a send that stays blocked;
+    //  - mForceReconnectSetDs: when mForceReconnect was set; the worker zeroes it with the flag
+    //    once it has acted on it (both under uploadMutex).
+    std::atomic<dstime> mOpenedDs{0};
+    std::atomic<std::uint64_t> mOpenSeq{0};
+    std::atomic<dstime> mSendEnteredDs{0};
+    std::atomic<std::uint32_t> mSendEnteredBytes{0};
+    std::atomic<dstime> mForceReconnectSetDs{0};
+
+    // SDK-6775: a force-reconnect request pending on this connection while it is OPEN. The one
+    // reading of "pending" for the unhonoured-fire release and the admission bar (uploadMutex).
+    bool forceReconnectPendingWhileOpen() const noexcept
+    {
+        return readyState.load(std::memory_order_relaxed) == ReadyState::OPEN &&
+               mForceReconnect.load(std::memory_order_relaxed);
+    }
+
+    // Manager thread only (checkPools, uploadMutex): the send-blocked thresholds already logged
+    // for the send that started at mSendBlockedLoggedFor.
+    std::uint8_t mSendBlockedLoggedMask{0};
+    dstime mSendBlockedLoggedFor{0};
 #ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
     // SDK-6775: local TCP port of the current handshake (CURLINFO_LOCAL_PORT at onopen; the
     // worker writes it, E1 reads it under uploadMutex).
@@ -403,7 +432,7 @@ struct WsConn
     ~WsConn();
 
     bool connectWS();
-    void closeWS();
+    void closeWS(WsCloseReason reason = WsCloseReason::Other);
 
     void curlSend();
     void curlRecv();
@@ -671,6 +700,24 @@ struct WsPool
     bool mRetiring{false};
     bool mPinned{false};
 
+    // SDK-6775: the open sequence of this pool's connections; each WsConn::onopen takes the next
+    // value. Never reset. It orders connection opens against silent-stall episodes.
+    std::atomic<std::uint64_t> mConnOpenSeq{0};
+    // SDK-6775, checkPools under uploadMutex: this pass's OPEN connections with chunks in flight
+    // (the pool's per-connection share of the engine rate).
+    unsigned mConnsSendingInPass{0};
+    // SDK-6775, worker under uploadMutex: pinned fires found void at their honour (cumulative).
+    std::uint64_t mHonourVoids{0};
+
+    // SDK-6775, under uploadMutex: the stall state of a pinned pool; the bytes the server
+    // confirmed on this pool (both ack sites, never gated); since when a pinned pool has had no
+    // live reference (0 = it has one); and the log identity of mUrl (wsUrlHash8, kept in step
+    // with mUrl, which only changes while the pool has no connection or thread).
+    PinnedStallState mPinStall;
+    std::uint64_t mCreditBytes{0};
+    dstime mNoReferenceSinceDs{0};
+    std::string mUrlHash;
+
     // ===== Goodput-saturation gate (SDK-5360) =====
     // ALL fields below are touched ONLY under mImpl->uploadMutex: mConfirmedBytesTotal is
     // incremented in WsConn::onmessage (which holds uploadMutex at the ack sites), and the
@@ -824,7 +871,8 @@ struct WsPool
         // an invariant worth eliminating).
         mLastActive(SteadyTime::ds()),
         mLastServerResponse(SteadyTime::ds()),
-        mNumberOfConnections(std::max<unsigned char>(1, numConnections))
+        mNumberOfConnections(std::max<unsigned char>(1, numConnections)),
+        mUrlHash(wsUrlHash8(mUrl))
     {
         WSUPLOAD_TRACE << "[WsPool] constructed [mMinFileSize=" << mMinFileSize
                   << " mMaxFileSize=" << mMaxFileSize << "] [this = " << this << "]";
@@ -1116,6 +1164,13 @@ struct WsPool
             return false;
         }
         return true;
+    }
+
+    // The value of throttledByServer() without clearing an expired stamp.
+    bool throttledByServerPeek() const
+    {
+        return mPausedByServerUntil &&
+               SteadyTime::difference(SteadyTime::ds(), mPausedByServerUntil) <= 0;
     }
 
     bool getWsUploadFile(dstime now, class UploadEngine::Impl& impl);

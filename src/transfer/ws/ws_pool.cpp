@@ -1107,6 +1107,9 @@ bool WsPool::sendChunk(WsConn* ws, UploadEngine::Impl& impl, dstime* retryAfterD
                      "impl.uploadMutex) -> emplace mChunksInFlight, sendChunkData && return true "
                      "[mNumChunksInFlight="
                   << mNumChunksInFlight << "] [this = " << this << "]";
+        // SDK-6775: the staging time starts the send-side clock of a pinned pool's watchdog
+        // (connIsAckStalled); a requeued chunk is stamped again when it is staged again.
+        chunk.stagedDs = SteadyTime::ds();
         ws->mChunksInFlight.emplace_back(chunk, std::move(update));
         // S15 round-1 (Cluster G): wire-accept is the ONLY place the resend-stall
         // watchdog may be disarmed — a chunk actually handed to the transport proves
@@ -1813,7 +1816,7 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
             {
                 // Reuse normal close path so in-flight chunks are re-queued safely.
                 ScopedUnlock unlock(lk);
-                ws->closeWS();
+                ws->closeWS(WsCloseReason::Disconnect);
             }
         }
 
@@ -1823,13 +1826,72 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
         // normal close path so un-acked chunks are re-queued safely (acked bytes preserved via
         // mAckedIntervals). exchange() clears the flag so one request maps to exactly one close;
         // the reconnect then re-handshakes on the next loop pass like any other closed conn.
-        if (ws->mForceReconnect.exchange(false, std::memory_order_relaxed) &&
+        bool forceReconnectDue = false;
+        if (mPinned && ws->mForceReconnect.load(std::memory_order_relaxed) &&
             ws->readyState.load(std::memory_order_relaxed) != WsConn::ReadyState::CLOSED)
+        {
+            // SDK-6775: on a pinned pool, read what the server already sent (the ack of a frame
+            // the worker was still writing when the fire was set) before acting on the fire; a
+            // fire the connection has outlived (forceReconnectStillDue) closes nothing. The
+            // request stays pending (flag and fire stamp) until the decision is carried out, so
+            // the manager neither fires the connection again nor stops barring its URL meanwhile.
+            const dstime fireDs = ws->mForceReconnectSetDs.load(std::memory_order_relaxed);
+            {
+                ScopedUnlock unlock(lk);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                DEBUG_TEST_HOOK_WS_HONOUR_READ(static_cast<const void*>(ws.get()), mUrl);
+#endif
+                ws->curlRecv();
+            }
+            const dstime lastInboundDs = ws->mLastInboundFrameDs.load(std::memory_order_relaxed);
+            const bool fireDue = forceReconnectStillDue(
+                HonourFacts{true,
+                            fireDs,
+                            lastInboundDs,
+                            ws->mLastSendProgressDs.load(std::memory_order_relaxed)});
+            if (!fireDue)
+            {
+                ++mHonourVoids;
+                LOG_info << "[WsStall] void urlh=" << mUrlHash << " conn=" << ws.get() << " by="
+                         << (SteadyTime::difference(lastInboundDs, fireDs) >= 0 ? "inbound" :
+                                                                                  "send")
+                         << " sinceFireDs=" << SteadyTime::difference(SteadyTime::ds(), fireDs)
+                         << " inflight=" << ws->mChunksInFlight.size();
+            }
+            else if (ws->readyState.load(std::memory_order_relaxed) != WsConn::ReadyState::CLOSED)
+            {
+                WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] pinned force-reconnect -> closeWS()"
+                               << " [this = " << this << "] [ws = " << ws.get() << "]";
+                ScopedUnlock unlock(lk);
+                ws->closeWS(WsCloseReason::AckStall);
+            }
+            // Carried out (closed, void, or closed by the read itself): no longer pending (lk
+            // held, as where checkPools set it).
+            ws->mForceReconnect.store(false, std::memory_order_relaxed);
+            ws->mForceReconnectSetDs.store(0, std::memory_order_relaxed);
+        }
+        else
+        {
+            // exchange() clears the flag so one request maps to exactly one close; the reconnect
+            // then re-handshakes on the next loop pass like any other closed conn.
+            const bool forceReconnectTaken =
+                ws->mForceReconnect.exchange(false, std::memory_order_relaxed);
+            if (forceReconnectTaken)
+            {
+                // SDK-6775: the request is no longer pending (lk held, as where checkPools set
+                // it).
+                ws->mForceReconnectSetDs.store(0, std::memory_order_relaxed);
+            }
+            forceReconnectDue =
+                forceReconnectTaken &&
+                ws->readyState.load(std::memory_order_relaxed) != WsConn::ReadyState::CLOSED;
+        }
+        if (forceReconnectDue)
         {
             WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] ack-stall force-reconnect -> closeWS() "
                               "[this = " << this << "] [ws = " << ws.get() << "]";
             ScopedUnlock unlock(lk);
-            ws->closeWS();
+            ws->closeWS(WsCloseReason::AckStall);
         }
 
         if (ws->readyState.load(std::memory_order_relaxed) == WsConn::ReadyState::CLOSED)
@@ -2027,7 +2089,7 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
                     WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] !mRetiring && lastQueueVersion("
                               << lastQueueVersion << ") != mImpl->queueVersion("
                               << curQueueVersion << ") -> refreshPools [this = " << this << "]";
-                    mImpl->poolMgr.refreshPools();
+                    mImpl->poolMgr.refreshPools(WsRefreshReason::HandshakeFail, this);
                 }
 
                 WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] !ok -> continue [retryCount=" << retryCount
@@ -2209,7 +2271,7 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
                           << "] [conn=" << ws.get() << "] [this = " << this << "]";
                 {
                     ScopedUnlock unlock(lk);
-                    ws->closeWS();
+                    ws->closeWS(WsCloseReason::Idle);
                 }
                 continue; // next pass reconnects via the CLOSED path, then stages the chunk
             }
@@ -2392,7 +2454,7 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
     if (ws && ws->readyState.load(std::memory_order_relaxed) != WsConn::ReadyState::CLOSED)
     {
         ScopedUnlock unlock(lk);
-        ws->closeWS();
+        ws->closeWS(WsCloseReason::Exit);
     }
 
     th->terminated = true;

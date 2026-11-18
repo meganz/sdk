@@ -838,7 +838,7 @@ void UploadEngine::Impl::start()
             if (!pool->mRetiring || retiringHasWork)
                 pool->setPoolNumConn(mPoolConnectionLimit);
         }
-        poolMgr.refreshPools();
+        poolMgr.refreshPools(WsRefreshReason::Start);
 
         uploadThread = std::thread(
             [this]
@@ -890,7 +890,10 @@ void UploadEngine::Impl::run()
         poolMgr.mActiveFiles.clear();
 
         if (!paused)
+        {
             poolMgr.checkPools(*this);
+            drainPendingPinnedInvalidationsLocked(lk);
+        }
 
         cleanupExitedPoolThreads(lk);
     }
@@ -1135,6 +1138,14 @@ void UploadEngine::Impl::remove(Transfer& t)
                 pool.mUFTQversion = queueVersion.load(std::memory_order_relaxed);
             }
             pool.purgeFileLocked(f->fileno());
+        }
+        // SDK-6775: how a restored file left, for the admission table's next pass.
+        if (!f->sessionUrlHint().empty())
+        {
+            mPinnedAdmission.noteDeparture(f->fileno(),
+                                           f->uploadCompletedLocked() ? Departure::Complete :
+                                           f->hasFailed()             ? Departure::Fail :
+                                                                        Departure::Cancel);
         }
         f->unsetPool();
 
@@ -2005,7 +2016,7 @@ UploadEngine::RestoreSnapshotForTesting UploadEngine::Impl::getRestoreSnapshotFo
     };
 
     out.found = true;
-    out.admissionVariant = 0; // no admission yet
+    out.admissionVariant = mPinnedAdmission.variant();
     out.bounds = poolMgr.classBoundsForTestingLocked();
     out.refreshPoolsCount = poolMgr.mRefreshPoolsCount;
     out.hwm = poolMgr.mHwm;
@@ -2025,6 +2036,29 @@ UploadEngine::RestoreSnapshotForTesting UploadEngine::Impl::getRestoreSnapshotFo
         ps.cls = p->mPinned || p->mRetiring ?
                      -1 :
                      WsPoolMgr::classOfSizeForTesting(out.bounds, p->mMinFileSize);
+        if (p->mPinned)
+        {
+            // A pinned pool: the class of the first file that references it; admitted or waiting
+            // only while it has a live reference.
+            for (const WsUploadFile* const f: fileList)
+            {
+                if (f && (f->mPool == p.get() || f->sessionUrlHint() == p->mUrl))
+                {
+                    ps.cls = WsPoolMgr::classOfSizeForTesting(out.bounds, f->size());
+                    break;
+                }
+            }
+            ps.hasLiveReference = !p->mRetiring && !p->mNoReferenceSinceDs;
+            ps.admitted = ps.hasLiveReference && mPinnedAdmission.urlAdmitted(p->mUrl);
+            ps.waiting = ps.hasLiveReference && !ps.admitted;
+            ps.noReferenceSinceAgeDs = ageDs(p->mNoReferenceSinceDs);
+            ps.episode = p->mPinStall.episode.episode;
+            if (p->mPinStall.lastWindowValid)
+            {
+                ps.rpBps = p->mPinStall.lastWindow.rpBps;
+                ps.rateSrc = rateSrcName(p->mPinStall.lastWindow.src);
+            }
+        }
         ps.targetConns = p->mNumberOfConnections;
         ps.activeThreads = static_cast<unsigned>(p->mActiveThreads.size());
         ps.hasUploadingFile = p->mUploadingFile != nullptr;
@@ -2047,6 +2081,8 @@ UploadEngine::RestoreSnapshotForTesting UploadEngine::Impl::getRestoreSnapshotFo
             }
             cs.lastInboundAgeDs = ageDs(c->mLastInboundFrameDs.load(std::memory_order_relaxed));
             cs.lastSendAgeDs = ageDs(c->mLastSendProgressDs.load(std::memory_order_relaxed));
+            cs.sendEnteredAgeDs = ageDs(c->mSendEnteredDs.load(std::memory_order_relaxed));
+            cs.openedAgeDs = ageDs(c->mOpenedDs.load(std::memory_order_relaxed));
             if (state == WsConn::ReadyState::OPEN)
             {
                 ++ps.openConns;
@@ -2107,7 +2143,7 @@ bool UploadEngine::Impl::forceRefreshPoolsForTesting()
     std::lock_guard<std::mutex> g(uploadMutex);
     const auto before = poolMgr.mRefreshPoolsCount;
     poolMgr.mLastRefreshStartedDs = 0;
-    poolMgr.refreshPools();
+    poolMgr.refreshPools(WsRefreshReason::Test);
     return poolMgr.mRefreshPoolsCount > before;
 }
 
@@ -2120,6 +2156,44 @@ void UploadEngine::Impl::restartEngineForTesting()
     start();
 }
 #endif
+
+// ========== SDK-6775: pinned-URL invalidations queued by checkPools ==========
+
+// Manager thread, right after checkPools, uploadMutex held on entry and on return: runs the queued
+// invalidations with the lock released, as the handshake-failure path does (the invalidation
+// takes uploadMutex itself and posts to the client thread).
+void UploadEngine::Impl::drainPendingPinnedInvalidationsLocked(std::unique_lock<std::mutex>& lk)
+{
+    if (mPendingPinnedInvalidations.empty())
+    {
+        return;
+    }
+    std::vector<PendingPinnedInvalidation> pending;
+    pending.swap(mPendingPinnedInvalidations);
+    {
+        ScopedUnlock unlock(lk);
+        for (const PendingPinnedInvalidation& entry: pending)
+        {
+            invalidatePinnedSessionUrl(entry.url);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+            // SDK-6775 observer (manager thread, uploadMutex released).
+            DEBUG_TEST_HOOK_WS_PINNED_INVALIDATED(wsUrlHash8(entry.url),
+                                                  pinnedInvalidationReasonName(entry.reason));
+#endif
+        }
+    }
+    // A pool the invalidation did not retire (it returned early) may queue its URL again.
+    for (const PendingPinnedInvalidation& entry: pending)
+    {
+        for (auto& pool: poolMgr.mPools)
+        {
+            if (pool && pool->mPinned && !pool->mRetiring && pool->mUrl == entry.url)
+            {
+                pool->mPinStall.invalidationQueued = false;
+            }
+        }
+    }
+}
 
 } // namespace ws
 } // namespace mega

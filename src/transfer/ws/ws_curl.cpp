@@ -65,9 +65,38 @@ void WsPoolMgr::curlIO(std::unique_lock<std::mutex>& lk)
     }
 
     // Don't hold the engine mutex while blocking in curl I/O.
+    dstime pollStartDs = 0;
+    dstime pollEndDs = 0;
     {
         ScopedUnlock unlock(lk);
+        pollStartDs = SteadyTime::ds();
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6775 seam (manager thread, uploadMutex released): a test may stand for a freeze.
+        DEBUG_TEST_HOOK_WS_MANAGER_POLL();
+#endif
         (void)curl_multi_poll(curlm, nullptr, 0, WSUPLOAD_CURL_MULTI_POLL_MS, nullptr);
+        pollEndDs = SteadyTime::ds();
+    }
+
+    // SDK-6775 (uploadMutex held again): a poll that overran by a freeze. Measured inside the
+    // unlocked section only, so waiting for uploadMutex afterwards is never taken for a freeze.
+    if (pollOverrunIsFreeze(pollStartDs, pollEndDs))
+    {
+        const dstime gapDs = SteadyTime::difference(pollEndDs, pollStartDs);
+        mResumeDs = pollEndDs;
+        mFrozenTotalDs += gapDs;
+        unsigned pinnedPools = 0;
+        for (const auto& p: mPools)
+        {
+            if (p && p->mPinned)
+            {
+                ++pinnedPools;
+            }
+        }
+        if (pinnedPools)
+        {
+            LOG_info << "[WsStall] freeze gapDs=" << gapDs << " pinnedPools=" << pinnedPools;
+        }
     }
 }
 

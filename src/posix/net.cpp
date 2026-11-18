@@ -24,6 +24,7 @@
 #include "mega/logging.h"
 #include "mega/posix/meganet.h"
 #include "mega/testhooks.h"
+#include "mega/transfer/ws/ws_restore_policy.h" // ws::wsUrlHash8 (WS builds)
 #include "mega/utils.h"
 
 #ifdef _WIN32
@@ -2590,7 +2591,7 @@ ws::WsCurlHandles CurlHttpIO::wsHandshake(const std::string& url,
                                           const std::atomic<bool>* stopFlag)
 {
     LOG_debug << "[CurlHttpIO::wsHandshake] BEGIN [url=" << url << "] [timeoutMs=" << timeoutMs
-              << "] [this = " << this << "]";
+              << "] [this = " << this << "] [urlh=" << ws::wsUrlHash8(url) << "]";
 
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
     bool forceFailure = false;

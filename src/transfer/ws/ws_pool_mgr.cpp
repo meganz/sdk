@@ -84,6 +84,10 @@
 
 #include <curl/curl.h>
 
+// SDK-6775: std::llround and std::ostringstream for the stall log lines.
+#include <cmath>
+#include <sstream>
+
 namespace mega
 {
 namespace ws
@@ -93,6 +97,135 @@ namespace ws
 // pattern as ws_pool.cpp) — the S15 frozen-progress watchdog arm scales its window
 // to the starving file's next fresh-chunk size.
 int chunkSizeAtPosition(m_off_t pos);
+
+namespace
+{
+// SDK-6775 helpers for the pinned-pool watchdog and its log lines (uploadMutex held).
+
+// Bytes in flight on one connection.
+std::uint64_t inFlightBytes(const WsConn& conn)
+{
+    std::uint64_t bytes = 0;
+    for (const auto& inFlight: conn.mChunksInFlight)
+    {
+        bytes += static_cast<std::uint64_t>(inFlight.first.len);
+    }
+    return bytes;
+}
+
+// Bytes in flight over a pool's OPEN connections.
+std::uint64_t openInFlightBytes(const WsPool& pool)
+{
+    std::uint64_t bytes = 0;
+    for (const WsConn* const conn: pool.mConns)
+    {
+        if (conn && conn->readyState.load(std::memory_order_relaxed) == WsConn::ReadyState::OPEN)
+        {
+            bytes += inFlightBytes(*conn);
+        }
+    }
+    return bytes;
+}
+
+// Newest inbound stamp over a pool's OPEN connections (onopen seeds included); 0 if none.
+dstime newestOpenInboundDs(const WsPool& pool)
+{
+    dstime newest = 0;
+    for (const WsConn* const conn: pool.mConns)
+    {
+        if (conn && conn->readyState.load(std::memory_order_relaxed) == WsConn::ReadyState::OPEN)
+        {
+            newest = std::max(newest, conn->mLastInboundFrameDs.load(std::memory_order_relaxed));
+        }
+    }
+    return newest;
+}
+
+// The pool's file is paused or held: its stalls are not counted as episodes.
+bool poolOwnerHeld(const WsPool& pool)
+{
+    return pool.mUploadingFile && pool.mUploadingFile->paused();
+}
+
+// The files whose chunks are in flight on the firing connection are all paused or held (a pinned
+// pool may carry several files of its URL, so the pool's current file does not decide for the
+// others). Without chunks in flight, the pool's current file. Under uploadMutex.
+bool connOwnersHeld(WsPool& pool, const WsConn& conn, UploadEngine::Impl& impl)
+{
+    std::size_t held = 0;
+    for (const auto& entry: conn.mChunksInFlight)
+    {
+        const WsUploadFile* const owner = pool.findFile(entry.first.fileno, impl);
+        if (owner && owner->paused())
+        {
+            ++held;
+        }
+    }
+    return connOwnersHeldForEpisode(conn.mChunksInFlight.size(), held, poolOwnerHeld(pool));
+}
+
+// SDK-6775: the armed invalidations of the pinned pools, decided before the admission pass so
+// that a re-admission of the URL in the same pass cannot drop them (armedInvalidationStep).
+void confirmArmedInvalidationsLocked(std::vector<std::unique_ptr<WsPool>>& pools,
+                                     UploadEngine::Impl& impl)
+{
+    for (const auto& pptr: pools)
+    {
+        WsPool* const pool = pptr.get();
+        if (!pool || !pool->mPinned)
+        {
+            continue;
+        }
+        PinnedStallState& stall = pool->mPinStall;
+        ArmedInvalidationFacts facts;
+        facts.armed = stall.invalidationArmed;
+        facts.queued = stall.invalidationQueued;
+        facts.retiring = pool->mRetiring;
+        facts.episode = stall.episode.episode;
+        facts.creditSinceEpisode = pool->mCreditBytes != stall.episode.creditAtStart;
+        facts.honourVoids = pool->mHonourVoids;
+        facts.honourVoidsAtArm = stall.honourVoidsAtArm;
+        facts.anyFirePending =
+            std::any_of(pool->mConns.begin(),
+                        pool->mConns.end(),
+                        [](const WsConn* c)
+                        {
+                            return c && c->mForceReconnect.load(std::memory_order_relaxed);
+                        });
+        const ArmedInvalidationAction action = armedInvalidationStep(facts);
+        if (action == ArmedInvalidationAction::None || action == ArmedInvalidationAction::Keep)
+        {
+            continue;
+        }
+        stall.invalidationArmed = false;
+        if (action != ArmedInvalidationAction::Queue)
+        {
+            LOG_info << "[WsStall] invalidate-cancel urlh=" << pool->mUrlHash
+                     << " episode=" << stall.episode.episode
+                     << " by=" << armedInvalidationCancelName(action);
+            continue;
+        }
+        // Invalidated after checkPools with uploadMutex released (run()).
+        stall.invalidationQueued = true;
+        LOG_info << "[WsStall] invalidate urlh=" << pool->mUrlHash
+                 << " episodes=" << stall.episode.episode
+                 << " pool=" << static_cast<const void*>(pool)
+                 << " fileno=" << (pool->mUploadingFile ? pool->mUploadingFile->fileno() : 0);
+        impl.queuePinnedInvalidationLocked(pool->mUrl, PinnedInvalidationReason::Stall);
+    }
+}
+
+std::string pointerOrDash(const void* const p)
+{
+    if (!p)
+    {
+        return "-";
+    }
+    std::ostringstream os;
+    os << p;
+    return os.str();
+}
+} // namespace
 
 // ---------- Pool manager (USC refresh + cURL multi) ----------
 // struct WsPoolMgr is declared in include/mega/transfer/ws/ws_pool_mgr.h.
@@ -122,6 +255,11 @@ void WsPoolMgr::bumpAllPools(const dstime now)
 {
     for (auto& p: mPools)
     {
+        // SDK-6775: a pinned pool that lost its last live reference is not stamped active again.
+        if (pinnedPoolBumpExempt(p->mPinned, p->mNoReferenceSinceDs))
+        {
+            continue;
+        }
         p->mLastActive = now;
         p->mLastServerResponse = now;
     }
@@ -135,6 +273,9 @@ void WsPoolMgr::markPoolRetiring(WsPool& pool)
     }
 
     pool.mRetiring = true;
+    // SDK-6775: an armed invalidation of a retiring pool is dropped (its URL may be admitted for
+    // a newer pool, which it must not invalidate).
+    pool.mPinStall.invalidationArmed = false;
     pool.setPoolNumConn(0);
 }
 
@@ -209,6 +350,27 @@ bool WsPoolMgr::pinnedPoolHasReference(const WsPool& pool, const UploadEngine::I
     return false;
 }
 
+WsPoolMgr::PinnedReferences WsPoolMgr::pinnedPoolReferences(const WsPool& pool,
+                                                            const UploadEngine::Impl& impl) const
+{
+    PinnedReferences refs;
+    for (const auto& entry: impl.files)
+    {
+        const auto& uf = entry.second;
+        if (!uf || (uf->mPool != &pool && uf->sessionUrlHint() != pool.mUrl))
+        {
+            continue;
+        }
+        refs.any = true;
+        if (!uf->uploadCompletedLocked())
+        {
+            refs.live = true;
+            break;
+        }
+    }
+    return refs;
+}
+
 void WsPoolMgr::retireUnusedPinnedPools(UploadEngine::Impl& impl)
 {
     for (std::size_t i = mPools.size(); i-- > 0;)
@@ -219,12 +381,32 @@ void WsPoolMgr::retireUnusedPinnedPools(UploadEngine::Impl& impl)
             continue;
         }
 
-        const bool hasReference = pinnedPoolHasReference(*pool, impl);
+        const PinnedReferences refs = pinnedPoolReferences(*pool, impl);
         const bool hasNoWork = poolHasNoWork(*pool);
-        const bool idleLongEnough =
-            SteadyTime::difference(impl.currentTime, pool->mLastActive) > POOLCONNKEEPALIVE;
+        // SDK-6775: since when the pool has had no live reference, on a fresh clock
+        // (impl.currentTime is stamped before the manager's curl poll).
+        const dstime nowDs = SteadyTime::ds();
+        if (refs.live)
+        {
+            pool->mNoReferenceSinceDs = 0;
+        }
+        else if (!pool->mNoReferenceSinceDs)
+        {
+            pool->mNoReferenceSinceDs = nowDs;
+        }
 
-        if (!hasReference && hasNoWork && idleLongEnough)
+        RetireFacts facts;
+        facts.pinned = true;
+        facts.hasLiveReference = refs.live;
+        facts.hasNoLiveWork = hasNoWork;
+        facts.nowDs = nowDs;
+        facts.passNowDs = impl.currentTime;
+        facts.lastActiveDs = pool->mLastActive;
+        facts.noReferenceSinceDs = pool->mNoReferenceSinceDs;
+        facts.keepAliveDs = POOLCONNKEEPALIVE;
+        facts.hasReference = refs.any;
+        facts.hasNoWork = hasNoWork;
+        if (pinnedPoolRetireDue(facts))
         {
             markPoolRetiring(*pool);
         }
@@ -244,6 +426,10 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
     retireUnusedPinnedPools(impl);
 
     cleanupRetiringPools();
+
+    // SDK-6775: the armed invalidations first, then which restored (pinned) uploads may send.
+    confirmArmedInvalidationsLocked(mPools, impl);
+    impl.reconcilePinnedAdmissionsLocked();
 
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
     // Deterministic silent-byte-shortfall repro (SDK-6298 F-2): let a test remove ONE in-flight
@@ -302,10 +488,15 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
     // true hang. Deliberately NOT pool->mLastActive (refresh's bumpAllPools freshens that
     // every 20-30s — the self-disarm class F8 removed).
     dstime engineNewestInboundDs = 0;
+    unsigned hSend = 0; // SDK-6775: pools with bytes in flight (shares of the engine rate)
+    unsigned connsSending = 0; // SDK-6775: OPEN connections with chunks in flight, all pools
     for (const auto& pptr: mPools)
     {
         if (!pptr)
             continue;
+        if (pptr->mNumChunksInFlight > 0)
+            ++hSend;
+        pptr->mConnsSendingInPass = 0;
         for (WsConn* const conn: pptr->mConns)
         {
             if (conn &&
@@ -314,9 +505,13 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
                 const dstime li = conn->mLastInboundFrameDs.load(std::memory_order_relaxed);
                 if (li > engineNewestInboundDs)
                     engineNewestInboundDs = li;
+                if (!conn->mChunksInFlight.empty())
+                    ++pptr->mConnsSendingInPass;
             }
         }
+        connsSending += pptr->mConnsSendingInPass;
     }
+    mEngineRate.onSample(impl.currentTime, mEngineLastCreditDs, mEngineCreditBytes);
 
     // S16 R1 constraint: keep a reconnecting pool's budget-FIFO ticket ALIVE. The idle-retire
     // reconnect is sub-second on a clean network, but a loss-profile handshake (45 s adaptive
@@ -497,7 +692,7 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
 #else
         if (SteadyTime::difference(impl.currentTime, pool->mPoolCreationTime) > POOLFRESHNESS)
 #endif
-            refreshPools();
+            refreshPools(WsRefreshReason::Freshness, pool);
 
         // S16 Lever C: a recent budget ASK counts as activity for the refresh decision (an
         // actively-asking pool is alive; refreshing it is churn). With the lever OFF,
@@ -509,7 +704,26 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
             SteadyTime::difference(impl.currentTime,
                                    std::max(pool->mLastActive, pool->mLastBudgetAskDs)) >
                 SERVERTIMEOUT)
-            refreshPools();
+            refreshPools(WsRefreshReason::ServerTimeout, pool);
+
+        // SDK-6775: a pinned pool's credit samples (the rate of its stall window) and the credit
+        // step of its silent-stall episodes.
+        if (pool->mPinned)
+        {
+            PinnedStallState& stall = pool->mPinStall;
+            if (pool->mCreditBytes != stall.lastSampledCredit)
+            {
+                recordCreditSample(stall.credits, pool->mLastConfirmAdvanceDs, pool->mCreditBytes);
+                stall.lastSampledCredit = pool->mCreditBytes;
+            }
+            stall.episode = silentEpisodeStep(stall.episode,
+                                              EpisodeFacts{EpisodeEvent::Credit,
+                                                           impl.currentTime,
+                                                           0,
+                                                           pool->mCreditBytes,
+                                                           poolOwnerHeld(*pool)})
+                                .next;
+        }
 
         // Ack-stall watchdog (SDK-5360 fu8 Session 6): force-reconnect a silently-hung OPEN
         // connection whose server acks have gone stale past ACKSTALLTIMEOUT while it still
@@ -532,7 +746,21 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
         // window, forceReconnects=0 at the 45s default). Force-reconnect on a retiring pool is
         // safe: onclose re-queues the un-acked chunks, which gives the file pending bytes
         // again — precisely what lets it migrate off the retiring pool at the next dispatch.
-        if (impl.mAckStallWatchdog && !pool->mPinned && !pool->throttledByServer())
+        // SDK-6775: ackStallWatchdogApplies picks the mode (EngineGate: the engine-wide gate below;
+        // PoolGate: the same rule on the pool's own inbound stamp with a window scaled to its
+        // rate); connIsAckStalled is the per-connection rule. throttledByServer() clears an
+        // expired throttle stamp, so it runs exactly where this watchdog always consulted it; the
+        // other pools only read the stamp.
+        const bool admittedForWatchdog =
+            !pool->mPinned || impl.pinnedAdmission().urlAdmitted(pool->mUrl);
+        const bool watchdogConsultsThrottle = impl.mAckStallWatchdog && !pool->mPinned;
+        const WatchdogMode watchdogMode = ackStallWatchdogApplies(WatchdogPoolFacts{
+            impl.mAckStallWatchdog,
+            pool->mPinned,
+            admittedForWatchdog,
+            pool->mRetiring,
+            watchdogConsultsThrottle ? pool->throttledByServer() : pool->throttledByServerPeek()});
+        if (watchdogMode != WatchdogMode::None)
         {
             dstime ackStallTimeout = impl.ackStallTimeoutDs();
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
@@ -544,20 +772,33 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
             // must not disarm the gate (the per-conn fire conditions below still require the
             // conn's own stamps nonzero+stale, so a cold-start engine cannot fire off this
             // path).
-            const bool engineInboundStalled =
-                !engineNewestInboundDs ||
-                SteadyTime::difference(impl.currentTime, engineNewestInboundDs) >
-                    ackStallTimeout;
+            dstime gateStampDs = engineNewestInboundDs;
+            PinnedWindow window{ackStallTimeout, 0.0, RateSrc::Class};
+            PinnedWindowFacts poolWindowFacts;
+            std::uint64_t boutBytes = 0;
+            if (watchdogMode == WatchdogMode::PoolGate)
+            {
+                gateStampDs = newestOpenInboundDs(*pool);
+                boutBytes = openInFlightBytes(*pool);
+                const RateEstimate rate =
+                    pinnedRateEstimate(pool->mPinStall.credits,
+                                       pool->mPinStall.admittedDs,
+                                       mEngineRate.quiet(impl.currentTime, ackStallTimeout),
+                                       mEngineRate.rEngBps(impl.currentTime),
+                                       hSend,
+                                       mEngineRate.rHistBps(),
+                                       pool->mConnsSendingInPass,
+                                       connsSending);
+                poolWindowFacts = PinnedWindowFacts{rate, boutBytes, ackStallTimeout};
+                window = pinnedStallWindow(poolWindowFacts);
+                // E1: the pool's window, or the stall fire's while a connection left from it can
+                // still be fired on (set in the loop below).
+                pool->mPinStall.lastWindow = window;
+                pool->mPinStall.lastWindowValid = true;
+            }
             for (WsConn* const conn: pool->mConns)
             {
-                if (!engineInboundStalled)
-                {
-                    break;
-                }
-                if (!conn ||
-                    conn->readyState.load(std::memory_order_relaxed) !=
-                        WsConn::ReadyState::OPEN ||
-                    conn->mChunksInFlight.empty())
+                if (!conn)
                 {
                     continue;
                 }
@@ -565,24 +806,116 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
                     conn->mLastInboundFrameDs.load(std::memory_order_relaxed);
                 const dstime lastSend =
                     conn->mLastSendProgressDs.load(std::memory_order_relaxed);
+                // SDK-6775: when the oldest chunk in flight on the connection was staged (lists
+                // and chunks under uploadMutex). Only the pool gate uses it.
+                const dstime oldestStagedDs = conn->mChunksInFlight.empty() ?
+                                                  0 :
+                                                  conn->mChunksInFlight.front().first.stagedDs;
+                const dstime stagedFactDs =
+                    watchdogMode == WatchdogMode::PoolGate ? oldestStagedDs : 0;
+                // SDK-6775: a pinned connection left from its pool's stall fire is judged, gate
+                // included, with the window of that fire's rate; every other connection with the
+                // pool's.
+                const bool leftFromStallFire =
+                    watchdogMode == WatchdogMode::PoolGate &&
+                    connLeftFromStallFire(lastInbound, oldestStagedDs, pool->mPinStall.lastFireDs);
+                const PinnedWindow connWindow =
+                    leftFromStallFire ? pinnedConnStallWindow(poolWindowFacts, pool->mPinStall) :
+                                        window;
+                if (leftFromStallFire &&
+                    conn->readyState.load(std::memory_order_relaxed) == WsConn::ReadyState::OPEN &&
+                    !conn->mForceReconnect.load(std::memory_order_relaxed))
+                {
+                    pool->mPinStall.lastWindow = connWindow;
+                }
+                const dstime windowDs = connWindow.windowDs;
+                if (gateStampDs &&
+                    SteadyTime::difference(impl.currentTime, gateStampDs) <= windowDs)
+                {
+                    continue;
+                }
                 // A conn is HUNG only if BOTH server acks AND our own send progress have gone
                 // silent past the window: no acks (server not responding) AND no bytes accepted
                 // by curl_ws_send (send buffer wedged). A legitimately SLOW conn (rate-limited
                 // via setmaxuploadspeed, low-bandwidth, or draining a pause) keeps stamping
                 // lastSend and/or lastInbound, so it is NOT force-reconnected. This progress-guard
                 // fixes the RepeatedPauseResumeMixedPools regression + the loss20 over-fire.
-                if (lastInbound && lastSend &&
-                    SteadyTime::difference(impl.currentTime, lastInbound) > ackStallTimeout &&
-                    SteadyTime::difference(impl.currentTime, lastSend) > ackStallTimeout &&
-                    !conn->mForceReconnect.load(std::memory_order_relaxed))
+                if (connIsAckStalled(
+                        ConnStallFacts{conn->readyState.load(std::memory_order_relaxed) ==
+                                           WsConn::ReadyState::OPEN,
+                                       !conn->mChunksInFlight.empty(),
+                                       lastInbound,
+                                       lastSend,
+                                       conn->mForceReconnect.load(std::memory_order_relaxed),
+                                       stagedFactDs},
+                        impl.currentTime,
+                        windowDs))
                 {
+                    // SDK-6775: the fire's facts for its log line; on a pinned pool, its episode.
+                    if (watchdogMode == WatchdogMode::EngineGate)
+                    {
+                        boutBytes = openInFlightBytes(*pool);
+                    }
+                    const dstime fireAgeDs = SteadyTime::difference(
+                        impl.currentTime,
+                        std::max({lastInbound, lastSend, gateStampDs, stagedFactDs}));
+                    int episode = 0;
+                    std::uint64_t confirmedSinceEpisode = 0;
+                    bool invalidateUrl = false;
+                    // The worker is still inside one send (stamped before the send, cleared on
+                    // its return) for kSendBlockedEpisodeMinDs or more.
+                    const dstime fireNowDs = SteadyTime::ds();
+                    const dstime sendEnteredDs =
+                        conn->mSendEnteredDs.load(std::memory_order_relaxed);
+                    const bool sendBlocked = sendBlockedForEpisode(sendEnteredDs, fireNowDs);
+                    bool afterFreeze = false;
+                    if (watchdogMode == WatchdogMode::PoolGate)
+                    {
+                        PinnedStallState& stall = pool->mPinStall;
+                        confirmedSinceEpisode = pool->mCreditBytes - stall.creditAtLastFire;
+                        stall.creditAtLastFire = pool->mCreditBytes;
+                        stall.noteFire(impl.currentTime, connWindow, leftFromStallFire);
+                        stall.unhonouredReleased = false;
+                        EpisodeFacts fireFacts;
+                        fireFacts.event = EpisodeEvent::Fire;
+                        fireFacts.freshNowDs = fireNowDs;
+                        fireFacts.firingConnOpenSeq =
+                            conn->mOpenSeq.load(std::memory_order_relaxed);
+                        fireFacts.poolOpenSeq = pool->mConnOpenSeq.load(std::memory_order_relaxed);
+                        fireFacts.poolCreditBytes = pool->mCreditBytes;
+                        fireFacts.ownerHeld = connOwnersHeld(*pool, *conn, impl);
+                        fireFacts.sendBlocked = sendBlocked;
+                        fireFacts.afterFreeze =
+                            afterFreezeForEpisode(mResumeDs, fireNowDs, windowDs);
+                        afterFreeze = fireFacts.afterFreeze;
+                        const EpisodeStep step = silentEpisodeStep(stall.episode, fireFacts);
+                        stall.episode = step.next;
+                        episode = stall.episode.episode;
+                        invalidateUrl = step.invalidate && !stall.invalidationQueued;
+                    }
                     LOG_warn << "[WsPoolMgr::checkPools] ack-stall: OPEN conn with "
                              << conn->mChunksInFlight.size()
                              << " in-flight chunk(s) but no server frame AND no send progress for "
                                 "> ackStallTimeout ("
                              << ackStallTimeout << "ds); force-reconnecting [pool = " << pool
-                             << "] [conn = " << conn << "]";
+                             << "] [conn = " << conn << "] pinned=" << (pool->mPinned ? 1 : 0)
+                             << " admitted=" << (admittedForWatchdog ? 1 : 0)
+                             << " urlh=" << pool->mUrlHash << " conn=" << conn
+                             << " inflightB=" << inFlightBytes(*conn) << " w=" << windowDs
+                             << "ds Bout=" << boutBytes << " Rp=" << std::llround(connWindow.rpBps)
+                             << " rateSrc=" << rateSrcName(connWindow.src) << " episode=" << episode
+                             << " confirmedSinceEpisode=" << confirmedSinceEpisode
+                             << " age=" << fireAgeDs << "ds sendBlocked=" << (sendBlocked ? 1 : 0)
+                             << " staged="
+                             << SteadyTime::difference(impl.currentTime, oldestStagedDs) << "ds"
+                             << (watchdogMode == WatchdogMode::PoolGate ?
+                                     (afterFreeze ? " afterFreeze=1" : " afterFreeze=0") :
+                                     "")
+                             << (watchdogMode == WatchdogMode::PoolGate ?
+                                     (leftFromStallFire ? " sameStall=1" : " sameStall=0") :
+                                     "");
                     conn->mForceReconnect.store(true, std::memory_order_relaxed);
+                    conn->mForceReconnectSetDs.store(impl.currentTime, std::memory_order_relaxed);
                     // notifyWorkersLocked() (NOT notifyWorkers()): checkPools already holds
                     // uploadMutex, and notifyWorkers() re-acquires it -> self-deadlock on the
                     // engine thread (froze the whole WS engine at the first watchdog fire).
@@ -590,7 +923,105 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
                     DEBUG_TEST_HOOK_WS_ACKSTALL_FORCE_RECONNECT(conn, pool);
 #endif
+                    if (invalidateUrl && !pool->mPinStall.invalidationArmed)
+                    {
+                        // SDK-6775: the pool's silent stalls reached kPinEpisodesToInvalidate.
+                        // Armed only: queued once the worker has acted on the fire (below).
+                        pool->mPinStall.invalidationArmed = true;
+                        pool->mPinStall.honourVoidsAtArm = pool->mHonourVoids;
+                    }
                 }
+            }
+        }
+
+        // SDK-6775: a fire on an admitted pinned pool that its worker leaves unhonoured while the
+        // connection stays silent and the worker is not writing a frame (stuck in a local read,
+        // a lock convoy, CPU starvation) releases the pool's admission slot after a grace, so the
+        // next restored file of the class can send. A worker inside a send is writing a frame: no
+        // release (the turn limits cover a send that never returns). Bookkeeping only: the
+        // connection stays as it is.
+        if (unhonouredScanApplies(pool->mPinned,
+                                  pool->mRetiring,
+                                  admittedForWatchdog,
+                                  pool->mPinStall.unhonouredReleased))
+        {
+            PinnedStallState& stall = pool->mPinStall;
+            for (WsConn* const conn: pool->mConns)
+            {
+                if (!conn || !conn->forceReconnectPendingWhileOpen())
+                {
+                    continue;
+                }
+                const dstime fireDs = conn->mForceReconnectSetDs.load(std::memory_order_relaxed);
+                if (!fireDs)
+                {
+                    continue;
+                }
+                // Read the send-entered stamp before the progress stamps: a send that returned
+                // with bytes stamps its progress before it clears the entered stamp, so this
+                // order never sees "not in a send" without that progress.
+                const bool inSend = conn->mSendEnteredDs.load(std::memory_order_relaxed) != 0;
+                const std::uint32_t fSendBytes =
+                    inSend ? conn->mSendEnteredBytes.load(std::memory_order_relaxed) : 0u;
+                UnhonouredFacts facts{impl.currentTime,
+                                      fireDs,
+                                      true,
+                                      fSendBytes,
+                                      stall.rateAtFireBps,
+                                      stall.srcAtFire,
+                                      mResumeDs};
+                facts.workerInSend = inSend;
+                facts.lastInboundDs = conn->mLastInboundFrameDs.load(std::memory_order_relaxed);
+                facts.lastSendDs = conn->mLastSendProgressDs.load(std::memory_order_relaxed);
+                const ReleaseDue due = unhonouredReleaseDue(facts);
+                if (!due.release)
+                {
+                    continue;
+                }
+                stall.unhonouredReleased = true;
+                impl.pinnedAdmission().markUnhonoured(pool->mUrl);
+                LOG_info << "[WsAdmit] release urlh=" << pool->mUrlHash
+                         << " reason=unhonoured blockedS="
+                         << SteadyTime::difference(impl.currentTime, fireDs) / kDsPerSecond
+                         << " grace=" << due.graceDs << "ds Fsend=" << fSendBytes
+                         << " Rp=" << std::llround(stall.rateAtFireBps)
+                         << " rateSrc=" << rateSrcName(stall.srcAtFire) << " conn=" << conn
+                         << " inSend=" << (inSend ? 1 : 0) << " lastSendAgeDs="
+                         << SteadyTime::difference(impl.currentTime, facts.lastSendDs)
+                         << " lastInboundAgeDs="
+                         << SteadyTime::difference(impl.currentTime, facts.lastInboundDs);
+                break;
+            }
+        }
+
+        // SDK-6775: a worker that stays inside one send is logged once per threshold of that send.
+        for (WsConn* const conn: pool->mConns)
+        {
+            const dstime enteredDs =
+                conn ? conn->mSendEnteredDs.load(std::memory_order_relaxed) : 0;
+            if (!enteredDs)
+            {
+                continue;
+            }
+            if (conn->mSendBlockedLoggedFor != enteredDs)
+            {
+                conn->mSendBlockedLoggedFor = enteredDs;
+                conn->mSendBlockedLoggedMask = 0;
+            }
+            const dstime blockedDs = SteadyTime::difference(impl.currentTime, enteredDs);
+            for (std::size_t t = 0; t < kSendBlockedLogDs.size(); ++t)
+            {
+                const auto bit = static_cast<std::uint8_t>(1u << t);
+                if ((conn->mSendBlockedLoggedMask & bit) || blockedDs < kSendBlockedLogDs[t])
+                {
+                    continue;
+                }
+                conn->mSendBlockedLoggedMask =
+                    static_cast<std::uint8_t>(conn->mSendBlockedLoggedMask | bit);
+                LOG_warn << "[WsConn] send blocked ageS=" << kSendBlockedLogDs[t] / kDsPerSecond
+                         << " conn=" << conn << " urlh=" << pool->mUrlHash
+                         << " pinned=" << (pool->mPinned ? 1 : 0)
+                         << " Fsend=" << conn->mSendEnteredBytes.load(std::memory_order_relaxed);
             }
         }
 
@@ -638,6 +1069,7 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
                                 "black-hole class, S16 R1) [pool = "
                              << pool << "] [conn = " << conn << "]";
                     conn->mForceReconnect.store(true, std::memory_order_relaxed);
+                    conn->mForceReconnectSetDs.store(impl.currentTime, std::memory_order_relaxed);
                     impl.notifyWorkersLocked();
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
                     DEBUG_TEST_HOOK_WS_ACKSTALL_FORCE_RECONNECT(conn, pool);
@@ -1077,8 +1509,9 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
 // closure additionally re-validates wsEngine() identity under uploadMutex to guard against
 // engine-replacement mid-flight (race scenario: an engine instance is replaced while a
 // refresh-pools USC reply is in-flight).
-void WsPoolMgr::refreshPools(const bool fromDistress)
+void WsPoolMgr::refreshPools(const WsRefreshReason reason, const WsPool* const trigger)
 {
+    const bool fromDistress = reason == WsRefreshReason::Distress;
     if (!mImpl)
         return;
     if (mImpl->stopping())
@@ -1126,6 +1559,12 @@ void WsPoolMgr::refreshPools(const bool fromDistress)
     // that W1/N4 correlated with peak RSS; surfaced per run so the bench can gate HR54 on
     // churn-free reps and quantify the churn->RSS relationship (ledger N7).
     ++mRefreshPoolsCount;
+    // SDK-6775: every admitted refresh with its trigger and the pool it came from (none: "-").
+    LOG_info << "[WsRefresh] admitted reason=" << wsRefreshReasonName(reason)
+             << " pinned=" << (trigger && trigger->mPinned ? 1 : 0)
+             << " pool=" << pointerOrDash(trigger)
+             << " urlh=" << (trigger ? trigger->mUrlHash : std::string("-"))
+             << " count=" << mRefreshPoolsCount;
 
     const auto engineId = mImpl->instanceId();
 
@@ -1251,6 +1690,7 @@ void WsPoolMgr::applyRefreshedUrls(std::vector<std::pair<std::string, m_off_t>> 
                     LOG_info << "WsUpload: retargeting idle pool URL"
                              << " [old=" << pool->mUrl << "] [new=" << refreshed.first << "]";
                     pool->mUrl = refreshed.first;
+                    pool->mUrlHash = wsUrlHash8(pool->mUrl);
                 }
 
                 pool->mPoolCreationTime = now;
@@ -1303,6 +1743,23 @@ void WsPoolMgr::applyRefreshedUrls(std::vector<std::pair<std::string, m_off_t>> 
                     << "]";
                 p->setPoolNumConn(mImpl->poolConnectionLimit(), /*drainShed=*/true);
             }
+        }
+    }
+    // SDK-6775: the size classes of this reply key the admission of restored uploads.
+    {
+        std::vector<m_off_t> maxima;
+        maxima.reserve(apiSizeClasses.size());
+        for (const auto& sizeClass: apiSizeClasses)
+        {
+            maxima.push_back(sizeClass.second);
+        }
+        if (mImpl->pinnedAdmission().setClassBounds(std::move(maxima)))
+        {
+            AdmissionEvent rekey;
+            rekey.verb = AdmissionVerb::Rekey;
+            rekey.reason = AdmissionReason::Bounds;
+            rekey.classes = static_cast<int>(apiSizeClasses.size());
+            LOG_info << admissionEventLine(rekey, mImpl->pinnedAdmission().variant());
         }
     }
     bumpAllPools(now);
