@@ -707,12 +707,31 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
         // mLastActive-only condition. The POOLCONNKEEPALIVE trim above deliberately does NOT
         // get the max(): with the lever ON, a budget-starved pool's spare conns are true
         // traffic-idle and SHOULD trim to 1 (fewer stale conns to burn grants on).
-        if (!pool->mPinned &&
-            (pool->mUploadingFile || pool->mNumChunksInFlight || !pool->mToResend.empty()) &&
-            SteadyTime::difference(impl.currentTime,
-                                   std::max(pool->mLastActive, pool->mLastBudgetAskDs)) >
-                SERVERTIMEOUT)
-            refreshPools(WsRefreshReason::ServerTimeout, pool);
+        // SDK-6775: a paused or held file and the parked resends of paused owners draw no server
+        // response, so they are not work that can time out; the timeout of work that resumes
+        // runs from the pass that first saw it active again.
+        if (!pool->mPinned)
+        {
+            if (!pool->hasActiveSendWorkLocked(impl))
+            {
+                pool->mActiveSendWorkSinceDs = 0;
+            }
+            else
+            {
+                if (!pool->mActiveSendWorkSinceDs)
+                {
+                    pool->mActiveSendWorkSinceDs = impl.currentTime;
+                }
+                if (SteadyTime::difference(impl.currentTime,
+                                           std::max({pool->mLastActive,
+                                                     pool->mLastBudgetAskDs,
+                                                     pool->mActiveSendWorkSinceDs})) >
+                    SERVERTIMEOUT)
+                {
+                    refreshPools(WsRefreshReason::ServerTimeout, pool);
+                }
+            }
+        }
 
         // SDK-6775: a pinned pool's credit samples (the rate of its stall window) and the credit
         // step of its silent-stall episodes.

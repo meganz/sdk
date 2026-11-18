@@ -678,6 +678,10 @@ struct WsPool
     // reachable for budget-starved pools (fewer stale spare conns to burn grants on).
     // Lever OFF: never written (stays 0), max() == mLastActive, byte-identical behavior.
     dstime mLastBudgetAskDs{0};
+    // SDK-6775: when the pool's current stretch of active send work (hasActiveSendWorkLocked)
+    // began, 0 = none; checkPools, under uploadMutex. Work that resumes after a pause does not
+    // count as silent for the time it was paused.
+    dstime mActiveSendWorkSinceDs{0};
     dstime mLastServerResponse{0};
     dstime mPausedByServerUntil{0};
 
@@ -1178,6 +1182,11 @@ struct WsPool
     bool getWsUploadFile(dstime now, class UploadEngine::Impl& impl);
     WsUploadFile* findPreflightReadyCandidate(class UploadEngine::Impl& impl);
     WsUploadFile* findFile(std::uint32_t fileno, class UploadEngine::Impl& impl);
+    // SDK-6775: work that should be drawing server responses: an uploading file that is not
+    // paused or held, chunks in flight, or a queued resend whose owner is not paused or held (a
+    // paused owner's resends stay parked, see nextChunk). The SERVERTIMEOUT refresh trigger reads
+    // it. Caller holds uploadMutex.
+    bool hasActiveSendWorkLocked(class UploadEngine::Impl& impl);
     bool nextChunk(WsChunk& chunk, class UploadEngine::Impl& impl, dstime* retryAfterDs = nullptr);
     void retryChunkLocked(const WsChunk& chunk);
     void retryChunk(const WsChunk& chunk);

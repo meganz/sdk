@@ -2524,6 +2524,21 @@ void WsPool::checkThreads(const bool drainShed)
     }
 }
 
+bool WsPool::hasActiveSendWorkLocked(UploadEngine::Impl& impl)
+{
+    if ((mUploadingFile && !mUploadingFile->paused()) || mNumChunksInFlight)
+    {
+        return true;
+    }
+    return std::any_of(mToResend.begin(),
+                       mToResend.end(),
+                       [this, &impl](const WsChunk& chunk)
+                       {
+                           const WsUploadFile* const owner = findFile(chunk.fileno, impl);
+                           return !owner || !owner->paused();
+                       });
+}
+
 } // namespace ws
 } // namespace mega
 
