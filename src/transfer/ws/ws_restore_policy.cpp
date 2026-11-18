@@ -439,15 +439,28 @@ ReleaseDue unhonouredReleaseDue(const UnhonouredFacts& facts) noexcept
 
 bool pinnedPoolRetireDue(const RetireFacts& facts) noexcept
 {
-    return facts.pinned && !facts.retiring && !facts.hasReference && facts.hasNoWork &&
+    // Never while a restored upload of its URL still needs it (sending, waiting or retrying), or
+    // while it has work left.
+    if (!facts.pinned || facts.retiring || facts.hasLiveReference || !facts.hasNoLiveWork)
+    {
+        return false;
+    }
+    // Its last live reference completed or left: retire it a short grace later (the completion
+    // frame wakes the manager pass that starts this clock).
+    if (facts.noReferenceSinceDs &&
+        differenceDs(facts.nowDs, facts.noReferenceSinceDs) >= kPinnedRetireGraceDs)
+    {
+        return true;
+    }
+    // The keep-alive rule: a pool nobody references any more (not even a completed file's hint)
+    // that has been idle past the keep-alive retires without waiting for the grace above.
+    return !facts.hasReference && facts.hasNoWork &&
            differenceDs(facts.passNowDs, facts.lastActiveDs) > facts.keepAliveDs;
 }
 
 bool pinnedPoolBumpExempt(const bool pinned, const dstime noReferenceSinceDs) noexcept
 {
-    (void)pinned;
-    (void)noReferenceSinceDs;
-    return false;
+    return pinned && noReferenceSinceDs != 0;
 }
 
 // ---------- Per-pool R3 state ----------
@@ -587,9 +600,8 @@ bool sendStuckYieldDue(const SendStuckFacts& facts) noexcept
 
 bool pinnedPoolSkipsReconnect(const bool pinned, const dstime noReferenceSinceDs) noexcept
 {
-    (void)pinned;
-    (void)noReferenceSinceDs;
-    return false;
+    // The same pools the refresh no longer stamps active: they wait for their retirement.
+    return pinned && noReferenceSinceDs != 0;
 }
 
 // ---------- Process freezes (SDK-6775) ----------
