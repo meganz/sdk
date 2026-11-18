@@ -601,6 +601,10 @@ class chunkmac_map
 
     m_off_t progresscontiguous{0};
 
+    // Where updateMacsmacProgress last reported a blocked fold, so that each blocked state is
+    // logged once rather than on every merge. -1: none.
+    m_off_t mFoldBlockedAt = -1;
+
 public:
     // Chunk-MAC coverage of [0, fileSize): the condensed prefix plus one finished entry per
     // remaining chunk. macsmac() folds whatever entries exist, so a node key must only be built
@@ -647,6 +651,13 @@ public:
     m_off_t expandUnprocessedPiece(m_off_t pos, m_off_t npos, m_off_t fileSize, m_off_t maxReqSize);
     m_off_t hasUnfinishedGap(m_off_t fileSize);
     void finishedUploadChunks(chunkmac_map& macs);
+    // WS upload merge. A WS upload can re-send chunks whose MACs this map already folded into the
+    // condensed prefix (resume, gap re-queue, restart from byte 0). Entries with a key at or below
+    // the condensed key are ignored: a re-sent chunk has the same transfer key, CTR IV, offset and
+    // bytes (the unchanged-file checks at restore and completion guarantee the bytes), so its MAC
+    // is the one already folded, and merging it would break the fold. Returns the number of
+    // ignored entries.
+    size_t finishedWsUploadChunks(chunkmac_map& macs);
     bool finishedAt(m_off_t pos);
     m_off_t updateContiguousProgress(m_off_t fileSize);
     void updateMacsmacProgress(SymmCipher *cipher);
@@ -674,6 +685,7 @@ public:
     {
         mMacMap.clear();
         macsmacSoFarPos = -1;
+        mFoldBlockedAt = -1;
         setProgressContiguous(0);
     }
 };

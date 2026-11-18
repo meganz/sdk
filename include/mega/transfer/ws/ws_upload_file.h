@@ -348,9 +348,11 @@ public:
     // orphan-ack purge), split each at chunk boundaries via chunkSizeAtPosition, and append
     // them to `out` as resend WsChunks (fileno = mFileNo, retryCount = 0). Re-sending exactly
     // the un-acked ranges — never mHeadPos/eofSet/mBytesConfirmed — re-reads + re-encrypts and
-    // so rebuilds MAC state on the fresh in-flight entry (apply is position-keyed); the server
-    // answers AlreadyOnServer (already ingested) or ingests it, either way crediting the
-    // missing bytes with no over-credit. Body in ws_upload_file.cpp (needs chunkSizeAtPosition).
+    // so builds a fresh MAC update on the new in-flight entry (apply is position-keyed; the
+    // client-thread merge ignores keys already folded). A chunk the server ingests is credited;
+    // one it answers AlreadyOnServer (opcode 2) is NOT credited (ws_conn.cpp, cancel only), so a
+    // shortfall made of opcode-2 chunks is not cleared by this re-queue. Body in
+    // ws_upload_file.cpp (needs chunkSizeAtPosition).
     // Caller must hold uploadMutex. Returns the number of chunks appended.
     std::size_t collectUnackedGapChunks(std::vector<WsChunk>& out) const;
 

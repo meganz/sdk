@@ -94,7 +94,6 @@
 #include <signal.h>
 #include <sstream>
 #include <string>
-#include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -356,33 +355,11 @@ bool gGateOff = false;
 // terminal outcome. Default on: the model retries. Off: it is a WS_OVERCREDIT failure.
 bool gOvercreditRetry = true;
 
-// The WS merge is chunkmac_map::finishedWsUploadChunks. It is detected at compile time, so the
-// fuzz also builds against a chunkmac_map without it, where the WS merge is finishedUploadChunks.
-template<typename M, typename = void>
-struct HasWsMerge: std::false_type
-{};
-
-template<typename M>
-struct HasWsMerge<
-    M,
-    std::void_t<decltype(std::declval<M&>().finishedWsUploadChunks(std::declval<M&>()))>>:
-    std::true_type
-{};
-
 // The per-map step of MegaClient::wsMergeDrainedChunkMacs. True if something was merged.
-template<typename M>
-bool wsMergeOne(M& into, M& m)
+bool wsMergeOne(chunkmac_map& into, chunkmac_map& m)
 {
     const size_t entries = m.size();
-    if constexpr (HasWsMerge<M>::value)
-    {
-        return into.finishedWsUploadChunks(m) < entries;
-    }
-    else
-    {
-        into.finishedUploadChunks(m);
-        return true;
-    }
+    return into.finishedWsUploadChunks(m) < entries;
 }
 
 void setSig(const std::string& sig, const std::string& detail)
@@ -2138,10 +2115,7 @@ TEST(MacModelFuzz, Campaign)
     gGateOff = envLong("MAC_FUZZ_GATE_OFF", 0) != 0;
     gKeepCompleteWhenNothingForgotten = envLong("MAC_FUZZ_FORGET_RESETS_COMPLETE", 0) == 0;
     gOvercreditRetry = envLong("MAC_FUZZ_OVERCREDIT_RETRY", 1) != 0;
-    std::cout << "[MacFuzz] MODEL wsMerge="
-              << (HasWsMerge<chunkmac_map>::value ? "finishedWsUploadChunks" :
-                                                    "finishedUploadChunks")
-              << " serverForgets=" << gServerForgetsPrefixOnResume
+    std::cout << "[MacFuzz] MODEL serverForgets=" << gServerForgetsPrefixOnResume
               << " completeReanswers=" << gServerCompleteReanswers << " gateOff=" << gGateOff
               << " overcreditRetry=" << gOvercreditRetry
               << " keepComplete=" << gKeepCompleteWhenNothingForgotten

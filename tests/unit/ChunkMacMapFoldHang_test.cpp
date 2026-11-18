@@ -53,7 +53,6 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -134,36 +133,10 @@ struct UploadMacs
     chunkmac_map macs;
 };
 
-// The WS merge is chunkmac_map::finishedWsUploadChunks. It is detected at compile time, so the
-// cells also build against a chunkmac_map without it (where the WS merge is finishedUploadChunks)
-// and fail there.
-template<typename M, typename = void>
-struct HasWsMerge: std::false_type
-{};
-
-template<typename M>
-struct HasWsMerge<
-    M,
-    std::void_t<decltype(std::declval<M&>().finishedWsUploadChunks(std::declval<M&>()))>>:
-    std::true_type
-{};
-
-constexpr bool kHasWsMerge = HasWsMerge<chunkmac_map>::value;
-
-// The per-map step of MegaClient::wsMergeDrainedChunkMacs. Returns the entries it ignored
-// (always 0 with finishedUploadChunks).
-template<typename M>
-size_t wsMergeChunks(M& into, M& acked)
+// The per-map step of MegaClient::wsMergeDrainedChunkMacs. Returns the entries it ignored.
+size_t wsMergeChunks(chunkmac_map& into, chunkmac_map& acked)
 {
-    if constexpr (HasWsMerge<M>::value)
-    {
-        return into.finishedWsUploadChunks(acked);
-    }
-    else
-    {
-        into.finishedUploadChunks(acked);
-        return 0;
-    }
+    return into.finishedWsUploadChunks(acked);
 }
 
 // MegaClient::wsMergeDrainedChunkMacs for one drain holding the given acked chunks.
@@ -246,34 +219,6 @@ bool returnsWithin(std::function<void()> f, const std::chrono::seconds limit = k
     return false;
 }
 
-#ifdef NDEBUG
-constexpr bool kChunkMacAsserts = false;
-#else
-constexpr bool kChunkMacAsserts = true;
-#endif
-
-// With finishedWsUploadChunks the below-fold states never form through the WS merge, so the cells
-// also run in debug builds; without it the chunkmac_map asserts abort first.
-#define SKIP_UNLESS_RELEASE_ASSERTS() \
-    do \
-    { \
-        if (kChunkMacAsserts && !kHasWsMerge) \
-        { \
-            GTEST_SKIP() << "debug build: chunkmac_map asserts abort first"; \
-        } \
-    } \
-    while (false)
-// For cells that insert below the fold through the legacy finishedUploadChunks on purpose.
-#define SKIP_IN_DEBUG() \
-    do \
-    { \
-        if (kChunkMacAsserts) \
-        { \
-            GTEST_SKIP() << "debug build: finishedUploadChunks asserts on a below-fold key"; \
-        } \
-    } \
-    while (false)
-
 } // namespace
 
 // Harness check: an in-order WS merge folds down to 101 entries, the condensed
@@ -281,7 +226,6 @@ constexpr bool kChunkMacAsserts = true;
 // meta-MAC equals the unfolded reference.
 TEST(ChunkMacMapFoldHang, InOrderWsMergeFoldsToSteadyState)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     UploadMacs u;
     mergeInOrder(u, kFileSize);
     std::cout << "[fold] steady state: entries=" << u.macs.size() << " fold=" << firstKey(u.macs)
@@ -296,7 +240,6 @@ TEST(ChunkMacMapFoldHang, InOrderWsMergeFoldsToSteadyState)
 // is "Upload chunk completed: 786432", below the condensed entry, and it never logs again.
 TEST(ChunkMacMapFoldHang, ReackedChunkBelowFoldMustNotHangMerge)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     auto u = std::make_unique<UploadMacs>();
     mergeInOrder(*u, kFileSize);
     const m_off_t fold = firstKey(u->macs);
@@ -323,7 +266,6 @@ TEST(ChunkMacMapFoldHang, ReackedChunkBelowFoldMustNotHangMerge)
 // with a wrong condensed MAC that the transfer cache commits; drain 2 (393216) then hangs.
 TEST(ChunkMacMapFoldHang, ReackedChunkZeroBelowFoldMustKeepMetaMacAndNotHang)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
     mergeInOrder(*u, kFileSize);
@@ -413,7 +355,6 @@ std::string blobWithStrayEntry(const chunkmac_map& macs, SymmCipher& cipher, con
 // condensed key, so the re-ack is ignored.
 TEST(ChunkMacMapFoldHang, ReackedChunkAtFoldKeyMustKeepCondensedEntry)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
     mergeInOrder(*u, kFileSize);
@@ -466,7 +407,6 @@ TEST(ChunkMacMapFoldHang, ReackedChunkAtFoldKeyMustKeepCondensedEntry)
 // Meta-MAC, entry count, condensed key and coverage must not change.
 TEST(ChunkMacMapFoldHang, WsMergeIgnoresBelowFoldReacksAndKeepsReferenceMetaMac)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
     mergeInOrder(*u, kFileSize);
@@ -535,7 +475,6 @@ TEST(ChunkMacMapFoldHang, WsMergeIgnoresBelowFoldReacksAndKeepsReferenceMetaMac)
 // restore, wsVerifyUploadUnchanged at completion), not of the MAC merge.
 TEST(ChunkMacMapFoldHang, WsMergeKeepsFirstAcceptedMacWhenBelowFoldReackDiffers)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
     mergeInOrder(*u, kFileSize);
@@ -718,10 +657,6 @@ TEST(ChunkMacMapFoldHang, FoldLoopDoesNotFoldPastAHole)
 // reference.
 TEST(ChunkMacMapFoldHang, RestoredCacheWithBelowFoldEntryHealsAndKeepsMetaMac)
 {
-    if (!kHasWsMerge)
-    {
-        SKIP_IN_DEBUG(); // without the repair, unserialize asserts the condensed entry is first
-    }
     const int64_t reference = referenceMetaMac();
     UploadMacs before;
     mergeInOrder(before, kResumeHead);
@@ -828,7 +763,6 @@ private:
 // the meta-MAC, the fold or the coverage.
 TEST(ChunkMacMapFoldHang, ResumedWsGapRequeueOfRestoredPrefixMustNotHangOrCorrupt)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     const int64_t reference = referenceMetaMac();
     mega::MegaApp app;
     auto client = mt::makeClient(app);
@@ -918,10 +852,7 @@ TEST(ChunkMacMapFoldHang, ResumedWsGapRequeueOfRestoredPrefixMustNotHangOrCorrup
     EXPECT_TRUE(u->macs.coversWholeFile(kFileSize));
     EXPECT_EQ(firstKey(u->macs), foldBeforeRequeue);
     EXPECT_EQ(u->macs.size(), entriesBeforeRequeue);
-    if (kHasWsMerge)
-    {
-        EXPECT_EQ(*ignored, belowFold) << "every re-ack at or below the fold must be ignored";
-    }
+    EXPECT_EQ(*ignored, belowFold) << "every re-ack at or below the fold must be ignored";
 }
 
 // No restart needed: a fresh upload whose early chunk 1966080 was answered AlreadyOnServer
@@ -930,7 +861,6 @@ TEST(ChunkMacMapFoldHang, ResumedWsGapRequeueOfRestoredPrefixMustNotHangOrCorrup
 // requeue re-sends it and its ack merges below the condensed entry.
 TEST(ChunkMacMapFoldHang, FreshWsUploadOpcode2ChunkRequeueMustNotHangMerge)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     mega::MegaApp app;
     auto client = mt::makeClient(app);
     mega::File file;
@@ -998,7 +928,6 @@ TEST(ChunkMacMapFoldHang, FreshWsUploadOpcode2ChunkRequeueMustNotHangMerge)
 // key, CTR IV, offset and bytes), so ignoring the below-fold ones keeps the meta-MAC.
 TEST(ChunkMacMapFoldHang, StorageRedResetResendIntoFoldedMapNeitherHangsNorCorrupts)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     mega::MegaApp app;
     auto client = mt::makeClient(app);
     mega::File file;
@@ -1220,7 +1149,6 @@ void leakOnHang(std::unique_ptr<ClientWithWsEngine>& env, std::unique_ptr<WsPut>
 // prefix as missing.
 TEST(ChunkMacMapFoldHang, ProductionWsMergeCallSiteIgnoresBelowFoldReacks)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     const int64_t reference = referenceMetaMac();
     auto env = std::make_unique<ClientWithWsEngine>();
     ASSERT_NE(env->engine(), nullptr) << "harness: MegaClient did not create its WS engine";
@@ -1274,7 +1202,6 @@ TEST(ChunkMacMapFoldHang, ProductionWsMergeCallSiteIgnoresBelowFoldReacks)
 // hang nor change the meta-MAC (same key, IV and bytes: the MACs are identical).
 TEST(ChunkMacMapFoldHang, LegacyCachedFoldedUploadResentOnWsFromZeroNeitherHangsNorCorrupts)
 {
-    SKIP_UNLESS_RELEASE_ASSERTS();
     const int64_t reference = referenceMetaMac();
     auto env = std::make_unique<ClientWithWsEngine>();
     ASSERT_NE(env->engine(), nullptr) << "harness: MegaClient did not create its WS engine";

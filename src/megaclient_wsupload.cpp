@@ -1632,13 +1632,31 @@ void MegaClient::wsMergeDrainedChunkMacs(Transfer& t)
     std::vector<chunkmac_map> macUpdates;
     wse->drainConfirmedChunkMacs(t, macUpdates);
     bool mergedChunkMacs = false;
+    size_t alreadyFolded = 0;
     for (auto& m: macUpdates)
     {
-        if (m.size())
+        if (const size_t entries = m.size())
         {
-            t.chunkmacs.finishedUploadChunks(m);
-            mergedChunkMacs = true;
+            const size_t ignored = t.chunkmacs.finishedWsUploadChunks(m);
+            alreadyFolded += ignored;
+            mergedChunkMacs |= ignored < entries;
         }
+    }
+    if (alreadyFolded)
+    {
+        LOG_debug << "[MegaClient::wsMergeDrainedChunkMacs] ignored " << alreadyFolded
+                  << " re-sent chunk MACs already folded into the condensed prefix";
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        std::function<void(size_t)> hook;
+        {
+            std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+            hook = globalMegaTestHooks.onWsMergeIgnoredFoldedChunkMacs;
+        }
+        if (hook)
+        {
+            hook(alreadyFolded);
+        }
+#endif
     }
     if (mergedChunkMacs)
     {
