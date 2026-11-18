@@ -1,6 +1,7 @@
 #include "sdk_test_shares.h"
 
 #include "env_var_accounts.h"
+#include "mega/command.h"
 
 #include <memory>
 
@@ -1775,4 +1776,391 @@ TEST_F(SdkTestShares, SdkTestShareKeys)
     ASSERT_EQ(2, bView2->size());
     ASSERT_STREQ(bView2->get(0)->getName(), "folderByC1");
     ASSERT_STREQ(bView2->get(1)->getName(), "folderByC2");
+
+    // The share keys received from A must have been promoted: nothing left pending, the key is
+    // in ^!keys and set in the node. For B this includes the key of sub-folder-A, which A
+    // propagates to B when sharing it with C (nested share), although it is not an inshare of B.
+    const MegaHandle userA = megaApi[0]->getMyUserHandleBinary();
+    auto checkPromotedKey = [this, userA](unsigned apiIndex, MegaHandle h, const char* what)
+    {
+        bool pending = true;
+        bool keyInKeyManager = false;
+        bool keyInNode = false;
+        auto readState = [&]()
+        {
+            return runOnSdkThread(*megaApi[apiIndex],
+                                  [&](MegaClient& client)
+                                  {
+                                      pending = client.mKeyManager.isUnverifiedInShare(h, userA);
+                                      keyInKeyManager = client.mKeyManager.getShareKey(h).size() ==
+                                                        static_cast<size_t>(SymmCipher::KEYLENGTH);
+                                      auto n = client.nodebyhandle(h);
+                                      keyInNode = n && n->sharekey;
+                                  });
+        };
+        // The keys are received and promoted asynchronously
+        WaitFor(
+            [&]()
+            {
+                return readState() && !pending && keyInKeyManager && keyInNode;
+            },
+            60000);
+        EXPECT_FALSE(pending) << what << " still pending in account " << apiIndex;
+        EXPECT_TRUE(keyInKeyManager) << what << " key not in ^!keys of account " << apiIndex;
+        EXPECT_TRUE(keyInNode) << what << " sharekey not set in account " << apiIndex;
+    };
+    ASSERT_NO_FATAL_FAILURE(checkPromotedKey(1, shareFolderA->getHandle(), "share-folder-A"));
+    ASSERT_NO_FATAL_FAILURE(checkPromotedKey(1, subFolderA->getHandle(), "sub-folder-A (nested)"));
+    ASSERT_NO_FATAL_FAILURE(checkPromotedKey(2, subFolderA->getHandle(), "sub-folder-A"));
+}
+
+/**
+ * @brief Sends a pending share key ("pk") from the account 'fromApiIndex' to the user
+ * 'toUserHandle' for the node 'nodeHandle', as KeyManager::sendPendingKey() does, and returns
+ * the result of the command.
+ *
+ * The key must be known to the sender's KeyManager (it is encrypted with the recipient's keys).
+ * Returns API_EKEY if it cannot be encrypted (recipient's keys not verified).
+ */
+static int sendPendingShareKey(SdkTest& test,
+                               unsigned fromApiIndex,
+                               MegaHandle toUserHandle,
+                               MegaHandle nodeHandle,
+                               const std::string& shareKey)
+{
+    std::promise<int> result;
+    auto future = result.get_future();
+    bool posted = runOnSdkThread(
+        *test.megaApi[fromApiIndex],
+        [&](MegaClient& client)
+        {
+            std::string encryptedKey = client.mKeyManager.encryptShareKeyTo(toUserHandle, shareKey);
+            if (encryptedKey.empty())
+            {
+                result.set_value(API_EKEY);
+                return;
+            }
+            client.queueCommand(
+                new CommandPendingKeys(&client,
+                                       toUserHandle,
+                                       nodeHandle,
+                                       reinterpret_cast<::mega::byte*>(encryptedKey.data()),
+                                       [&result](Error e)
+                                       {
+                                           result.set_value(static_cast<int>(e));
+                                       }));
+        });
+    if (!posted || future.wait_for(std::chrono::seconds(60)) != std::future_status::ready)
+    {
+        return LOCAL_ETIMEOUT;
+    }
+    return future.get();
+}
+
+// Reads, on the SDK thread, how a share key for 'h' is seen by the account 'apiIndex'
+struct ShareKeyState
+{
+    bool pendingFrom = false; // pending inshare key from 'fromUser'
+    std::string keyInKeyManager;
+    bool keyInNode = false;
+};
+
+static bool getShareKeyState(SdkTest& test,
+                             unsigned apiIndex,
+                             MegaHandle h,
+                             MegaHandle fromUser,
+                             ShareKeyState& state)
+{
+    return runOnSdkThread(*test.megaApi[apiIndex],
+                          [&](MegaClient& client)
+                          {
+                              state.pendingFrom =
+                                  client.mKeyManager.isUnverifiedInShare(h, fromUser);
+                              state.keyInKeyManager = client.mKeyManager.getShareKey(h);
+                              auto n = client.nodebyhandle(h);
+                              state.keyInNode = n && n->sharekey;
+                          });
+}
+
+/**
+ * @brief After revoking the last outshare of a folder, its sharekey is kept in ^!keys (so it is
+ * reused if the folder is shared again) but it must not be set in the node when the share keys
+ * of ^!keys are loaded (on every update of ^!keys, including the login).
+ */
+TEST_F(SdkTestShares, ShareKeyNotSetOnFolderAfterRevokingShares)
+{
+    LOG_info << "___TEST ShareKeyNotSetOnFolderAfterRevokingShares___";
+
+    ASSERT_NO_FATAL_FAILURE(createNewContactAndVerify());
+    ASSERT_NO_FATAL_FAILURE(createNodeTrees());
+    const MegaHandle hfolder = getHandle("/sharedfolder");
+    ASSERT_NO_FATAL_FAILURE(createOutgoingShare(hfolder));
+    ASSERT_NO_FATAL_FAILURE(getInshare(hfolder));
+
+    const MegaHandle sharerHandle = mSharerApi->getMyUserHandleBinary();
+    ShareKeyState state;
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    ASSERT_EQ(static_cast<size_t>(SymmCipher::KEYLENGTH), state.keyInKeyManager.size());
+    ASSERT_TRUE(state.keyInNode) << "sharekey not set in the shared folder";
+    const std::string shareKey = state.keyInKeyManager;
+
+    ASSERT_NO_FATAL_FAILURE(revokeOutShares(hfolder));
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+
+    ASSERT_NO_FATAL_FAILURE(logout(mSharerIndex, false, maxTimeout));
+    ASSERT_NO_FATAL_FAILURE(login(mSharerIndex));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(mSharerIndex));
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+
+    LOG_info << "Load the share keys of ^!keys into the nodes (as done on every update of "
+                "^!keys): the unshared folder is skipped";
+    ASSERT_TRUE(runOnSdkThread(*mSharerApi,
+                               [hfolder](MegaClient& client)
+                               {
+                                   if (auto n = client.nodebyhandle(hfolder))
+                                   {
+                                       n->sharekey.reset();
+                                   }
+                                   client.mKeyManager.loadShareKeys();
+                               }));
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    EXPECT_FALSE(state.keyInNode);
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+
+    LOG_info << "Share the folder again: the key is reused and set in the node";
+    ASSERT_NO_FATAL_FAILURE(createOutgoingShare(hfolder));
+    ASSERT_NO_FATAL_FAILURE(getInshare(hfolder));
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    EXPECT_TRUE(state.keyInNode);
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+}
+
+/**
+ * @brief A share key received before the shared node itself (the "pk" is processed before the
+ * node arrives by action packets) is kept pending until the inshare arrives, and promoted then.
+ *
+ * The order is forced by sending the key manually (as KeyManager::sendPendingKey() does when a
+ * pending outshare is promoted) before creating the share.
+ */
+TEST_F(SdkTestShares, PendingShareKeyReceivedBeforeTheInshareIsPromotedOnArrival)
+{
+    LOG_info << "___TEST PendingShareKeyReceivedBeforeTheInshareIsPromotedOnArrival___";
+
+    ASSERT_NO_FATAL_FAILURE(createNewContactAndVerify());
+    std::unique_ptr<MegaNode> rootnode{mSharerApi->getRootNode()};
+    const MegaHandle hfolder = createFolder(mSharerIndex, "sharedfolder", rootnode.get());
+    ASSERT_NE(hfolder, UNDEF);
+    const MegaHandle sharerHandle = mSharerApi->getMyUserHandleBinary();
+    const MegaHandle shareeHandle = mShareeApi->getMyUserHandleBinary();
+
+    LOG_info << "Add a share key for the folder to the sharer's ^!keys without sharing it";
+    std::string shareKey(SymmCipher::KEYLENGTH, '\0');
+    std::promise<int> committed;
+    auto committedFuture = committed.get_future();
+    ASSERT_TRUE(runOnSdkThread(
+        *mSharerApi,
+        [&](MegaClient& client)
+        {
+            client.rng.genblock(reinterpret_cast<::mega::byte*>(shareKey.data()), shareKey.size());
+            client.mKeyManager.commit(
+                [&client, hfolder, shareKey]()
+                {
+                    client.mKeyManager.addShareKey(hfolder, shareKey, true);
+                },
+                [&committed](error e)
+                {
+                    committed.set_value(e);
+                });
+        }));
+    ASSERT_EQ(std::future_status::ready, committedFuture.wait_for(std::chrono::seconds(60)));
+    ASSERT_EQ(API_OK, committedFuture.get());
+
+    LOG_info << "Send the key to the sharee before sharing the folder";
+    const int sendResult =
+        sendPendingShareKey(*this, mSharerIndex, shareeHandle, hfolder, shareKey);
+    if (sendResult != API_OK)
+    {
+        // The API may reject keys for nodes that are not shared with the recipient. In that case
+        // this order of events cannot happen and there is nothing to test.
+        GTEST_SKIP() << "API did not accept the key for a node not shared yet: " << sendResult;
+    }
+
+    LOG_info << "The sharee keeps the key pending, since the node is not available";
+    ShareKeyState state;
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return getShareKeyState(*this, mShareeIndex, hfolder, sharerHandle, state) &&
+                   state.pendingFrom;
+        },
+        60000))
+        << "Pending key not received by the sharee";
+    EXPECT_TRUE(state.keyInKeyManager.empty());
+    EXPECT_FALSE(state.keyInNode);
+
+    LOG_info << "Share the folder: the key in ^!keys is reused, and the sharee promotes the "
+                "pending key when the inshare arrives";
+    ASSERT_NO_FATAL_FAILURE(createOutgoingShare(hfolder));
+    ASSERT_NO_FATAL_FAILURE(getInshare(hfolder)); // waits for the node to be decrypted
+
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return getShareKeyState(*this, mShareeIndex, hfolder, sharerHandle, state) &&
+                   !state.pendingFrom;
+        },
+        60000))
+        << "Pending key not promoted by the sharee";
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+    EXPECT_TRUE(state.keyInNode);
+}
+
+/**
+ * @brief A contact sending a share key for a node that is not shared with us by that contact:
+ * one of our own folders, or a node in a share from someone else. The key must not be applied.
+ *
+ */
+TEST_F(SdkTestShares, PendingShareKeyForNodeNotSharedBySenderIsNotApplied)
+{
+    LOG_info << "___TEST PendingShareKeyForNodeNotSharedBySenderIsNotApplied___";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(3));
+
+    constexpr unsigned victim = 0;
+    constexpr unsigned sender = 1;
+    constexpr unsigned owner = 2;
+
+    // make sure the victim has no inshares (since before this test was started)
+    {
+        unique_ptr<MegaShareList> inShares(megaApi[victim]->getInSharesList());
+        for (int i = 0; i < inShares->size(); ++i)
+        {
+            unique_ptr<MegaNode> n(
+                megaApi[victim]->getNodeByHandle(inShares->get(i)->getNodeHandle()));
+            ASSERT_EQ(API_OK, synchronousRemove(victim, n.get()));
+        }
+    }
+
+    LOG_info << "Make the sender and the owner contacts of the victim, with verified credentials";
+    for (unsigned contact: {sender, owner})
+    {
+        ASSERT_EQ(API_OK,
+                  synchronousInviteContact(victim,
+                                           mApi[contact].email.c_str(),
+                                           "PendingShareKey test contact request",
+                                           MegaContactRequest::INVITE_ACTION_ADD));
+        ASSERT_TRUE(WaitFor(
+            [this, contact]()
+            {
+                return unique_ptr<MegaContactRequestList>(
+                           megaApi[contact]->getIncomingContactRequests())
+                           ->size() == 1;
+            },
+            60000));
+        ASSERT_NO_FATAL_FAILURE(getContactRequest(contact, false));
+        ASSERT_EQ(API_OK,
+                  synchronousReplyContactRequest(contact,
+                                                 mApi[contact].cr.get(),
+                                                 MegaContactRequest::REPLY_ACTION_ACCEPT));
+    }
+    WaitMillisec(3000);
+    for (unsigned contact: {sender, owner})
+    {
+        if (!areCredentialsVerified(victim, mApi[contact].email))
+        {
+            ASSERT_NO_FATAL_FAILURE(SdkTest::verifyCredentials(victim, mApi[contact].email));
+        }
+        if (!areCredentialsVerified(contact, mApi[victim].email))
+        {
+            ASSERT_NO_FATAL_FAILURE(SdkTest::verifyCredentials(contact, mApi[victim].email));
+        }
+    }
+
+    LOG_info << "The owner shares a folder with the victim; the victim creates an own folder";
+    unique_ptr<MegaNode> ownerRoot(megaApi[owner]->getRootNode());
+    const MegaHandle hShared = createFolder(owner, "folder-shared-by-owner", ownerRoot.get());
+    ASSERT_NE(hShared, UNDEF);
+    unique_ptr<MegaNode> sharedNode(megaApi[owner]->getNodeByHandle(hShared));
+    ASSERT_NO_FATAL_FAILURE(
+        shareFolder(sharedNode.get(), mApi[victim].email.c_str(), MegaShare::ACCESS_FULL, owner));
+    ASSERT_TRUE(WaitFor(
+        [this, hShared]()
+        {
+            unique_ptr<MegaNode> n(megaApi[victim]->getNodeByHandle(hShared));
+            return n && n->isNodeKeyDecrypted();
+        },
+        60000))
+        << "Inshare not received or not decrypted by the victim";
+
+    unique_ptr<MegaNode> victimRoot(megaApi[victim]->getRootNode());
+    const MegaHandle hOwn = createFolder(victim, "own-folder-of-victim", victimRoot.get());
+    ASSERT_NE(hOwn, UNDEF);
+
+    const MegaHandle victimHandle = megaApi[victim]->getMyUserHandleBinary();
+    const MegaHandle senderHandle = megaApi[sender]->getMyUserHandleBinary();
+    const MegaHandle ownerHandle = megaApi[owner]->getMyUserHandleBinary();
+
+    ShareKeyState sharedState;
+    ASSERT_TRUE(getShareKeyState(*this, victim, hShared, ownerHandle, sharedState));
+    ASSERT_EQ(static_cast<size_t>(SymmCipher::KEYLENGTH), sharedState.keyInKeyManager.size());
+    const std::string ownerKey = sharedState.keyInKeyManager;
+
+    LOG_info << "The sender sends keys for both nodes to the victim";
+    const std::string bogusKey(SymmCipher::KEYLENGTH, 'X');
+    const int resultOwn = sendPendingShareKey(*this, sender, victimHandle, hOwn, bogusKey);
+    const int resultShared = sendPendingShareKey(*this, sender, victimHandle, hShared, bogusKey);
+    ASSERT_NE(API_EKEY, resultOwn) << "sender cannot encrypt keys for the victim";
+    ASSERT_NE(LOCAL_ETIMEOUT, resultOwn);
+    ASSERT_NE(LOCAL_ETIMEOUT, resultShared);
+    LOG_info << "API result for the key of the victim's own folder: " << resultOwn
+             << ", for the key of the folder shared by someone else: " << resultShared;
+
+    ShareKeyState ownState;
+    if (resultShared == API_OK)
+    {
+        // Kept pending (not applied) by the victim: the sender is not the sharer of that folder
+        ASSERT_TRUE(WaitFor(
+            [&]()
+            {
+                return getShareKeyState(*this, victim, hShared, senderHandle, sharedState) &&
+                       sharedState.pendingFrom;
+            },
+            60000))
+            << "Pending key from the sender not received by the victim";
+    }
+    else if (resultOwn == API_OK)
+    {
+        // Nothing observable to wait for (the key is dropped on reception), give it some time
+        WaitMillisec(10000);
+    }
+    else
+    {
+        LOG_info << "The API rejected both keys";
+    }
+
+    LOG_info << "Check the key for the victim's own folder: dropped, never applied";
+    ASSERT_TRUE(getShareKeyState(*this, victim, hOwn, senderHandle, ownState));
+    EXPECT_FALSE(ownState.pendingFrom);
+    EXPECT_TRUE(ownState.keyInKeyManager.empty());
+    EXPECT_FALSE(ownState.keyInNode);
+
+    LOG_info << "Check the key for the folder shared by the owner: not applied";
+    ASSERT_TRUE(getShareKeyState(*this, victim, hShared, ownerHandle, sharedState));
+    EXPECT_EQ(ownerKey, sharedState.keyInKeyManager);
+    EXPECT_TRUE(sharedState.keyInNode);
+    EXPECT_FALSE(sharedState.pendingFrom); // no pending key from the owner
+    unique_ptr<MegaNode> sharedInVictim(megaApi[victim]->getNodeByHandle(hShared));
+    ASSERT_TRUE(sharedInVictim);
+    EXPECT_TRUE(sharedInVictim->isNodeKeyDecrypted());
+    // The kept entry does not make the inshare appear as unverified, since it is not from the
+    // sharer
+    EXPECT_EQ(0, unique_ptr<MegaShareList>(megaApi[victim]->getUnverifiedInShares())->size());
+
+    LOG_info << "New nodes in both folders are still decryptable by the victim";
+    unique_ptr<MegaNode> ownNode(megaApi[victim]->getNodeByHandle(hOwn));
+    ASSERT_NE(createFolder(victim, "sub-own", ownNode.get()), UNDEF);
+    ASSERT_NE(createFolder(victim, "sub-shared", sharedInVictim.get()), UNDEF);
+    ASSERT_TRUE(getShareKeyState(*this, victim, hOwn, senderHandle, ownState));
+    EXPECT_FALSE(ownState.keyInNode);
 }

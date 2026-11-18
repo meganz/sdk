@@ -270,6 +270,55 @@ TEST_F(KeyManagerPendingInSharesTest, LoadShareKeysSetsKeyOfSharedOwnNode)
     EXPECT_EQ(0, memcmp(ownFolder->sharekey->key, shareKey.data(), SymmCipher::KEYLENGTH));
 }
 
+TEST_F(KeyManagerPendingInSharesTest, LoadShareKeysSetsKeyOfNodeSharedWithUser)
+{
+    const std::string shareKey(SymmCipher::KEYLENGTH, 'S');
+    auto ownFolder = addNode(FOLDERNODE, 72, mRoot);
+    ownFolder->outshares.reset(new share_map());
+    (*ownFolder->outshares)[kOtherHandle].reset(new Share(mOther, FULL, 0));
+    ASSERT_TRUE(ownFolder->isShared());
+    client->mKeyManager.addShareKey(72, shareKey);
+
+    client->mKeyManager.loadShareKeys();
+
+    ASSERT_TRUE(ownFolder->sharekey);
+    EXPECT_EQ(0, memcmp(ownFolder->sharekey->key, shareKey.data(), SymmCipher::KEYLENGTH));
+}
+
+TEST_F(KeyManagerPendingInSharesTest, LoadShareKeysSetsKeyOfNodeWithPendingOutShare)
+{
+    const std::string shareKey(SymmCipher::KEYLENGTH, 'S');
+    auto ownFolder = addNode(FOLDERNODE, 73, mRoot);
+    ownFolder->pendingshares.reset(new share_map());
+    (*ownFolder->pendingshares)[0x5555].reset(new Share(nullptr, FULL, 0));
+    ASSERT_TRUE(ownFolder->isShared());
+    client->mKeyManager.addShareKey(73, shareKey);
+
+    client->mKeyManager.loadShareKeys();
+
+    ASSERT_TRUE(ownFolder->sharekey);
+    EXPECT_EQ(0, memcmp(ownFolder->sharekey->key, shareKey.data(), SymmCipher::KEYLENGTH));
+}
+
+// An own folder whose key is in ^!keys but not set in the node (as loadShareKeys() leaves it when
+// it is not shared) gets it from the KeyManager when an outshare arrives (readoutshares / s2)
+TEST_F(KeyManagerPendingInSharesTest, MergeNewShareLoadsOutShareKeyFromKeyManager)
+{
+    const std::string shareKey(SymmCipher::KEYLENGTH, 'S');
+    auto ownFolder = addNode(FOLDERNODE, 74, mRoot);
+    client->mKeyManager.addShareKey(74, shareKey);
+    client->mKeyManager.loadShareKeys();
+    ASSERT_FALSE(ownFolder->sharekey);
+
+    NewShare outbound(74, 1, kOtherHandle, FULL, 0, nullptr);
+    client->mergenewshare(&outbound, false, true);
+
+    ASSERT_TRUE(ownFolder->sharekey);
+    EXPECT_EQ(0, memcmp(ownFolder->sharekey->key, shareKey.data(), SymmCipher::KEYLENGTH));
+    ASSERT_TRUE(ownFolder->outshares);
+    EXPECT_EQ(1u, ownFolder->outshares->count(kOtherHandle));
+}
+
 // mergenewshare() must not set an inbound share key on an own node, whatever its source
 TEST_F(KeyManagerPendingInSharesTest, MergeNewShareRejectsInboundKeyOnOwnNode)
 {

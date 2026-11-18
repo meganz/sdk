@@ -2139,4 +2139,13 @@ Error setAccountLevel(MegaApi& client, requestArgs... args)
 
 std::string megaApiCacheFolder(int index);
 
+/**
+ * @brief Runs the function on the SDK thread of the given MegaApi and waits for it, because
+ * MegaClient is not thread safe.
+ *
+ * @return false if the function did not run within 30 seconds (it will not run afterwards either,
+ * so the caller can safely capture locals by reference).
+ */
+bool runOnSdkThread(MegaApi& api, std::function<void(MegaClient&)> fn);
+
 #endif // SDKTEST_TEST_H
