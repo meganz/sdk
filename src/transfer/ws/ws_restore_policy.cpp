@@ -141,9 +141,17 @@ std::string wsUrlHash8(const std::string& url)
 
 WatchdogMode ackStallWatchdogApplies(const WatchdogPoolFacts& facts) noexcept
 {
-    if (!facts.enabled || facts.throttledByServer || facts.pinned)
+    // Disabled, or the server is throttling the pool: no watchdog, whatever the pool.
+    if (!facts.enabled || facts.throttledByServer)
     {
         return WatchdogMode::None;
+    }
+    // A restored (pinned) pool is watched on its own inbound stamp while its URL is admitted; a
+    // waiting one sends nothing, and a retiring one keeps no watchdog (its URL may be admitted for
+    // a newer pool). Size-class pools, retiring ones included, keep the engine-wide gate.
+    if (facts.pinned)
+    {
+        return facts.admitted && !facts.retiring ? WatchdogMode::PoolGate : WatchdogMode::None;
     }
     return WatchdogMode::EngineGate;
 }
@@ -154,18 +162,35 @@ bool connIsAckStalled(const ConnStallFacts& facts,
 {
     // A connection is hung only if both the server acks and our own send progress have been
     // silent for longer than the window while it holds in-flight chunks; a pending force-reconnect
-    // is not fired twice.
+    // is not fired twice. When the staging of the oldest chunk in flight is given, the send side
+    // is silent only from the later of that staging and the last accepted bytes: a chunk staged
+    // after an idle period has been owed for no longer than since its staging.
+    dstime sendSinceDs = facts.lastSendDs;
+    if (facts.oldestInFlightStagedDs && differenceDs(facts.oldestInFlightStagedDs, sendSinceDs) > 0)
+    {
+        sendSinceDs = facts.oldestInFlightStagedDs;
+    }
     return facts.open && facts.hasInFlight && facts.lastInboundDs && facts.lastSendDs &&
            differenceDs(nowDs, facts.lastInboundDs) > windowDs &&
-           differenceDs(nowDs, facts.lastSendDs) > windowDs && !facts.forceReconnectPending;
+           differenceDs(nowDs, sendSinceDs) > windowDs && !facts.forceReconnectPending;
 }
 
 // ---------- Honouring a fire ----------
 
 bool forceReconnectStillDue(const HonourFacts& facts) noexcept
 {
-    (void)facts;
-    return true;
+    // Size-class pools honour every fire, and so does a request whose fire time is unknown.
+    if (!facts.pinned || !facts.fireDs)
+    {
+        return true;
+    }
+    // A frame received or bytes accepted after the fire was set: the connection is not silent any
+    // more (typically the send that was blocked when the fire was set has returned). Closing it
+    // now would throw away the frame just written and the ack on its way. The fire needed both
+    // stamps older than its pass stamp minus the window, so a stamp at the pass stamp itself was
+    // written after the manager read it: progress after the fire too (no decisecond tie).
+    return differenceDs(facts.lastInboundDs, facts.fireDs) < 0 &&
+           differenceDs(facts.lastSendDs, facts.fireDs) < 0;
 }
 
 // ---------- Rates ----------
@@ -305,23 +330,72 @@ bool connLeftFromStallFire(const dstime lastInboundDs,
                            const dstime oldestInFlightStagedDs,
                            const dstime stallFireDs) noexcept
 {
-    (void)lastInboundDs;
-    (void)oldestInFlightStagedDs;
-    (void)stallFireDs;
-    return false;
+    // Heard nothing since before the fire, and owes bytes staged before it: the silence the fire
+    // acted on, on this connection too. A stamp at the fire's own pass stamp may have been written
+    // after the manager read it, so it counts as after the fire.
+    return stallFireDs && lastInboundDs && oldestInFlightStagedDs &&
+           differenceDs(stallFireDs, lastInboundDs) > 0 &&
+           differenceDs(stallFireDs, oldestInFlightStagedDs) > 0;
 }
 
 PinnedWindow pinnedStallWindow(const PinnedWindowFacts& facts) noexcept
 {
-    return PinnedWindow{facts.w0Ds, facts.rate.bps, facts.rate.src};
+    // Long enough for the bytes in flight to drain twice at the pool's rate, never shorter than
+    // the class window and never longer than kPinWindowMaxDs; no rate at all: the longest window.
+    if (!(facts.rate.bps > 0))
+    {
+        return PinnedWindow{std::max(facts.w0Ds, kPinWindowMaxDs), facts.rate.bps, facts.rate.src};
+    }
+    const double drainDs =
+        kDsPerSecondF * kPinK * static_cast<double>(facts.boutBytes) / facts.rate.bps;
+    return PinnedWindow{clampWindowDs(drainDs, facts.w0Ds, kPinWindowMaxDs),
+                        facts.rate.bps,
+                        facts.rate.src};
 }
 
 // ---------- Silent-stall episodes ----------
 
 EpisodeStep silentEpisodeStep(const EpisodeState& state, const EpisodeFacts& facts) noexcept
 {
-    (void)facts;
-    return EpisodeStep{state, false};
+    if (facts.event == EpisodeEvent::Credit)
+    {
+        // Bytes the server confirmed on the pool end the stall: no episode is open any more.
+        if (facts.poolCreditBytes != state.creditAtStart)
+        {
+            return EpisodeStep{EpisodeState{0, 0, facts.poolCreditBytes}, false};
+        }
+        return EpisodeStep{state, false};
+    }
+
+    // A fire while the pool's file is paused or held is not a silent server, and neither is one
+    // while the worker is still inside a send (the frame is still being written: a blocking send
+    // on a slow link), nor one within its window of the end of a process freeze (the stamps aged
+    // in the freeze). The fire still reconnects, and may still release the admission slot when its
+    // worker is not inside a send.
+    if (facts.ownerHeld || facts.sendBlocked || facts.afterFreeze)
+    {
+        return EpisodeStep{state, false};
+    }
+    EpisodeState next = state;
+    if (!state.episode)
+    {
+        next = EpisodeState{1, facts.freshNowDs, facts.poolCreditBytes, facts.poolOpenSeq};
+    }
+    else if (facts.firingConnOpenSeq > state.startSeq)
+    {
+        // A connection opened after this episode began (the reconnect of an earlier fire, or one
+        // the pool added since) went silent too: the server stayed silent across a reconnect.
+        // Ordered by the pool's open sequence, which cannot tie as deciseconds can. The count
+        // stops at kPinEpisodesToInvalidate (the invalidation it asks for may still be waiting).
+        if (next.episode < kPinEpisodesToInvalidate)
+        {
+            ++next.episode;
+        }
+        next.startDs = facts.freshNowDs;
+        next.startSeq = facts.poolOpenSeq;
+    }
+    // Otherwise another connection of the same stall: the same episode.
+    return EpisodeStep{next, next.episode >= kPinEpisodesToInvalidate};
 }
 
 bool sendBlockedForEpisode(const dstime sendEnteredDs, const dstime nowDs) noexcept
@@ -346,8 +420,19 @@ dstime releaseGraceDs(const std::uint32_t fSendBytes,
 
 ReleaseDue unhonouredReleaseDue(const UnhonouredFacts& facts) noexcept
 {
-    return ReleaseDue{false,
-                      releaseGraceDs(facts.fSendBytes, facts.rateAtFireBps, facts.srcAtFire)};
+    const dstime graceDs = releaseGraceDs(facts.fSendBytes, facts.rateAtFireBps, facts.srcAtFire);
+    // A freeze that ended after the fire is no time the fire went unhonoured: from the resume.
+    const dstime fromDs = facts.resumeDs && differenceDs(facts.resumeDs, facts.fireDs) > 0 ?
+                              facts.resumeDs :
+                              facts.fireDs;
+    // A worker inside a send is writing a frame (Schannel holds the whole frame in one call on a
+    // slow link); a connection that accepted bytes or received a frame since the fire is not
+    // silent, and its worker finds the fire void next. Neither leaves the fire unhonoured.
+    const bool silentSinceFire = forceReconnectStillDue(
+        HonourFacts{true, facts.fireDs, facts.lastInboundDs, facts.lastSendDs});
+    return ReleaseDue{facts.stillPending && !facts.workerInSend && silentSinceFire &&
+                          differenceDs(facts.nowDs, fromDs) >= graceDs,
+                      graceDs};
 }
 
 // ---------- Pinned pool retirement ----------
@@ -434,8 +519,27 @@ bool unhonouredScanApplies(const bool pinned,
 
 ArmedInvalidationAction armedInvalidationStep(const ArmedInvalidationFacts& facts) noexcept
 {
-    (void)facts;
-    return ArmedInvalidationAction::None;
+    if (!facts.armed || facts.queued)
+    {
+        return ArmedInvalidationAction::None;
+    }
+    // A retiring pool's URL may be admitted for a newer pool, which it must not invalidate.
+    if (facts.retiring)
+    {
+        return ArmedInvalidationAction::CancelRetiring;
+    }
+    // A fire found void since the arm: a connection outlived the stall (its acks were read).
+    if (facts.honourVoids != facts.honourVoidsAtArm)
+    {
+        return ArmedInvalidationAction::CancelVoid;
+    }
+    // Bytes the server confirmed since the episode began end it.
+    if (facts.creditSinceEpisode || facts.episode < kPinEpisodesToInvalidate)
+    {
+        return ArmedInvalidationAction::CancelCredit;
+    }
+    // Wait until every pending fire was carried out (as due: a void would have counted above).
+    return facts.anyFirePending ? ArmedInvalidationAction::Keep : ArmedInvalidationAction::Queue;
 }
 
 const char* armedInvalidationCancelName(const ArmedInvalidationAction action) noexcept
@@ -460,8 +564,23 @@ const char* armedInvalidationCancelName(const ArmedInvalidationAction action) no
 
 bool sendStuckYieldDue(const SendStuckFacts& facts) noexcept
 {
-    (void)facts;
-    return false;
+    // No accepted bytes and no server frame on the pool for the longest window while a worker
+    // sits inside a send: a live link takes that long for a 1 MiB frame only below about
+    // 1.75 kB/s. A freeze is no time without progress.
+    if (!facts.workerInSend || !facts.lastProgressDs)
+    {
+        return false;
+    }
+    // From the latest of the last progress, the end of a freeze and the start of the send.
+    dstime fromDs = facts.lastProgressDs;
+    for (const dstime later: {facts.resumeDs, facts.sendEnteredDs})
+    {
+        if (later && differenceDs(later, fromDs) > 0)
+        {
+            fromDs = later;
+        }
+    }
+    return differenceDs(facts.nowDs, fromDs) >= facts.windowDs;
 }
 
 // ---------- Lingering pinned pools (SDK-6775) ----------
