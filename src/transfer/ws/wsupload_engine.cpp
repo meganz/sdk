@@ -815,6 +815,9 @@ void UploadEngine::Impl::start()
 
         mStopping.store(false, std::memory_order_release);
         paused = false;
+        // SDK-6775: the time the engine was stopped is not time an admitted URL went without
+        // credit.
+        mPinnedAdmission.restartTurnClocks(SteadyTime::ds() - poolMgr.mFrozenTotalDs);
         // Defensive: ensure the refresh gate is not stuck from a prior engine lifecycle
         // where the posted clearRefreshing lambda was dropped before execution.
         poolMgr.mRefreshing.store(false, std::memory_order_release);
@@ -835,8 +838,12 @@ void UploadEngine::Impl::start()
             const bool retiringHasWork =
                 pool->mRetiring && (pool->mUploadingFile || pool->mNumPoolFiles ||
                                     pool->mNumChunksInFlight || !pool->mToResend.empty());
+            // SDK-6775: a pinned pool with nothing to send whose URL is not admitted re-arms to
+            // its one parked thread (stop() zeroed the count); the admission raises it.
+            const bool pinnedWaiting = pool->mPinned && poolMgr.poolHasNoWork(*pool) &&
+                                       !mPinnedAdmission.urlAdmitted(pool->mUrl);
             if (!pool->mRetiring || retiringHasWork)
-                pool->setPoolNumConn(mPoolConnectionLimit);
+                pool->setPoolNumConn(pinnedWaiting ? 1 : mPoolConnectionLimit);
         }
         poolMgr.refreshPools(WsRefreshReason::Start);
 
@@ -860,6 +867,12 @@ void UploadEngine::Impl::kick()
 {
     WSUPLOAD_TRACE << "[UploadEngine::Impl::kick] BEGIN [this = " << this << "]";
     std::lock_guard<std::mutex> g(uploadMutex);
+    if (std::exchange(mAdmissionPassWanted, false))
+    {
+        // SDK-6775: the admission pass of the restored uploads enqueued since the last kick runs
+        // on the manager thread: now, not at its next poll.
+        poolMgr.wakeManager();
+    }
     for (auto& p: poolMgr.mPools)
     {
         WSUPLOAD_TRACE << "[UploadEngine::Impl::kick] pool(" << (void*)p.get()
@@ -1054,6 +1067,13 @@ void UploadEngine::Impl::enqueue(Transfer& t)
     }
 
     auto uf = std::make_unique<WsUploadFile>(client, t, fileno);
+    if (!uf->sessionUrlHint().empty())
+    {
+        // SDK-6775: a restored upload waits until the admission pass admits its session URL
+        // (reconcilePinnedAdmissionsLocked).
+        uf->setAdmissionHeld(true);
+        mAdmissionPassWanted = true;
+    }
     // S12 Cluster-E: leaked-alive stop-flag pointer — an abandoned reader must never
     // dereference MegaClient once the engine is stopping (the client can be destroyed
     // while a stuck reader is parked; the engine object itself is kept alive by the
@@ -1139,13 +1159,19 @@ void UploadEngine::Impl::remove(Transfer& t)
             }
             pool.purgeFileLocked(f->fileno());
         }
-        // SDK-6775: how a restored file left, for the admission table's next pass.
-        if (!f->sessionUrlHint().empty())
+        // SDK-6775: how a restored file left, for the admission table's next pass. A file whose
+        // session URL was invalidated has lost its hint but keeps its slot or its place in the
+        // queue until that pass, which then names the invalidation.
+        const bool hinted = !f->sessionUrlHint().empty();
+        if (hinted || mPinnedAdmission.tracks(f->fileno()))
         {
             mPinnedAdmission.noteDeparture(f->fileno(),
                                            f->uploadCompletedLocked() ? Departure::Complete :
                                            f->hasFailed()             ? Departure::Fail :
+                                           !hinted                    ? Departure::Invalidate :
                                                                         Departure::Cancel);
+            // Its slot may free: run the manager pass now rather than at its next poll.
+            poolMgr.wakeManager();
         }
         f->unsetPool();
 
@@ -1571,6 +1597,13 @@ void UploadEngine::Impl::setMaxConnections(const unsigned char maxConnections)
     for (auto& pool: poolMgr.mPools)
     {
         if (!pool || pool->mRetiring)
+        {
+            continue;
+        }
+        // SDK-6775: a pinned pool with nothing to send whose URL is not admitted keeps its one
+        // parked thread; the admission raises it.
+        if (pool->mPinned && poolMgr.poolHasNoWork(*pool) &&
+            !mPinnedAdmission.urlAdmitted(pool->mUrl))
         {
             continue;
         }
@@ -2115,6 +2148,7 @@ UploadEngine::RestoreSnapshotForTesting UploadEngine::Impl::getRestoreSnapshotFo
         fs.cls = WsPoolMgr::classOfSizeForTesting(out.bounds, f->size());
         fs.paused = f->userPausedForTesting();
         fs.quotaHeld = f->quotaHeldForTesting();
+        fs.admissionHeld = f->admissionHeld();
         fs.bound = f->hasPool();
         fs.confirmed = f->bytesConfirmed();
         fs.keySnapshotted = f->keySnapshottedForTesting();

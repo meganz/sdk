@@ -1773,23 +1773,55 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
             mImpl->mWorkerItersWhileStopping.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        // fu7-21 Lever F (FU-RSS): non-pinned size-class pools defer the WsConn
-        // allocation + connect until they have eligible work, so idle
-        // non-matching size-class pools hold zero WsBuf (~2 MiB/conn). The
-        // matching pool sees its file on the first iteration and connects exactly
-        // as before. Pinned pools keep eager-connect (their failover timing is
-        // exercised by InvalidPinned* and must not change).
+        const bool hasPoolWork =
+            mNumPoolFiles || mUploadingFile || mNumChunksInFlight || !mToResend.empty();
+        // SDK-6775: a pinned pool whose restored uploads wait for their admission slot (it still
+        // has a live reference, nothing to send, and its URL is not admitted) keeps no
+        // connection. ~WsConn takes uploadMutex, so the connection goes with the lock released.
+        // Its handshake-failure count starts again at the next admission: failures before the
+        // shed do not count towards invalidating the URL later.
+        if (ws && mPinned && !hasPoolWork && !mNoReferenceSinceDs &&
+            !mImpl->pinnedAdmission().urlAdmitted(mUrl))
+        {
+            retryCount = 0;
+            firstConnectFailureDs = 0;
+#ifndef NDEBUG
+            mGateRetryCountForTesting = 0;
+#endif
+            ScopedUnlock unlock(lk);
+            ws->closeWS(WsCloseReason::Shed);
+            ws.reset();
+            continue;
+        }
+        // SDK-6775: a finished pinned pool waiting for its retirement (no live reference, nothing
+        // to send) does not re-handshake a connection that closed (pinnedPoolSkipsReconnect).
+        // The worker drops it and parks until the pool retires or a reference comes back; as
+        // after the shed above, earlier handshake failures do not count any more.
+        if (ws && !hasPoolWork && pinnedPoolSkipsReconnect(mPinned, mNoReferenceSinceDs) &&
+            ws->readyState.load(std::memory_order_relaxed) == WsConn::ReadyState::CLOSED)
+        {
+            retryCount = 0;
+            firstConnectFailureDs = 0;
+#ifndef NDEBUG
+            mGateRetryCountForTesting = 0;
+#endif
+            ScopedUnlock unlock(lk);
+            ws.reset();
+            continue;
+        }
+        // fu7-21 Lever F (FU-RSS): pools defer the WsConn allocation + connect until they
+        // have eligible work, so idle non-matching size-class pools hold zero WsBuf
+        // (~2 MiB/conn). The matching pool sees its file on the first iteration and connects
+        // exactly as before. A pinned pool (SDK-6775) connects once its URL is admitted and
+        // one of its files may send.
         if (!ws)
         {
-            bool eligible = mPinned;
-            if (!eligible)
-            {
-                const bool poolHasWork = mNumPoolFiles || mUploadingFile ||
-                                         mNumChunksInFlight || !mToResend.empty();
-                eligible = poolHasWork ||
-                           mImpl->hasEligibleFileForPool(mMinFileSize, mMaxFileSize,
-                                                         nullptr, this);
-            }
+            const bool eligible =
+                hasPoolWork || ((!mPinned || mImpl->pinnedAdmission().urlAdmitted(mUrl)) &&
+                                mImpl->hasEligibleFileForPool(mMinFileSize,
+                                                              mMaxFileSize,
+                                                              mPinned ? &mUrl : nullptr,
+                                                              this));
             if (!eligible)
             {
                 const auto wakeEpochBeforeIdle = mImpl->workerWakeEpoch;
@@ -1905,8 +1937,12 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
             // file / large file / any in-flight/resend (incl. the first dropped frame under
             // loss) reverts it to 2 and keeps the de-convoy + >=20%-loss S3 convoy closed.
             // Otherwise park on the Lever-F workerWakeCv (releasing lk while parked) and
-            // re-loop. Pinned pools bypass entirely so InvalidPinned* failover timing is
-            // unchanged (and coldStartHandshakeCapLocked() never narrows a pinned pool).
+            // re-loop. Pinned pools bypass the gate (and coldStartHandshakeCapLocked() never
+            // narrows a pinned pool), so the gate adds nothing to the InvalidPinned* failover.
+            // That failover now starts later than it did with eager pinned connects: a pinned
+            // pool first connects once its URL is admitted, which needs the first USC reply
+            // (about 1 s after the engine starts); the handshake-failure invalidation then
+            // follows on its usual schedule from that first handshake.
             if (!mPinned && !anyOpenConnLocked() &&
                 mConnectingCount >= coldStartHandshakeCapLocked())
             {

@@ -42,7 +42,8 @@ enum class Departure : std::uint8_t
 {
     Complete,
     Cancel,
-    Fail
+    Fail,
+    Invalidate // its session URL was invalidated while it held or waited for a slot
 };
 
 // One file that has a session URL hint or holds an admission slot, in fileList order.
@@ -62,6 +63,27 @@ struct AdmissionFileView
     // force-reconnect, whether or not this file is bound to it.
     bool barred{false};
     m_time_t urlAgeS{0}; // since the URL was last used
+    // The URL's pinned pool got new server credit since the previous pass (a use of the URL).
+    bool urlCredited{false};
+    // The URL's pinned pool has a worker blocked inside a send with no accepted bytes and no
+    // server frame for the longest window (sendStuckYieldDue): it gives its turn away.
+    bool urlSendStuck{false};
+};
+
+// The turn limit of an admitted restored upload: an admitted URL that got no server credit for
+// kPinTurnMaxDs of run time gives its class's turn to a restored file of another URL waiting in
+// that class (AdmissionReason::Turn). It must outlast the watchdog's usual way out of a silent
+// server (3 episodes of at most kPinWindowMaxDs + handshake), so a yield normally comes only when
+// the watchdog cannot see the stall (a stuck reader, connections that close inside the window, a
+// disabled watchdog). 40 min.
+constexpr dstime kPinTurnMaxDs = 24000;
+
+// The clock of the turn limit: run time (the steady clock minus the freezes the manager
+// detected), so a freeze neither counts nor restarts the turn. turnMaxDs 0 = no turn limit.
+struct TurnClock
+{
+    dstime runNowDs{0};
+    dstime turnMaxDs{0};
 };
 
 enum class AdmissionVerb : std::uint8_t
@@ -83,7 +105,7 @@ enum class AdmissionReason : std::uint8_t
     Fail,
     Age,
     Unhonoured,
-    Eager, // admission variant 0: every restored file sends at once
+    Turn, // the turn limit passed the class's turn to another URL (kPinTurnMaxDs)
     Fifo,
     Sibling,
     Bounds,
@@ -106,17 +128,19 @@ struct AdmissionEvent
     bool quotaHold{false}; // Release/Leave by a quota hold (hold=quota)
     bool collide{false}; // a rekey left two slots in one class (collide=1)
     int classes{-1}; // Rekey of the bounds: number of size classes (classes=)
+    dstime noCreditDs{-1}; // Release reason=turn: run time without credit (noCreditS=)
+    bool sendStuck{false}; // Release reason=turn by a send stuck without progress (sendStuck=1)
 };
 
 // "[WsAdmit] <verb> urlh=<8hex|-> cls=<n|-> slot=<n|-> fileno=<n> size=<bytes> reason=<r>
-//  inClass=<n> variant=<v>[ hold=quota][ collide=1][ classes=<n>]"
+//  inClass=<n> variant=<v>[ hold=quota][ collide=1][ classes=<n>][ noCreditS=<s>][ sendStuck=1]"
 std::string admissionEventLine(const AdmissionEvent& event, int variant);
 
 class PinnedAdmissionTable
 {
 public:
-    // Admission variant: 0 = every restored file sends at once (no hold, no slot).
-    static constexpr int kVariant = 0;
+    // Admission variant: 1 = at most one admitted session URL per size class, FIFO.
+    static constexpr int kVariant = 1;
 
     // The size classes of an applied USC reply (each the max size of its class, 0 = unbounded).
     // True when they replace different bounds (a rekey); false for the first or identical ones.
@@ -128,7 +152,13 @@ public:
     // Whether files of this URL may send (O(#slots)).
     bool urlAdmitted(const std::string& url) const;
     bool hasSlots() const noexcept;
+    // Whether a file's wait was logged and its admission or leave was not (yet).
+    bool hasWaiting() const noexcept;
     std::size_t admittedInClass(int cls) const;
+    // Whether the file holds a slot (O(#slots)).
+    bool isHolder(std::uint32_t fileno) const;
+    // Whether the file holds a slot or waits for one (O(#slots)).
+    bool tracks(std::uint32_t fileno) const;
 
     // remove() records how a file left; the next reconcile consumes and clears the records.
     void noteDeparture(std::uint32_t fileno, Departure departure);
@@ -136,6 +166,13 @@ public:
     // An unhonoured force-reconnect on the URL's pool: release its slot at the next reconcile if
     // the flag is still pending then. Cleared at that slot's release.
     void markUnhonoured(const std::string& url);
+    // The turn clocks of the slots start again at runNowDs (an engine restart: the time it was
+    // stopped is not time without credit).
+    void restartTurnClocks(dstime runNowDs);
+    // Whether the URL gave its class's turn away and waits behind restored files of other URLs.
+    bool yielded(const std::string& url) const;
+    // Forgets the URLs that yielded (nothing restored is left to schedule).
+    void clearYielded();
 
     // One pass. Outputs (cleared first):
     //  - holdDecisions: (fileno, held) for every view with a URL, in view order;
@@ -147,7 +184,8 @@ public:
                    std::vector<std::pair<std::uint32_t, bool>>& holdDecisions,
                    std::vector<AdmissionEvent>& events,
                    std::vector<std::string>& ageInvalidations,
-                   std::vector<std::string>& admittedUrls);
+                   std::vector<std::string>& admittedUrls,
+                   const TurnClock& clock = TurnClock{});
 
     int variant() const noexcept
     {
@@ -155,21 +193,53 @@ public:
     }
 
 private:
+    struct Holder
+    {
+        std::uint32_t fileno{0};
+        m_off_t size{0};
+    };
+
+    // One admitted session URL in one size class; its holders are the files of that URL and
+    // class that send under it (the first one created it).
     struct Slot
     {
         std::string url;
         int cls{0};
-        std::vector<std::uint32_t> holders;
+        std::vector<Holder> holders;
         bool unhonoured{false};
+        // The holder whose prune emptied the slot, and why.
+        Holder lastPruned;
+        AdmissionReason lastPruneReason{AdmissionReason::Cancel};
+        // Run time (TurnClock) of the slot's creation or of its URL's last credit since then.
+        dstime progressRunDs{0};
     };
+
+    // A file whose wait was logged: its class then and its URL (for its leave line).
+    struct Waiting
+    {
+        int cls{0};
+        std::string url;
+        m_off_t size{0};
+    };
+
+    const Slot* slotOf(const std::string& url) const;
+    void rekeySlotsAndWaiting(const std::vector<AdmissionFileView>& views,
+                              std::vector<AdmissionEvent>& events);
 
     std::vector<m_off_t> mMaxima;
     bool mHaveBounds{false};
     bool mRekeyPending{false};
     std::vector<Slot> mSlots;
     std::unordered_map<std::uint32_t, Departure> mDepartures;
-    std::unordered_set<std::uint32_t> mWaitLogged;
-    std::unordered_set<std::uint32_t> mEagerLogged; // variant 0
+    std::unordered_map<std::uint32_t, Waiting> mWaitLogged;
+
+    // A URL that gave its class's turn away (AdmissionReason::Turn), with the order of that yield
+    // (mYieldSeq, monotonic). Turns go round: a yielded URL is admitted again only when no restored
+    // file of a URL that has not yielded waits in its class (the class is taken from the files
+    // each pass), and then the oldest yield of the class goes first. Erased at the URL's
+    // admission, or when no file carries it.
+    std::unordered_map<std::string, std::uint64_t> mYielded;
+    std::uint64_t mYieldSeq{0};
 };
 
 } // namespace ws

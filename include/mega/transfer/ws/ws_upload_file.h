@@ -82,7 +82,10 @@ public:
         mTransfer(&t),
         mLocalPath(frontFile(t)->getLocalname()),
         mFileNo(fileno),
-        mSessionUrlHint(t.ws_session_url)
+        mSessionUrlHint(t.ws_session_url),
+        // SDK-6775: the session URL was last used at the transfer's last access (restoring a
+        // transfer does not renew it for a kept session URL).
+        mUrlLastUseWallS(t.lastaccesstime)
     {
         File* const f = frontFile(t);
         assert(f); // Transfer::files.front() must exist for PUT uploads
@@ -480,6 +483,7 @@ public:
     void clearSessionUrlHintAndRestart()
     {
         mSessionUrlHint.clear();
+        mAdmissionHeld = false;
         resetAttemptState();
     }
 
@@ -489,10 +493,18 @@ public:
     bool paused() const noexcept
     {
         WSUPLOAD_TRACE << "[WsUploadFile::paused] return mPaused=" << mPaused
-                       << " mQuotaHeld=" << mQuotaHeld << " [this = " << this << "]";
+                       << " mQuotaHeld=" << mQuotaHeld << " mAdmissionHeld=" << mAdmissionHeld
+                       << " [this = " << this << "]";
         // A predictive quota hold makes the file ineligible everywhere paused()
         // gates, with zero added lock time (it is one extra bool read inside a
-        // predicate already evaluated under uploadMutex).
+        // predicate already evaluated under uploadMutex). The admission hold of a
+        // restored upload (SDK-6775) works the same way.
+        return mPaused || mQuotaHeld || mAdmissionHeld;
+    }
+
+    // Paused by the user or held by the quota ledger (paused() without the admission hold).
+    bool pausedOrQuotaHeld() const noexcept
+    {
         return mPaused || mQuotaHeld;
     }
 
@@ -525,6 +537,38 @@ public:
     bool quotaHeld() const noexcept
     {
         return mQuotaHeld;
+    }
+
+    // Admission hold of a restored upload (SDK-6775), an engine-side bit like the quota hold:
+    // a restored file sends only while the admission table admits its session URL. Set and
+    // read under uploadMutex.
+    void setAdmissionHeld(const bool held) noexcept
+    {
+        WSUPLOAD_TRACE << "[WsUploadFile::setAdmissionHeld] held=" << held << " [this = " << this
+                       << "]";
+        mAdmissionHeld = held;
+        if (held)
+        {
+            invalidateOutstandingWork();
+            closeFA();
+        }
+    }
+
+    bool admissionHeld() const noexcept
+    {
+        return mAdmissionHeld;
+    }
+
+    // Wall-clock time the session URL was last used (seconds); the admission's age guard reads
+    // it. Under uploadMutex.
+    m_time_t urlLastUseWallS() const noexcept
+    {
+        return mUrlLastUseWallS;
+    }
+
+    void touchUrlUse(const m_time_t nowWallS) noexcept
+    {
+        mUrlLastUseWallS = nowWallS;
     }
 
     bool aborted() const noexcept
@@ -644,12 +688,12 @@ public:
     {
         WSUPLOAD_TRACE << "[WsUploadFile::isUploading] mUploadStartTime= " << mUploadStartTime
                        << " mPaused=" << mPaused << " mQuotaHeld=" << mQuotaHeld
-                       << " mAborted=" << mAborted << " mUploadFailedTime=" << mUploadFailedTime
-                       << " returning "
-                       << (mUploadStartTime != 0 && !mPaused && !mQuotaHeld && !mAborted &&
-                           mUploadFailedTime == 0)
+                       << " mAdmissionHeld=" << mAdmissionHeld << " mAborted=" << mAborted
+                       << " mUploadFailedTime=" << mUploadFailedTime << " returning "
+                       << (mUploadStartTime != 0 && !mPaused && !mQuotaHeld && !mAdmissionHeld &&
+                           !mAborted && mUploadFailedTime == 0)
                        << " [this = " << this << "]";
-        return mUploadStartTime != 0 && !mPaused && !mQuotaHeld && !mAborted &&
+        return mUploadStartTime != 0 && !mPaused && !mQuotaHeld && !mAdmissionHeld && !mAborted &&
                mUploadFailedTime == 0;
     }
 
@@ -835,6 +879,10 @@ private:
 
     // Saved session URL to allow best-effort resume after restart.
     std::string mSessionUrlHint;
+    // SDK-6775, under uploadMutex: the restored upload waits for its admission (see
+    // setAdmissionHeld), and when its session URL was last used (wall clock, seconds).
+    bool mAdmissionHeld{false};
+    m_time_t mUrlLastUseWallS{0};
 
     // progress/state
     m_off_t mSize{0};

@@ -539,6 +539,9 @@ public:
 
     // SDK-6775, under uploadMutex.
     PinnedAdmissionTable mPinnedAdmission;
+    // A restored upload was enqueued since the last kick(): the kick wakes the manager for its
+    // admission pass, once per dispatch pass however many files were enqueued.
+    bool mAdmissionPassWanted{false};
 
     struct PendingPinnedInvalidation
     {

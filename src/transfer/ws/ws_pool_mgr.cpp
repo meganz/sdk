@@ -12,7 +12,6 @@
  *          - checkPools
  *          - refreshPools
  *          - applyRefreshedUrls
- *          - pinnedPoolConnectionLimit
  *
  *        WsPoolMgr::curlIO and WsPoolMgr::ensurePinnedPool live in the sibling
  *        TU src/transfer/ws/ws_curl.cpp.
@@ -581,8 +580,11 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
 
         const bool hasPoolWork = pool->mNumPoolFiles || pool->mUploadingFile ||
                                  pool->mNumChunksInFlight || !pool->mToResend.empty();
-        const bool pinnedHasReference = pool->mPinned && pinnedPoolHasReference(*pool, impl);
-        const bool shouldScaleUp = !pool->mRetiring && (hasPoolWork || pinnedHasReference);
+        // SDK-6775: a pinned pool without work scales up only while its URL is admitted (a
+        // restored upload waiting for its turn keeps one parked thread).
+        const bool shouldScaleUp =
+            !pool->mRetiring &&
+            (hasPoolWork || (pool->mPinned && impl.pinnedAdmission().urlAdmitted(pool->mUrl)));
         // Connection-count ceiling: a DATASET pool (>= 2 bound files, sticky across dispatcher
         // trickle-feed flaps via mDatasetSeen) gets the dataset limit unconditionally (the WS
         // engine cannot see TCP-absorbed loss, so that bump is NOT loss-gated); a lone-small-
@@ -730,8 +732,9 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
         // holds in-flight chunks. Keys on the per-conn last-inbound-frame stamp (TRUE server
         // liveness), NOT pool->mLastActive — which our own chunk-prep sends bump, so a conn we
         // keep writing to but that never acks would otherwise stay undetected (the boss's
-        // "stuck transfer" case: slow/lossy link, server silent, no TCP drop). Skips pinned and
-        // retiring pools, and active server-throttle windows (the server is responsive then).
+        // "stuck transfer" case: slow/lossy link, server silent, no TCP drop). Skips active
+        // server-throttle windows (the server is responsive then); which pools are watched, and on
+        // which gate, is ackStallWatchdogApplies' decision (below).
         // WsConn is worker-owned, so we SIGNAL via mForceReconnect (honoured beside the worker's
         // disconnectEpoch check) rather than closing here; the worker reuses closeWS -> onclose
         // -> retryChunksOnTheWireLocked so un-acked chunks are re-queued (acked bytes preserved
@@ -1766,13 +1769,6 @@ void WsPoolMgr::applyRefreshedUrls(std::vector<std::pair<std::string, m_off_t>> 
     LOG_info << "WsUpload: refreshed pools (" << apiSizeClasses.size() << " size classes)";
 }
 
-// Forwarding helper for ws_curl.cpp (and now any sibling TU). Defined here
-// because UploadEngine::Impl is included in this TU via wsupload_engine.h.
-unsigned char WsPoolMgr::pinnedPoolConnectionLimit() const
-{
-    return mImpl->poolConnectionLimit();
-}
-
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
 // ========== SDK-6775 test seams ==========
 
@@ -1900,6 +1896,14 @@ void WsPoolMgr::updateRestoreHwmLocked()
     for (const unsigned heads: headsPerClass)
     {
         raise(mHwm.hwmHeadsPerClass, heads);
+    }
+    if (mImpl)
+    {
+        const PinnedAdmissionTable& admission = mImpl->pinnedAdmission();
+        for (std::size_t cls = 0; cls < admission.classBounds().size(); ++cls)
+        {
+            raise(mHwm.hwmAdmittedPerClass, admission.admittedInClass(static_cast<int>(cls)));
+        }
     }
     ++mHwm.passes;
 }

@@ -165,10 +165,9 @@ struct WsPoolMgr
     void bumpLastNetRead(const dstime now);
     void bumpAllPools(const dstime now);
 
-    // Forwarding helper so sibling TUs (ws_curl.cpp) can query connection
-    // limits without pulling in UploadEngine::Impl's full definition. Body
-    // lives in src/transfer/ws/wsupload.cpp where Impl is visible.
-    unsigned char pinnedPoolConnectionLimit() const;
+    // Wakes the manager thread out of its curl poll, so the next checkPools pass runs now (any
+    // thread; curl_multi_wakeup is thread-safe). Body in ws_curl.cpp.
+    void wakeManager();
 
 #ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
     // SDK-6775 test seams (bodies at the end of ws_pool_mgr.cpp); all under uploadMutex.

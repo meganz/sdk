@@ -3,8 +3,8 @@
  * @brief SDK-6775 restore / admission cells of restored WS uploads (SdkWsUploadRestoreTest).
  *
  * E1SnapshotSmoke (CI-safe, no shaping): a fresh upload while the E1 snapshot is sampled. It checks
- * the seams themselves: E1 is found, with at least one class pool and admissionVariant 0 (no
- * admission before the admission commit), the product's urlh equals the harness's, the high-water
+ * the seams themselves: E1 is found, with at least one class pool and the admission variant the
+ * product was built with, the product's urlh equals the harness's, the high-water
  * marks were folded, and the restart oracle's key checks hold on the node: the key fingerprint E1
  * took at the pick equals the one derived from the node key, key and IV are non-zero, and the
  * strict meta-MAC and a download (UploadIntegrityOracle, SDK-6820) pass.
@@ -15,6 +15,7 @@
 #include "env_var_accounts.h"
 #include "mega/scoped_helpers.h"
 #include "mega/testhooks.h"
+#include "mega/transfer/ws/ws_pinned_admission.h"
 #include "megaapi.h"
 #include "sdk_test_utils.h"
 #include "SdkTest_test.h"
@@ -134,7 +135,8 @@ TEST_F(SdkWsUploadRestoreTest, E1SnapshotSmoke)
 
     // E1 seams.
     ASSERT_TRUE(during.found);
-    EXPECT_EQ(during.admissionVariant, 0) << "no admission exists before the admission commit";
+    EXPECT_EQ(during.admissionVariant, ::mega::ws::PinnedAdmissionTable::kVariant)
+        << "E1 does not report the product's admission variant";
     unsigned classPools = 0;
     for (const auto& p: during.pools)
     {

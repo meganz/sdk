@@ -1113,6 +1113,12 @@ struct ChunkResponse
             mPool->recordUploadCompletedLocked(response->fileno);
 #endif
             uf->uploadCompleted(msg + kWsCompletionPayloadOffset, payLen);
+            if (!uf->sessionUrlHint().empty())
+            {
+                // SDK-6775: a restored upload's admission slot frees now; run the manager pass
+                // that hands it to the next restored upload without waiting for its poll.
+                mPool->mImpl->poolMgr.wakeManager();
+            }
             if (mPool->mImpl->mCb.onComplete)
             {
                 const char* payload = (payLen > 0) ? (msg + kWsCompletionPayloadOffset) : nullptr;

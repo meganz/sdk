@@ -717,6 +717,8 @@ struct WsPool
     std::uint64_t mCreditBytes{0};
     dstime mNoReferenceSinceDs{0};
     std::string mUrlHash;
+    // mCreditBytes when the admission pass last stamped this pinned pool's URL as used.
+    std::uint64_t mUrlUseCreditBytes{0};
 
     // ===== Goodput-saturation gate (SDK-5360) =====
     // ALL fields below are touched ONLY under mImpl->uploadMutex: mConfirmedBytesTotal is

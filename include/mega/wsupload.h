@@ -353,7 +353,7 @@ public:
         unsigned hwmFilesWithBytesInFlight = 0;
         unsigned hwmRetiringPoolsWithWork = 0;
         unsigned hwmHeadsPerClass = 0;
-        unsigned hwmAdmittedPerClass = 0; // no admission before the admission commit: 0
+        unsigned hwmAdmittedPerClass = 0; // admitted restored-upload URLs in one size class
         std::uint64_t passes = 0; // checkPools passes folded since the last reset
     };
 

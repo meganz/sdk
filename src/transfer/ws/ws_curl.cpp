@@ -8,10 +8,7 @@
  *
  *        Relies on include/mega/transfer/ws/wsupload_internal.h for WsPool,
  *        SteadyTime, ScopedUnlock, WSUPLOAD_CURL_MULTI_POLL_MS and
- *        WSUPLOAD_TRACE; uses the WsPoolMgr::pinnedPoolConnectionLimit()
- *        forwarding helper (body in src/transfer/ws/wsupload.cpp) to query the
- *        pool-connection limit without pulling in UploadEngine::Impl's full
- *        definition.
+ *        WSUPLOAD_TRACE.
  *
  * (c) 2026 by MEGA Privacy Kft, Csomad, Hungary
  *
@@ -115,15 +112,22 @@ void WsPoolMgr::ensurePinnedPool(const std::string& url)
         }
     }
 
-    // Create a dedicated pool that will only serve transfers pinned to this session URL.
-    auto pool = std::make_unique<WsPool>(std::make_pair(url, static_cast<m_off_t>(0)),
-                                         0,
-                                         mImpl,
-                                         pinnedPoolConnectionLimit());
+    // Create a dedicated pool that will only serve transfers pinned to this session URL. It
+    // starts with one parked thread and no connection: the admission pass raises it to the pool
+    // connection limit when the URL is admitted (SDK-6775).
+    auto pool = std::make_unique<WsPool>(std::make_pair(url, static_cast<m_off_t>(0)), 0, mImpl, 1);
     pool->mPinned = true;
     mPools.emplace_back(std::move(pool));
 
     bumpAllPools(SteadyTime::ds());
+}
+
+void WsPoolMgr::wakeManager()
+{
+    if (curlm)
+    {
+        (void)curl_multi_wakeup(curlm);
+    }
 }
 
 } // namespace ws
