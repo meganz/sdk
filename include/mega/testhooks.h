@@ -663,6 +663,7 @@ namespace mega {
         FirstOpen, // WsUploadFile::readData, first open: mClient.fsaccess->newfileaccess()
         PeriodicStat, // WsUploadFile::readData, periodic stat: mClient.fsaccess->newfileaccess()
         InvalidatePinned, // UploadEngine::Impl::invalidatePinnedSessionUrl: wsPostToClientThread
+        ReadFailureCallback, // WsPool::sendChunk after a failed read: impl.mCb.onFail
     };
 
     struct MegaTestHooks

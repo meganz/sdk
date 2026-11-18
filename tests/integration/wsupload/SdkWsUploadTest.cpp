@@ -5804,6 +5804,139 @@ TEST_F(SdkWsUploadTest, LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFa
 }
 
 /**
+ * @brief SDK-6515 (TechQA round 2): a read that fails after its upload was removed must not reach
+ * the engine's failure callback (impl.mCb.onFail, which calls into MegaClient for that transfer).
+ * 1. A reader is parked at its first open (onWsUploadBlockingReadForTesting): the state of one
+ *    blocked in a filesystem call.
+ * 2. The upload is cancelled. ~Transfer calls remove(), which waits 2 s for the parked read, keeps
+ *    the reader's WsUploadFile in the engine's graveyard and lets the transfer be destroyed.
+ * 3. The local file is deleted, then the reader is released, so its real fopen fails.
+ * sendChunk looks the file up again before its failure branch, so the removed file ends there
+ * without a callback. The seam onWsClientUseForTesting at the callback is the oracle; it bails, so
+ * a regression is reported, not executed. A pin: it passes before and after, and it fails if the
+ * re-lookup is removed. About 20 s; no env vars.
+ */
+TEST_F(SdkWsUploadTest, RemovedReaderFailedReadDoesNotNotifyClient)
+{
+    LOG_info << "___TEST SdkWsUploadRemovedReaderFailedReadDoesNotNotifyClient___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    const std::string fileName = uniqueUploadName("ws_removedreadfail_");
+    ASSERT_TRUE(createFileWithSize(fileName, 2 * 1024 * 1024, "T"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+
+    // Shared-owned: the reader may still be inside a hook when the cell ends.
+    struct State
+    {
+        std::shared_future<void> release;
+        std::atomic<bool> parkClaimed{false};
+        std::atomic<bool> parked{false};
+        std::atomic<bool> parkReturned{false};
+        std::atomic<std::uint32_t> parkedId{0};
+        std::atomic<bool> removed{false};
+        std::atomic<int> callbacksAfterRemoval{0};
+    };
+
+    ParkGate gate;
+    auto state = std::make_shared<State>();
+    state->release = gate.future();
+    auto clearHooks = makeScopedDestructor(
+        []()
+        {
+            std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+            globalMegaTestHooks.onWsUploadBlockingReadForTesting = {};
+            globalMegaTestHooks.onWsClientUseForTesting = {};
+        });
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsUploadBlockingReadForTesting = [state](std::uint32_t id)
+        {
+            if (state->parkClaimed.exchange(true))
+            {
+                return;
+            }
+            state->parkedId.store(id);
+            state->parked.store(true);
+            (void)state->release.wait_for(std::chrono::seconds(120)); // wedge guard only
+            state->parkReturned.store(true);
+        };
+        globalMegaTestHooks.onWsClientUseForTesting =
+            [state](WsClientUseSite site, std::uint32_t id)
+        {
+            if (site != WsClientUseSite::ReadFailureCallback || !state->removed.load() ||
+                id != state->parkedId.load())
+            {
+                return false;
+            }
+            ++state->callbacksAfterRemoval;
+            return true; // recorded, not executed
+        };
+    }
+
+    std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+    ASSERT_TRUE(rootnode);
+    auto uploadOptions = makeDefaultUploadOptions();
+    megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, nullptr);
+    ASSERT_TRUE(SdkTest::WaitFor(
+        [&state]()
+        {
+            return state->parked.load();
+        },
+        60000))
+        << "PREMISE BROKEN: no WS reader reached its first open in 60 s";
+
+    // getTransfers() takes the SDK mutex, which the client thread holds while the cancel runs
+    // ~Transfer and remove() (including its 2 s wait), so an empty list means the removal is done.
+    EXPECT_EQ(API_OK, synchronousCancelTransfers(0, MegaTransfer::TYPE_UPLOAD));
+    const bool transferGone = SdkTest::WaitFor(
+        [this]()
+        {
+            std::unique_ptr<MegaTransferList> l{
+                megaApi[0]->getTransfers(MegaTransfer::TYPE_UPLOAD)};
+            return l && l->size() == 0;
+        },
+        30000);
+    EXPECT_TRUE(transferGone) << "PREMISE BROKEN: the upload is still listed 30 s after the cancel";
+    EXPECT_FALSE(state->parkReturned.load())
+        << "PREMISE BROKEN: the reader left its park before the upload was removed";
+
+    deleteFile(fileName);
+    EXPECT_FALSE(fileexists(fileName))
+        << "PREMISE BROKEN: the local file still exists, so the released read would not fail";
+    state->removed.store(true);
+    gate.release();
+    const bool parkReturned = SdkTest::WaitFor(
+        [&state]()
+        {
+            return state->parkReturned.load();
+        },
+        30000);
+    EXPECT_TRUE(parkReturned) << "PREMISE BROKEN: the parked reader never left the seam";
+    // Up to 5 s for the released reader to reach the failure callback (a regression) or to end.
+    (void)SdkTest::WaitFor(
+        [&state]()
+        {
+            return state->callbacksAfterRemoval.load() > 0;
+        },
+        5000);
+    const int callbacksAfterRemoval = state->callbacksAfterRemoval.load();
+    EXPECT_EQ(callbacksAfterRemoval, 0)
+        << "ORACLE: a read that failed after its upload was removed reached the engine's failure "
+           "callback "
+        << callbacksAfterRemoval << " time(s) (the seam made it bail) - SDK-6515";
+    LOG_info << "[SDK-6515][RemovedReaderFailedReadDoesNotNotifyClient] parkedId="
+             << state->parkedId.load() << " transferGone=" << transferGone
+             << " parkReturned=" << parkReturned
+             << " callbacksAfterRemoval=" << callbacksAfterRemoval;
+}
+
+/**
  * @brief Cluster-E guard (SDK-5360 fu8 S12): locallogout stays BOUNDED when a WS upload's
  * source read is stuck in a filesystem syscall.
  *
