@@ -2120,7 +2120,9 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
 
                 const std::uint32_t curQueueVersion =
                     mImpl->queueVersion.load(std::memory_order_relaxed);
-                if (!mRetiring && lastQueueVersion != curQueueVersion)
+                // SDK-6775: not for a pinned pool, whose URL a refresh never changes (its
+                // failover is the invalidation above).
+                if (!mPinned && !mRetiring && lastQueueVersion != curQueueVersion)
                 {
                     WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] !mRetiring && lastQueueVersion("
                               << lastQueueVersion << ") != mImpl->queueVersion("

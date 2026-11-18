@@ -685,14 +685,19 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
             pool->setPoolNumConn(1);
         }
 
+        // SDK-6775: pinned pools trigger no refresh here or on SERVERTIMEOUT below. A USC refresh
+        // never changes a pinned pool's URL (applyRefreshedUrls skips pinned pools), so it would
+        // only churn the size-class pools; a dead pinned URL is invalidated by the worker's
+        // handshake-failure path instead.
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
         // SDK-6775 seam: a test may age the pool past POOLFRESHNESS (same comparison).
         dstime poolFreshnessAgeDs =
             SteadyTime::difference(impl.currentTime, pool->mPoolCreationTime);
         DEBUG_TEST_HOOK_WS_POOL_FRESHNESS_AGE_DS(pool, poolFreshnessAgeDs);
-        if (poolFreshnessAgeDs > POOLFRESHNESS)
+        if (!pool->mPinned && poolFreshnessAgeDs > POOLFRESHNESS)
 #else
-        if (SteadyTime::difference(impl.currentTime, pool->mPoolCreationTime) > POOLFRESHNESS)
+        if (!pool->mPinned &&
+            SteadyTime::difference(impl.currentTime, pool->mPoolCreationTime) > POOLFRESHNESS)
 #endif
             refreshPools(WsRefreshReason::Freshness, pool);
 
@@ -702,7 +707,8 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
         // mLastActive-only condition. The POOLCONNKEEPALIVE trim above deliberately does NOT
         // get the max(): with the lever ON, a budget-starved pool's spare conns are true
         // traffic-idle and SHOULD trim to 1 (fewer stale conns to burn grants on).
-        if ((pool->mUploadingFile || pool->mNumChunksInFlight || !pool->mToResend.empty()) &&
+        if (!pool->mPinned &&
+            (pool->mUploadingFile || pool->mNumChunksInFlight || !pool->mToResend.empty()) &&
             SteadyTime::difference(impl.currentTime,
                                    std::max(pool->mLastActive, pool->mLastBudgetAskDs)) >
                 SERVERTIMEOUT)
