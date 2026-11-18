@@ -749,6 +749,10 @@ namespace mega {
         // chunk MACs are merged and before the node key is built. A test can drop chunk MACs
         // here (chunkmac_map::dropChunkMacForTesting) to make the gaps an incomplete merge would.
         std::function<void(m_off_t /*fileSize*/, chunkmac_map& /*macs*/)> onUploadTokenChunkMacs;
+        // SDK-6820 tests: the WS client-thread merge (MegaClient::wsMergeDrainedChunkMacs) ignored
+        // this many re-sent chunk MACs at or below the condensed prefix. Lets a test prove that a
+        // below-fold re-ack reached the merge. Client thread.
+        std::function<void(size_t /*ignored*/)> onWsMergeIgnoredFoldedChunkMacs;
         // SDK-6795 integrity tests: an upload that holds its token and waits to create the node
         // (TransferSlot::doio), before any check. Lets a test emulate a transfer cached by an
         // older SDK.
@@ -980,6 +984,7 @@ namespace mega {
             onWsUploadFailureDetached = std::move(other.onWsUploadFailureDetached);
             onWsUploadCorruptToken = std::move(other.onWsUploadCorruptToken);
             onUploadTokenChunkMacs = std::move(other.onUploadTokenChunkMacs);
+            onWsMergeIgnoredFoldedChunkMacs = std::move(other.onWsMergeIgnoredFoldedChunkMacs);
             onPendingUploadCompletion = std::move(other.onPendingUploadCompletion);
             onUploadPutnodesStarted = std::move(other.onUploadPutnodesStarted);
             onWsConnForceCloseNow = std::move(other.onWsConnForceCloseNow);

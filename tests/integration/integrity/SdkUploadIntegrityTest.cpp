@@ -19,6 +19,9 @@
  *   more than 101 entries, and random shapes.
  * - Background media upload: the app encrypts the file in portions; completing with a saved state
  *   that misses portions must be refused.
+ * - Re-acks below the folded MAC prefix (SDK-6820): a 160 MiB upload is resumed after its chunk
+ *   MACs were folded, and its re-sent chunks are acked again below the condensed entry. The SDK
+ *   thread must never stall and the node's meta-MAC must be the file's.
  * - Storage red mid-upload (S4's open case): the account goes red while the upload is early, half
  *   way and near its end, then recovers. The file must end with a full key. Disabled until a
  *   separate fix: today such an upload never ends (see the test).
@@ -54,6 +57,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -61,6 +65,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -543,6 +548,380 @@ TEST_F(SdkUploadIntegrityTest, ResumeWithPendingAcks)
     summary << "cell=ResumeWithPendingAcks size=" << kFieldFileSize << " swallowed=" << swallowed;
     expectFullMetaMac(*megaApi[0], node.get(), file.path(), file.hash(), watch, summary.str());
     removeNode(*megaApi[0], node.get());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Re-acks below the folded macsmac prefix (SDK-6820)
+// ---------------------------------------------------------------------------------------------
+
+namespace
+{
+
+// Watches the SDK thread. MegaApiImpl::loop runs MegaClient::exec under sdkMutex, and
+// getTransfers takes sdkMutex, so a probe call that does not return means the client thread is
+// stuck inside exec (the fold-loop spin holds sdkMutex forever). A stalled probe never returns and
+// the process cannot tear down, so a monitor thread, which never takes sdkMutex, exits the process
+// (code 86) once the probe call has been blocked for longer than the limit.
+class ClientThreadStallProbe
+{
+public:
+    ClientThreadStallProbe(MegaApi& api, const long long limitMs):
+        mApi(api),
+        mLimitMs(limitMs),
+        mThread(
+            [this]()
+            {
+                run();
+            }),
+        mMonitor(
+            [this]()
+            {
+                monitor();
+            })
+    {}
+
+    ~ClientThreadStallProbe()
+    {
+        mStop = true;
+        if (mMonitor.joinable())
+        {
+            mMonitor.join();
+        }
+        if (mThread.joinable())
+        {
+            mThread.join();
+        }
+    }
+
+    ClientThreadStallProbe(const ClientThreadStallProbe&) = delete;
+    ClientThreadStallProbe& operator=(const ClientThreadStallProbe&) = delete;
+
+    // Milliseconds the probe call in progress has been waiting; 0 when none is.
+    long long waitingMs() const
+    {
+        const long long since = mCallStartMs.load();
+        return since ? nowMs() - since : 0;
+    }
+
+    long long maxLatencyMs() const
+    {
+        return mMaxLatencyMs.load();
+    }
+
+    long long calls() const
+    {
+        return mCalls.load();
+    }
+
+private:
+    static long long nowMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    void run()
+    {
+        while (!mStop)
+        {
+            const long long start = nowMs();
+            mCallStartMs = start;
+            std::unique_ptr<MegaTransferList> list(mApi.getTransfers(MegaTransfer::TYPE_UPLOAD));
+            const long long latency = nowMs() - start;
+            mCallStartMs = 0;
+            ++mCalls;
+            long long current = mMaxLatencyMs.load();
+            while (latency > current && !mMaxLatencyMs.compare_exchange_weak(current, latency))
+            {}
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    }
+
+    // The SDK thread is stuck and no teardown can complete: report it and exit the process.
+    void monitor()
+    {
+        while (!mStop)
+        {
+            if (const auto waiting = waitingMs(); waiting > mLimitMs)
+            {
+                std::cout << "[FoldReack] CLIENT THREAD STALL: sdkMutex probe blocked for "
+                          << waiting << " ms (calls=" << calls() << ")" << std::endl;
+                std::_Exit(86);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+
+    MegaApi& mApi;
+    const long long mLimitMs;
+    std::atomic<bool> mStop{false};
+    std::atomic<long long> mCallStartMs{0};
+    std::atomic<long long> mMaxLatencyMs{0};
+    std::atomic<long long> mCalls{0};
+    std::thread mThread;
+    std::thread mMonitor;
+};
+
+// Records how the upload of one file ended, from the SDK thread. The test thread only reads
+// atomics, so it never waits on sdkMutex while the client thread may be stuck.
+class UploadFinishListener: public MegaTransferListener
+{
+public:
+    explicit UploadFinishListener(std::string name):
+        mName(std::move(name))
+    {}
+
+    void onTransferFinish(MegaApi*, MegaTransfer* transfer, MegaError* error) override
+    {
+        if (transfer->getType() != MegaTransfer::TYPE_UPLOAD || !transfer->getFileName() ||
+            mName != transfer->getFileName())
+        {
+            return;
+        }
+        mNodeHandle = transfer->getNodeHandle();
+        mError = error->getErrorCode();
+        mFinished = true;
+    }
+
+    bool finished() const
+    {
+        return mFinished;
+    }
+
+    int error() const
+    {
+        return mError;
+    }
+
+    MegaHandle nodeHandle() const
+    {
+        return mNodeHandle;
+    }
+
+private:
+    const std::string mName;
+    std::atomic<bool> mFinished{false};
+    std::atomic<int> mError{API_OK};
+    std::atomic<MegaHandle> mNodeHandle{INVALID_HANDLE};
+};
+
+constexpr int kWsEventChunkIngested = 1; // ws_conn.cpp WsApiServerEvent::ChunkIngested
+constexpr int kWsEventAlreadyOnServer = 2; // ws_conn.cpp WsApiServerEvent::AlreadyOnServer
+constexpr long long kStallLimitMs = 60000;
+
+} // namespace
+
+// A 160 MiB WS upload (fold engaged: > ~98.5 MiB contiguous) is quit at ~140 MiB and resumed.
+// Phase 1: the first two chunk acks are rewritten to AlreadyOnServer (opcode 2): MAC applied, no
+// byte credit, range not acked, and the fold then passes them. Phase 2 (resumed): one in-flight
+// entry is purged (its ack orphans, so bytes stay short) and the first completion frame is
+// dropped, so the silent-byte-shortfall watchdog fires and re-queues the un-acked gaps; after a
+// resume they include the whole restored prefix [0, head), and the re-sent chunks are acked below
+// the condensed entry. From the moment the re-queue fires, the next chunk ack is rewritten to
+// opcode 2 as well (a re-sent chunk answered AlreadyOnServer).
+//
+// Merged as plain entries, the first re-acks below the condensed entry spin the client thread
+// forever (or, for chunk 0, fold a wrong condensed MAC); a debug build aborts on the chunkmac_map
+// asserts. The purged chunk's MAC can still be missing when the server's completion arrives, so
+// the SDK-6795 gate may refuse that token once and the upload starts again; that is the expected
+// response to the purge. Gates: the SDK thread never stalls (sdkMutex probe), the file completes,
+// the node's meta-MAC equals the local file's (strict, plus download and hash), and the WS merge
+// ignored at least one re-ack below the condensed entry (onWsMergeIgnoredFoldedChunkMacs), so the
+// cell still covers SDK-6820 if the re-queue stops re-sending the restored prefix.
+//
+// Only a debug build tells the unfixed merge apart: it aborts on the chunkmac_map asserts. A
+// release build without the fix can pass, because the purged chunk's missing MAC makes the
+// SDK-6795 gate refuse the token and the retry clears the map before a below-fold state hangs.
+TEST_F(SdkUploadIntegrityTest, ResumedLargeUploadReacksBelowFoldNeitherStallNorCorrupt)
+{
+    INTEGRITY_TEST_PROLOGUE("ResumedLargeUploadReacksBelowFoldNeitherStallNorCorrupt");
+    ScopedMacGapLogWatch watch;
+    constexpr size_t kSize = 160 * 1024 * 1024;
+    constexpr long long kQuitAt = 140LL * 1024 * 1024;
+    LocalUploadFile file("integrity_foldreack_", kSize);
+    MegaApi& api = *megaApi[0];
+
+    auto cleanupTransfers = makeScopedDestructor(
+        [this]()
+        {
+            (void)synchronousCancelTransfers(0, MegaTransfer::TYPE_UPLOAD);
+        });
+    auto clearHooks = makeScopedDestructor(
+        []()
+        {
+            globalMegaTestHooks.wsUploadServerEventHook.reset();
+            std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+            globalMegaTestHooks.onWsUploadTailCompletionTimeoutDs = nullptr;
+            globalMegaTestHooks.onWsUploadAckStallTimeoutDs = nullptr;
+            globalMegaTestHooks.onWsChunkSent = nullptr;
+            globalMegaTestHooks.onWsPurgeInflightForTesting = nullptr;
+            globalMegaTestHooks.onWsUploadDropCompletion = nullptr;
+            globalMegaTestHooks.onWsSilentByteShortfallRecovery = nullptr;
+            globalMegaTestHooks.onWsTailCompletionRecovery = nullptr;
+            globalMegaTestHooks.onWsMergeIgnoredFoldedChunkMacs = nullptr;
+        });
+
+    // ---- Phase 1: fresh upload up to kQuitAt; two early acks become opcode 2. ----
+    auto sentEnd = std::make_shared<std::atomic<long long>>(0);
+    {
+        std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsUploadTailCompletionTimeoutDs = [](dstime& window)
+        {
+            window = 6000; // 600 s: no tail/shortfall watchdog before the quit
+        };
+        globalMegaTestHooks.onWsUploadAckStallTimeoutDs = [](dstime& window)
+        {
+            window = 6000;
+        };
+        globalMegaTestHooks.onWsChunkSent =
+            [sentEnd](const std::string&, std::uint32_t, m_off_t pos, int len, const std::string&)
+        {
+            const long long end = static_cast<long long>(pos) + len;
+            long long current = sentEnd->load();
+            while (end > current && !sentEnd->compare_exchange_weak(current, end))
+            {}
+        };
+    }
+    globalMegaTestHooks.wsUploadServerEventHook.configure(WsUploadServerEventAction::Modify,
+                                                          kWsEventChunkIngested,
+                                                          kWsEventAlreadyOnServer,
+                                                          std::nullopt,
+                                                          std::nullopt,
+                                                          2);
+
+    std::unique_ptr<MegaNode> rootnode{api.getRootNode()};
+    ASSERT_TRUE(rootnode);
+    TransferTracker ut(&api);
+    auto uploadOptions = integrityUploadOptions();
+    // Phase 1 is capped at 2 MB/s so that ~10 s of upload remain after kQuitAt: unthrottled on a
+    // fast link, the last 20 MiB go out during the 3 s merge wait below and the upload completes
+    // before the quit. The cap is lifted once the quit is confirmed.
+    api.setMaxUploadSpeed(2 * 1024 * 1024);
+    auto unthrottle = makeScopedDestructor(
+        [&api]()
+        {
+            api.setMaxUploadSpeed(-1);
+        });
+    api.startUpload(file.name(), rootnode.get(), nullptr, &uploadOptions, &ut);
+    ASSERT_TRUE(WaitFor(
+        [&sentEnd, &ut]()
+        {
+            return sentEnd->load() >= kQuitAt || ut.finished;
+        },
+        900000))
+        << "phase 1 did not put " << kQuitAt << " bytes on the wire";
+    WaitMillisec(3000); // let the acks of the sent chunks merge (and the fold run)
+    const int phase1Opcode2 = globalMegaTestHooks.wsUploadServerEventHook.getHitCount();
+    ASSERT_FALSE(ut.finished) << "upload finished before the quit: repro did not engage";
+    ASSERT_EQ(phase1Opcode2, 2) << "phase 1 opcode-2 rewrite did not engage";
+    globalMegaTestHooks.wsUploadServerEventHook.reset();
+
+    std::unique_ptr<char[]> session(dumpSession());
+    ASSERT_NO_FATAL_FAILURE(locallogout());
+    const int interrupted = ut.waitForResult();
+    ASSERT_TRUE(interrupted == API_EACCESS || interrupted == API_EINCOMPLETE)
+        << "Upload interrupted with unexpected code: " << interrupted;
+    api.setMaxUploadSpeed(-1); // phase 2 runs unthrottled
+
+    // ---- Phase 2: resume; orphan one ack, drop the first completion, opcode 2 on a re-send. ----
+    auto purged = std::make_shared<std::atomic<int>>(0);
+    auto dropped = std::make_shared<std::atomic<int>>(0);
+    auto shortfallRecoveries = std::make_shared<std::atomic<int>>(0);
+    auto tailRecoveries = std::make_shared<std::atomic<int>>(0);
+    auto ignoredFolded = std::make_shared<std::atomic<size_t>>(0);
+    {
+        std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsMergeIgnoredFoldedChunkMacs = [ignoredFolded](size_t ignored)
+        {
+            *ignoredFolded += ignored;
+        };
+        globalMegaTestHooks.onWsUploadTailCompletionTimeoutDs = [](dstime& window)
+        {
+            window = 50; // 5 s: the shortfall watchdog shares this window
+        };
+        globalMegaTestHooks.onWsUploadAckStallTimeoutDs = nullptr;
+        globalMegaTestHooks.onWsPurgeInflightForTesting = [purged](std::uint32_t)
+        {
+            int expected = 0;
+            return purged->compare_exchange_strong(expected, 1);
+        };
+        globalMegaTestHooks.onWsUploadDropCompletion = [dropped](std::uint32_t)
+        {
+            int expected = 0;
+            return dropped->compare_exchange_strong(expected, 1);
+        };
+        globalMegaTestHooks.onWsSilentByteShortfallRecovery =
+            [shortfallRecoveries](std::uint32_t, ::mega::ws::WsPool*)
+        {
+            // The re-queue just ran (under uploadMutex, nothing else in flight for this file):
+            // the next chunk ack is a re-sent chunk's. Answer it AlreadyOnServer once.
+            if (shortfallRecoveries->fetch_add(1) == 0)
+            {
+                globalMegaTestHooks.wsUploadServerEventHook.configure(
+                    WsUploadServerEventAction::Modify,
+                    kWsEventChunkIngested,
+                    kWsEventAlreadyOnServer,
+                    std::nullopt,
+                    std::nullopt,
+                    1);
+            }
+        };
+        globalMegaTestHooks.onWsTailCompletionRecovery =
+            [tailRecoveries](std::uint32_t, ::mega::ws::WsPool*)
+        {
+            tailRecoveries->fetch_add(1);
+        };
+    }
+
+    UploadFinishListener finish(file.name());
+    api.addTransferListener(&finish);
+    auto removeListener = makeScopedDestructor(
+        [&api, &finish]()
+        {
+            api.removeTransferListener(&finish);
+        });
+    ClientThreadStallProbe probe(api, kStallLimitMs);
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get()));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+
+    // Wait for the resumed upload to finish without taking sdkMutex here: if the client thread
+    // stalls, the probe's monitor ends the process.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(900);
+    while (!finish.finished() && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    std::unique_ptr<MegaNode> node;
+    if (finish.finished() && finish.error() == API_OK)
+    {
+        node.reset(api.getNodeByHandle(finish.nodeHandle()));
+    }
+
+    std::ostringstream summary;
+    summary << "cell=FoldReack size=" << kSize << " quitAt=" << kQuitAt
+            << " phase1Opcode2=" << phase1Opcode2 << " purged=" << purged->load()
+            << " droppedCompletion=" << dropped->load()
+            << " shortfallRecoveries=" << shortfallRecoveries->load()
+            << " phase2Opcode2=" << globalMegaTestHooks.wsUploadServerEventHook.getHitCount()
+            << " tailRecoveries=" << tailRecoveries->load()
+            << " ignoredFoldedReacks=" << ignoredFolded->load() << " probeCalls=" << probe.calls()
+            << " probeMaxLatencyMs=" << probe.maxLatencyMs();
+    std::cout << "[FoldReack] " << summary.str() << std::endl;
+    LOG_warn << "[FoldReack] " << summary.str();
+
+    ASSERT_TRUE(finish.finished()) << "the resumed upload did not finish";
+    ASSERT_EQ(finish.error(), API_OK) << "the resumed upload failed";
+    ASSERT_TRUE(node) << "no node for the finished upload";
+    ASSERT_EQ(node->getSize(), static_cast<long long>(kSize));
+    EXPECT_EQ(purged->load(), 1) << "the in-flight purge did not engage";
+    EXPECT_EQ(dropped->load(), 1) << "the completion drop did not engage";
+    EXPECT_GE(shortfallRecoveries->load(), 1)
+        << "the silent-byte-shortfall re-queue never fired: the below-fold re-send did not engage";
+    EXPECT_GE(ignoredFolded->load(), 1u)
+        << "no re-ack at or below the condensed entry reached the WS merge";
+    expectFullMetaMac(api, node.get(), file.path(), file.hash(), watch, summary.str());
+    removeNode(api, node.get());
 }
 #endif // MEGA_USE_WSUPLOAD
 

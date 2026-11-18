@@ -85,8 +85,10 @@ inline ::testing::AssertionResult strictMetaMacMatches(::mega::MegaApi& api,
 /**
  * @brief Logger that forwards everything to the test logger and keeps the lines that show a gap
  * key: download gap matches ("Found mac gaps", "Download MAC matched with missing chunk MACs") and
- * upload-token gate lines ("Upload token with ... chunk MACs"). One instance lives for the whole
- * run (a worker thread may still log just after stop()).
+ * upload-token gate lines ("Upload token with ... chunk MACs"). One gate event (800042) is logged
+ * on several lines (the error itself, the event and its request); uploadGateEvents() counts the
+ * error-level lines only, one per event. One instance lives for the whole run (a worker thread
+ * may still log just after stop()).
  */
 class MacGapLogWatch: public ::mega::Logger
 {
@@ -103,6 +105,7 @@ public:
             std::lock_guard g{mMutex};
             mFoundMacGaps.clear();
             mUploadGateLines.clear();
+            mUploadGateEvents = 0;
         }
         ::mega::SimpleLogger::setOutputClass(this);
     }
@@ -142,6 +145,10 @@ public:
         {
             std::lock_guard g{mMutex};
             mUploadGateLines.push_back(entry);
+            if (loglevel == ::mega::logError)
+            {
+                ++mUploadGateEvents;
+            }
         }
 
         mForwardTo.log(time,
@@ -169,6 +176,12 @@ public:
         return mUploadGateLines;
     }
 
+    size_t uploadGateEvents() const
+    {
+        std::lock_guard g{mMutex};
+        return mUploadGateEvents;
+    }
+
 private:
     explicit MacGapLogWatch(::mega::Logger& forwardTo):
         mForwardTo{forwardTo}
@@ -178,6 +191,7 @@ private:
     mutable std::mutex mMutex;
     std::vector<std::string> mFoundMacGaps;
     std::vector<std::string> mUploadGateLines;
+    size_t mUploadGateEvents{0};
 };
 
 // Starts the watch for the lifetime of the object (one per test).

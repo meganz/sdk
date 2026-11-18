@@ -919,6 +919,15 @@ bool chunkmac_map::dropChunkMacForTesting(m_off_t pos)
     return pos > macsmacSoFarPos && mMacMap.erase(pos) > 0;
 }
 
+void chunkmac_map::finishedUploadChunksForTesting(chunkmac_map& macs)
+{
+    for (auto& m: macs.mMacMap)
+    {
+        m.second.finished = true;
+        mMacMap[m.first] = m.second;
+    }
+}
+
 void chunkmac_map::debugLogOuputMacs()
 {
     for (auto& it : mMacMap)

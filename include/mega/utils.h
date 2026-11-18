@@ -656,6 +656,9 @@ public:
     // SDK-6795 integrity tests only: removes the MAC of the chunk starting at pos, as an incomplete
     // merge would. False for a position inside the condensed prefix or without a MAC.
     bool dropChunkMacForTesting(m_off_t pos);
+    // SDK-6820 tests only: merges `macs` as finished entries like finishedUploadChunks, without
+    // its debug checks, so a test can build the stale below-fold states the fold loop repairs.
+    void finishedUploadChunksForTesting(chunkmac_map& macs);
     void debugLogOuputMacs();
 
     void ctr_encrypt(m_off_t chunkid, SymmCipher *cipher, byte *chunkstart, unsigned chunksize, m_off_t startpos, int64_t ctriv, bool finishesChunk);
