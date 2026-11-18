@@ -642,6 +642,12 @@ public:
         return !coverage(fileSize).missing;
     }
 
+    // True once a prefix of the chunk MACs is folded into the condensed entry.
+    bool hasCondensedPrefix() const
+    {
+        return macsmacSoFarPos >= 0;
+    }
+
     int64_t macsmac(SymmCipher *cipher);
     int64_t macsmac_gaps(SymmCipher *cipher, size_t g1, size_t g2, size_t g3, size_t g4);
     void serialize(string& d) const;
