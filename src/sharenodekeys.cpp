@@ -56,6 +56,13 @@ void ShareNodeKeys::add(std::shared_ptr<Node> n, std::shared_ptr<Node> sn, bool 
         return;
     }
 
+    if (!n->keyApplied()) // key still in raw wire form: length is not controlled
+    {
+        LOG_err << "Skip CR request for node: " << toNodeHandle(n->nodehandle)
+                << " (node key not applied)";
+        return;
+    }
+
     add(n->nodekey(), n->nodehandle, sn, includeParentChain);
 }
 
@@ -65,6 +72,18 @@ void ShareNodeKeys::add(const string& nodekey, handle nodehandle, std::shared_pt
     char buf[96];
     char* ptr;
     byte key[FILENODEKEYLENGTH];
+
+    // Hard length guard: the fixed buffers below (key[] and buf[]) assume a cooked
+    // key of at most FILENODEKEYLENGTH bytes. A raw/oversized key must never reach
+    // here (it would overflow the stack). This also protects callers that pass a
+    // nodekey directly without going through the Node overload.
+    if (nodekey.size() != FILENODEKEYLENGTH && nodekey.size() != FOLDERNODEKEYLENGTH)
+    {
+        LOG_err << "ShareNodeKeys: rejecting node " << toNodeHandle(nodehandle)
+                << " with invalid key length " << nodekey.size();
+        assert(false);
+        return;
+    }
 
     int addnode = 0;
 

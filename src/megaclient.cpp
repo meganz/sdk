@@ -11099,6 +11099,19 @@ int MegaClient::readnode(JSON* j,
                     warn("File node without file size");
                 }
             }
+            else if (nodeKey)
+            {
+                string decodedKey;
+                JSON::copystring(&decodedKey, nodeKey);
+                if (!decodedKey.empty())
+                {
+                    // Root/special nodes (ROOT, VAULT, RUBBISH) carry no node key. A key
+                    // here is unexpected server data: rejecting it keeps an oversized,
+                    // never-decrypted key from reaching the fixed-size buffers in
+                    // ShareNodeKeys::add().
+                    warn("Special node carrying a node key");
+                }
+            }
         }
 
         if (fa && t != FILENODE)
