@@ -4500,6 +4500,14 @@ struct MegaRequestSyncFolderParams
 };
 #endif // ENABLE_SYNC
 
+// Why a transfer is finishing; governs finish-time side effects.
+enum class TransferFinishReason
+{
+    Normal, // genuine finish (completed / cancelled / failed)
+    TeardownPreserving, // teardown that keeps the cache (transfer resumes next run)
+    TeardownWiping, // teardown that discards the cache (no resume)
+};
+
 class MegaApiImpl : public MegaApp
 {
     public:
@@ -5691,7 +5699,11 @@ public:
         void fetchCreditCardInfo(MegaRequestListener* listener = nullptr);
 
         void fireOnTransferStart(MegaTransferPrivate *transfer);
-        void fireOnTransferFinish(MegaTransferPrivate *transfer, unique_ptr<MegaErrorPrivate> e); // deletes `transfer` !!
+        // reason: why the transfer is finishing; governs finish-time side effects.
+        void fireOnTransferFinish(
+            MegaTransferPrivate* transfer,
+            unique_ptr<MegaErrorPrivate> e,
+            TransferFinishReason reason = TransferFinishReason::Normal); // deletes `transfer` !!
         void fireOnTransferUpdate(MegaTransferPrivate *transfer);
         void fireOnTransferQuotaState(MegaTransferPrivate* transfer, int state);
 
@@ -6260,8 +6272,11 @@ public:
         // return false if there's a schedule and it currently does not apply. Otherwise, true
         bool isScheduleNotifiable(MegaPushNotificationSettingsPrivate* pushSettings);
 
-        // deletes backups, requests and transfers. Reset total stats for down/uploads
-        void abortPendingActions(error preverror = API_OK);
+        // deletes backups, requests and transfers. Reset total stats for down/uploads.
+        // transferFinishReason: the teardown flavour applied to each aborted transfer's finish.
+        void abortPendingActions(
+            error preverror = API_OK,
+            TransferFinishReason transferFinishReason = TransferFinishReason::TeardownWiping);
         // fails every queued catchup; runs on the MegaApiImpl thread, with sdkMutex held
         void abortScRequests(error e);
 

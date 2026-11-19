@@ -7550,7 +7550,8 @@ class MegaTransfer
          *
          * 2) In case of file transfer, MegaTransfer::getType is MegaTransfer::TYPE_UPLOAD and
          * MegaTransfer::isSourceFileTemporary is true, This method method returns a number greater
-         * than 0 if temporary file could be removed from local filesystem, otherwise returns 0
+         * than 0 if temporary file could be removed from local filesystem, otherwise returns 0.
+         * It also returns 0 when the file is kept because the transfer will be resumed.
          *
          * In this scenario the value returned by this method, can only be considered as valid, when
          * we receive MegaTransferListener::onTransferFinish or MegaListener::onTransferFinish.
@@ -12279,7 +12280,8 @@ public:
 
     /**
      * If true, the SDK deletes the local file when the upload finishes.
-     * Intended for temporary files only.
+     * Intended for temporary files only. If a local logout or the destruction of MegaApi keeps
+     * the transfer for resume, the file is kept until the resumed upload finishes.
      */
     bool isSourceTemporary = false;
 
@@ -18288,7 +18290,9 @@ class MegaApi
          * @param isSourceTemporary Pass the ownership of the file to the SDK, that will DELETE it
          * when the upload finishes. This parameter is intended to automatically delete temporary
          * files that are only created to be uploaded. Use this parameter with caution. Set it to
-         * true only if you are sure about what are you doing.
+         * true only if you are sure about what are you doing. If a local logout or the destruction
+         * of MegaApi keeps the transfer for resume, the file is kept until the resumed upload
+         * finishes.
          * @param listener MegaTransferListener to track this transfer
          *
          * @note In case we find a node in cloud drive with the same content but a different mtime
@@ -18343,7 +18347,9 @@ class MegaApi
          * @param isSourceTemporary Pass the ownership of the file to the SDK, that will DELETE it
          * when the upload finishes. This parameter is intended to automatically delete temporary
          * files that are only created to be uploaded. Use this parameter with caution. Set it to
-         * true only if you are sure about what are you doing.
+         * true only if you are sure about what are you doing. If a local logout or the destruction
+         * of MegaApi keeps the transfer for resume, the file is kept until the resumed upload
+         * finishes.
          *  + If you don't need this param provide false as value
          * @param startFirst puts the transfer on top of the upload queue
          *  + If you don't need this param provide false as value
@@ -18389,7 +18395,9 @@ class MegaApi
          * @param isSourceTemporary Pass the ownership of the file to the SDK, that will DELETE it
          * when the upload finishes. This parameter is intended to automatically delete temporary
          * files that are only created to be uploaded. Use this parameter with caution. Set it to
-         * true only if you are sure about what are you doing.
+         * true only if you are sure about what are you doing. If a local logout or the destruction
+         * of MegaApi keeps the transfer for resume, the file is kept until the resumed upload
+         * finishes.
          * @param fileName Custom file name for the file or folder in MEGA
          * @param listener MegaTransferListener to track this transfer
          *

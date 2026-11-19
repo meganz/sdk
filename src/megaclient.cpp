@@ -16051,13 +16051,14 @@ void MegaClient::resumeTransferFromDB()
             {
                 requiredStatxfer = false;
                 t = it->second;
-                assert(t->localfilename == file->getLocalname());
+                assert(t->localfilename.empty() || t->localfilename == file->getLocalname());
                 it = multi_cachedtransfers[type].erase(it);
                 t->tag = tag;
                 file->tag = tag;
 
                 file->file_it = t->files.insert(t->files.end(), file);
                 file->transfer = t;
+                app->file_added(file);
                 auto parent = mNodeManager.getNodeByHandle(data.parentHandle);
                 if (!parent)
                 {
