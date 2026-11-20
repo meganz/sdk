@@ -84,8 +84,39 @@ bool WsUploadFile::readData(char* buf,
         WSUPLOAD_TRACE << "[WsUploadFile::readData] !mFA -> newfileaccess for localname="
                   << mLocalPath << " [this = " << this
                   << "] [thread_id=" << std::this_thread::get_id() << "]";
+        // SDK-6515: check stop and use MegaClient before the engine mutex is released. stop()
+        // sets the flag and then takes this mutex, so either the check sees the flag, or stop(),
+        // and the MegaClient teardown after it, waits until newfileaccess() has returned.
+        if (mEngineStopping && mEngineStopping->load(std::memory_order_acquire))
+        {
+            ioLock.unlock(); // engineMutex stays held, as on every false return
+            if (interruptedByStateChange)
+            {
+                *interruptedByStateChange = true;
+            }
+            return false;
+        }
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6515 seam: the MegaClient use. A test bail takes the stop-bail return above.
+        bool clientUseBail = false;
+        DEBUG_TEST_HOOK_WS_CLIENT_USE(WsClientUseSite::FirstOpen, fileno(), clientUseBail);
+        if (clientUseBail)
+        {
+            ioLock.unlock();
+            if (interruptedByStateChange)
+            {
+                *interruptedByStateChange = true;
+            }
+            return false;
+        }
+#endif
+        auto fa = mClient.fsaccess->newfileaccess();
+        fa->mShareDelete =
+            true; // Allow file to be moved/deleted while WS upload holds the handle
         engineMutex.unlock();
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6515 seam: past the stop check and the MegaClient use, engine mutex released.
+        DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(WsClientUseSite::FirstOpen, fileno());
         // S12 Cluster-E repro seam: simulate a stuck filesystem open/read here — engine
         // mutex released, ActiveIOGuard + mReadMutex held — the exact blocked state a
         // dying FUSE-backed source path produces (win_9515).
@@ -94,8 +125,9 @@ bool WsUploadFile::readData(char* buf,
         if (mEngineStopping && mEngineStopping->load(std::memory_order_acquire))
         {
             // S12 Cluster-E (ASAN-caught UAF): the engine is stopping — MegaClient may
-            // already be destroyed while this reader was parked. Never touch mClient;
-            // bail as an interrupted read (the engine object itself is leaked-alive).
+            // already be destroyed while this reader was parked. Never touch mClient (fa is
+            // worker-owned) and skip the open; bail as an interrupted read (the engine object
+            // itself is leaked-alive).
             ioLock.unlock();
             engineMutex.lock();
             if (interruptedByStateChange)
@@ -104,9 +136,6 @@ bool WsUploadFile::readData(char* buf,
             }
             return false;
         }
-        auto fa = mClient.fsaccess->newfileaccess();
-        fa->mShareDelete =
-            true; // Allow file to be moved/deleted while WS upload holds the handle
         const bool okOpen = fa->fopen(mLocalPath, OPEN_RDONLY, FSLogging::logOnError);
         WSUPLOAD_TRACE << "[WsUploadFile::readData] okOpen=" << okOpen
                   << " [localname=" << mLocalPath << "] [this = " << this
@@ -207,10 +236,40 @@ bool WsUploadFile::readData(char* buf,
         }
         const LocalPath& path = mLocalPath;
 
-        engineMutex.unlock();
+        // SDK-6515: as at the first open, check stop and use MegaClient before the engine mutex
+        // is released.
         if (mEngineStopping && mEngineStopping->load(std::memory_order_acquire))
         {
-            // S12 Cluster-E: see the first-open gate — never touch mClient while stopping.
+            if (interruptedByStateChange)
+            {
+                *interruptedByStateChange = true;
+            }
+            return false;
+        }
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6515 seam: the MegaClient use. A test bail takes the stop-bail return above.
+        bool clientUseBail = false;
+        DEBUG_TEST_HOOK_WS_CLIENT_USE(WsClientUseSite::PeriodicStat, fileno(), clientUseBail);
+        if (clientUseBail)
+        {
+            if (interruptedByStateChange)
+            {
+                *interruptedByStateChange = true;
+            }
+            return false;
+        }
+#endif
+        auto checkFA = mClient.fsaccess->newfileaccess();
+        checkFA->mShareDelete = true;
+        engineMutex.unlock();
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6515 seam: past the stop check and the MegaClient use, engine mutex released.
+        DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(WsClientUseSite::PeriodicStat, fileno());
+#endif
+        if (mEngineStopping && mEngineStopping->load(std::memory_order_acquire))
+        {
+            // S12 Cluster-E: no stat syscall once the engine is stopping (checkFA is
+            // worker-owned; MegaClient may already be destroyed).
             engineMutex.lock();
             if (interruptedByStateChange)
             {
@@ -218,8 +277,6 @@ bool WsUploadFile::readData(char* buf,
             }
             return false;
         }
-        auto checkFA = mClient.fsaccess->newfileaccess();
-        checkFA->mShareDelete = true;
         bool exists = checkFA->fopen(path, FSLogging::logOnError);
         m_time_t currMtime = checkFA->mtime;
         m_off_t currSize = checkFA->size;

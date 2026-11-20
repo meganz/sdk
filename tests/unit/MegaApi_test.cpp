@@ -1246,3 +1246,26 @@ TEST(MegaApi, MegaFolderChildInfo_getError)
     std::unique_ptr<MegaFolderChildInfo> copy(failed.copy());
     EXPECT_EQ(copy->getError(), MegaError::API_EREAD);
 }
+
+// SDK-6515: MegaApi::strdup allocates with new[], so every buffer MegaProxy owns must be freed
+// with delete[]. Each setter replaces a buffer and the destructor frees the last ones, so this
+// covers all six frees. A mismatch is reported only by ASAN (alloc_dealloc_mismatch, on by default
+// on Linux); without ASAN the test only checks the getters.
+TEST(MegaApi, MegaProxy_settersAndDestructorFreeStrdupBuffers)
+{
+    MegaProxy proxy;
+    proxy.setProxyType(MegaProxy::PROXY_CUSTOM);
+    proxy.setProxyURL("http://127.0.0.1:3128");
+    proxy.setProxyURL("http://127.0.0.1:8080");
+    proxy.setCredentials("user1", "pass1");
+    proxy.setCredentials("user2", "pass2");
+
+    EXPECT_EQ(proxy.getProxyType(), MegaProxy::PROXY_CUSTOM);
+    ASSERT_NE(proxy.getProxyURL(), nullptr);
+    EXPECT_STREQ(proxy.getProxyURL(), "http://127.0.0.1:8080");
+    EXPECT_TRUE(proxy.credentialsNeeded());
+    ASSERT_NE(proxy.getUsername(), nullptr);
+    EXPECT_STREQ(proxy.getUsername(), "user2");
+    ASSERT_NE(proxy.getPassword(), nullptr);
+    EXPECT_STREQ(proxy.getPassword(), "pass2");
+}

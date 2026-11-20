@@ -1168,7 +1168,9 @@ bool WsBuf::sendWS(WsConn* ws, int& bufferedAmount)
         }
     }
 #endif
+    DEBUG_TEST_HOOK_WS_SEND_BOUNDARY(ws, false, 0);
     const CURLcode res = curl_ws_send(ws->curl, buf + mSendPos, remaining, &sent, 0, CURLWS_BINARY);
+    DEBUG_TEST_HOOK_WS_SEND_BOUNDARY(ws, true, static_cast<int>(res));
     if (res == CURLE_OK)
     {
         WSUPLOAD_TRACE << "[WsBuf::sendWS] res == CURLE_OK -> mSendPos(=" << mSendPos

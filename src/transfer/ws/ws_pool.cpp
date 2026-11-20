@@ -1181,6 +1181,17 @@ bool WsPool::sendChunk(WsConn* ws, UploadEngine::Impl& impl, dstime* retryAfterD
 
         if (impl.mCb.onFail)
         {
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+            // SDK-6515 seam: the failure callback into MegaClient. A test bail skips it.
+            bool clientUseBail = false;
+            DEBUG_TEST_HOOK_WS_CLIENT_USE(WsClientUseSite::ReadFailureCallback,
+                                          chunk.fileno,
+                                          clientUseBail);
+            if (clientUseBail)
+            {
+                return false;
+            }
+#endif
             impl.mCb.onFail(uf->transfer(), API_EREAD, chunk.pos, uf->readFailureDisposition());
         }
         return false;
