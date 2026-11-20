@@ -439,7 +439,10 @@ Transfer *Transfer::unserialize(MegaClient *client, string *d, transfer_multimap
     // a wrong condensed MAC (SDK-6820) that no later check can see. Restart it from byte 0 as WS
     // resume expiry does, keeping the transfer key and CTR IV: the re-sent ciphertext is the same.
     // The fileno stays, so the cache load still reserves it (SDK-6600); without a session URL the
-    // WS engine uploads from byte 0 on a fresh URL.
+    // WS engine uploads from byte 0 on a fresh URL. Transfer::failed also drops the fileno, because
+    // a pool of the running engine could take the file again under it; here the process restarted,
+    // so no pool survives, a fresh URL is a fresh server slot, and the completeness gate covers
+    // the rest.
     if (type == PUT && version < 3 && t->chunkmacs.hasCondensedPrefix())
     {
         LOG_warn << "Cached upload restarts from byte 0: folded chunk MACs from an older version";

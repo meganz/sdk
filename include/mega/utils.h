@@ -605,6 +605,18 @@ class chunkmac_map
     // logged once rather than on every merge. -1: none.
     m_off_t mFoldBlockedAt = -1;
 
+    // Which upload merge entry point runs the shared merge loop.
+    enum class UploadMerge
+    {
+        Http, // finishedUploadChunks: no entry at or below the condensed key (debug-checked)
+        Ws, // finishedWsUploadChunks: entries at or below the condensed key are ignored
+        Testing, // finishedUploadChunksForTesting: no check, no filter, no log
+    };
+
+    // Marks each entry of `macs` finished and stores it in this map, as the given entry point
+    // does. Returns the number of ignored entries (UploadMerge::Ws only).
+    size_t mergeFinishedUploadChunks(chunkmac_map& macs, UploadMerge mode);
+
 public:
     // Chunk-MAC coverage of [0, fileSize): the condensed prefix plus one finished entry per
     // remaining chunk. macsmac() folds whatever entries exist, so a node key must only be built

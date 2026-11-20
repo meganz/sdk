@@ -697,36 +697,40 @@ void chunkmac_map::swap(chunkmac_map& other)
     DEBUG_TEST_HOOK_ON_PROGRESS_CONTIGUOUS_UPDATE(progresscontiguous);
 }
 
-size_t chunkmac_map::finishedWsUploadChunks(chunkmac_map& macs)
+size_t chunkmac_map::mergeFinishedUploadChunks(chunkmac_map& macs, UploadMerge mode)
 {
     size_t ignored = 0;
     for (auto& m: macs.mMacMap)
     {
         // `<=`: the condensed entry's key is macsmacSoFarPos itself, and overwriting it with a
         // single chunk MAC would drop the whole folded prefix from the meta-MAC.
-        if (m.first <= macsmacSoFarPos)
+        if (mode == UploadMerge::Ws && m.first <= macsmacSoFarPos)
         {
             ++ignored;
             continue;
         }
+        assert(mode != UploadMerge::Http || m.first > macsmacSoFarPos);
+        assert(mode != UploadMerge::Http || mMacMap.find(m.first) == mMacMap.end() ||
+               !mMacMap[m.first].isMacsmacSoFar());
+
         m.second.finished = true;
         mMacMap[m.first] = m.second;
-        LOG_verbose << "Upload chunk completed: " << m.first;
+        if (mode != UploadMerge::Testing)
+        {
+            LOG_verbose << "Upload chunk completed: " << m.first;
+        }
     }
     return ignored;
 }
 
+size_t chunkmac_map::finishedWsUploadChunks(chunkmac_map& macs)
+{
+    return mergeFinishedUploadChunks(macs, UploadMerge::Ws);
+}
+
 void chunkmac_map::finishedUploadChunks(chunkmac_map& macs)
 {
-    for (auto& m : macs.mMacMap)
-    {
-        assert(m.first > macsmacSoFarPos);
-        assert(mMacMap.find(m.first) == mMacMap.end() || !mMacMap[m.first].isMacsmacSoFar());
-
-        m.second.finished = true;
-        mMacMap[m.first] = m.second;
-        LOG_verbose << "Upload chunk completed: " << m.first;
-    }
+    mergeFinishedUploadChunks(macs, UploadMerge::Http);
 }
 
 bool chunkmac_map::finishedAt(m_off_t pos)
@@ -1000,11 +1004,7 @@ bool chunkmac_map::dropChunkMacForTesting(m_off_t pos)
 
 void chunkmac_map::finishedUploadChunksForTesting(chunkmac_map& macs)
 {
-    for (auto& m: macs.mMacMap)
-    {
-        m.second.finished = true;
-        mMacMap[m.first] = m.second;
-    }
+    mergeFinishedUploadChunks(macs, UploadMerge::Testing);
 }
 
 void chunkmac_map::debugLogOuputMacs()
