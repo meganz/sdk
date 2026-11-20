@@ -33,6 +33,12 @@ protected:
     virtual void onErrLine(std::string&& line);
     virtual void onExit() {}
 
+    // How the child terminated. Valid while the child is reaped and not yet re-run, which is
+    // exactly the onExit() call path: "signal N" | "exit code N" | "exit status unknown" (on
+    // Windows a crash is reported as an NTSTATUS exit code, never as a signal, so the raw
+    // DWORD is appended in hex there).
+    std::string exitDescription() const;
+
 private:
     void intercept(const unsigned char* data, size_t len, std::string& buffer, std::function<void(std::string&&)> onLine);
 

@@ -1435,6 +1435,9 @@ void UploadEngine::Impl::invalidatePinnedSessionUrl(const std::string& url)
     };
 
     std::vector<Victim> victims;
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    std::uint32_t seamId = 0; // SDK-6515 seams: the first victim's fileno
+#endif
     {
         std::unique_lock<std::mutex> lk(uploadMutex);
         for (auto it = files.begin(); it != files.end(); ++it)
@@ -1443,6 +1446,12 @@ void UploadEngine::Impl::invalidatePinnedSessionUrl(const std::string& url)
             const auto& uf = it->second;
             if (uf && uf->sessionUrlHint() == url)
             {
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                if (victims.empty())
+                {
+                    seamId = uf->fileno();
+                }
+#endif
                 victims.push_back(Victim{tp->type, tp->uploadhandle, tp});
             }
         }
@@ -1488,52 +1497,74 @@ void UploadEngine::Impl::invalidatePinnedSessionUrl(const std::string& url)
         }
 
         bumpQueueVersion();
+
+        // SDK-6515: re-check stop and post under the same lock. stop() sets the flag and then
+        // takes this mutex, so either the check sees the flag, or stop(), and the MegaClient
+        // teardown after it, waits until the post has returned. wsPostToClientThread takes only
+        // its own leaf mutex.
+        if (stopping())
+        {
+            return;
+        }
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6515 seam: the MegaClient use. A test bail returns, as the stop check above does.
+        bool clientUseBail = false;
+        DEBUG_TEST_HOOK_WS_CLIENT_USE(WsClientUseSite::InvalidatePinned, seamId, clientUseBail);
+        if (clientUseBail)
+        {
+            return;
+        }
+#endif
+        client.wsPostToClientThread(
+            [victims, url](MegaClient& client, TransferDbCommitter& committer)
+            {
+                for (const auto& v: victims)
+                {
+                    if (!client.wsIsTransferAlive(v.type, v.transfer))
+                    {
+                        continue;
+                    }
+
+                    auto* tp = v.transfer;
+                    if (!tp->uploadhandle.eq(v.uploadhandle))
+                    {
+                        continue;
+                    }
+
+                    // This invalidate task runs asynchronously; skip if transfer already switched
+                    // to a new session URL, so stale work cannot clear newer session state.
+                    if (!tp->ws_session_url.empty() && tp->ws_session_url != url)
+                    {
+                        continue;
+                    }
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                    const std::string prevUrlForHook = tp->ws_session_url;
+#endif
+                    tp->ws_session_url.clear();
+                    tp->chunkmacs.clear();
+                    tp->pos = 0;
+                    tp->setProgresscompleted(0);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                    DEBUG_TEST_HOOK_WS_SESSION_URL_TRANSITION(tp->tag,
+                                                              prevUrlForHook,
+                                                              std::string{},
+                                                              "invalidatePinned");
+#endif
+
+                    client.transfercacheadd(tp, &committer);
+                    if (client.app)
+                    {
+                        client.app->transfer_update(tp);
+                    }
+                }
+            });
     }
 
-    client.wsPostToClientThread(
-        [victims, url](MegaClient& client, TransferDbCommitter& committer)
-        {
-            for (const auto& v: victims)
-            {
-                if (!client.wsIsTransferAlive(v.type, v.transfer))
-                {
-                    continue;
-                }
-
-                auto* tp = v.transfer;
-                if (!tp->uploadhandle.eq(v.uploadhandle))
-                {
-                    continue;
-                }
-
-                // This invalidate task runs asynchronously; skip if transfer already switched
-                // to a new session URL, so stale work cannot clear newer session state.
-                if (!tp->ws_session_url.empty() && tp->ws_session_url != url)
-                {
-                    continue;
-                }
-
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
-                const std::string prevUrlForHook = tp->ws_session_url;
+    // SDK-6515 seam: past the stop check and the MegaClient use, upload mutex released.
+    DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(WsClientUseSite::InvalidatePinned, seamId);
 #endif
-                tp->ws_session_url.clear();
-                tp->chunkmacs.clear();
-                tp->pos = 0;
-                tp->setProgresscompleted(0);
-#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
-                DEBUG_TEST_HOOK_WS_SESSION_URL_TRANSITION(tp->tag,
-                                                          prevUrlForHook,
-                                                          std::string{},
-                                                          "invalidatePinned");
-#endif
-
-                client.transfercacheadd(tp, &committer);
-                if (client.app)
-                {
-                    client.app->transfer_update(tp);
-                }
-            }
-        });
 }
 
 // ========== Notifications / connection limits ==========

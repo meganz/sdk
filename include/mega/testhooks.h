@@ -656,6 +656,17 @@ namespace mega {
         Requeue,
     };
 
+    // SDK-6515: the WS engine sites that use MegaClient after the engine's stop check, as reported
+    // by onWsPastStopGateForTesting and onWsClientUseForTesting. Always-compiled, like the WS enums
+    // above.
+    enum class WsClientUseSite
+    {
+        FirstOpen, // WsUploadFile::readData, first open: mClient.fsaccess->newfileaccess()
+        PeriodicStat, // WsUploadFile::readData, periodic stat: mClient.fsaccess->newfileaccess()
+        InvalidatePinned, // UploadEngine::Impl::invalidatePinnedSessionUrl: wsPostToClientThread
+        ReadFailureCallback, // WsPool::sendChunk after a failed read: impl.mCb.onFail
+    };
+
     struct MegaTestHooks
     {
         // O-13: guards whole-struct assignment (e.g. `globalMegaTestHooks = MegaTestHooks();`
@@ -719,6 +730,20 @@ namespace mega {
         std::function<
             void(const int /*httpStatus*/, const unsigned /*curlCode*/, const bool /*failed*/)>
             onHttpReqFinish;
+        // SDK-6515 ordering seam: fired from ~CurlHttpIO right after the curl_global_cleanup()
+        // decision and OUTSIDE curlMutex. remainingInstances is the post-decrement count of live
+        // CurlHttpIO objects; performed says whether curl_global_cleanup() actually ran — false
+        // when it was skipped because a WS upload engine had been leaked at locallogout (see
+        // CurlHttpIO::keepGlobalStateAlive). Observation only.
+        std::function<void(int /*remainingInstances*/, bool /*performed*/)> onCurlGlobalCleanup;
+        // SDK-6515 send-boundary seam: fired twice around the single curl_ws_send() in
+        // WsBuf::sendWS, on the pool worker thread, with the upload mutex released (ScopedUnlock
+        // in WsPool::poolWorkerThread). afterSend=false fires BEFORE the call (res is 0) and may
+        // block: a parked worker is in the same engine state as one blocked inside a Windows
+        // Schannel send (live easy handle, no stop check). afterSend=true reports the CURLcode.
+        // conn is the WsConn, for identity only.
+        std::function<void(const void* /*conn*/, bool /*afterSend*/, int /*res*/)>
+            onWsSendBoundaryForTesting;
         std::function<bool(const std::string&, long, std::string&)> onWsHandshake;
         std::function<void(dstime&)> onWsUploadSustainedHandshakeFailureWindowDs;
         // C-7 (SDK-5360 fu8 S12): consulted at the sustained-handshake-failure escalation
@@ -736,6 +761,16 @@ namespace mega {
         // lambda sleeps to simulate the stuck read; the locallogout path must stay
         // bounded regardless.
         std::function<void(std::uint32_t /*fileno*/)> onWsUploadBlockingReadForTesting;
+        // SDK-6515 seams around each WsClientUseSite, on the worker thread. id is the upload's
+        // fileno (for InvalidatePinned, the first victim's). onWsPastStopGateForTesting fires once
+        // the site has passed the engine's stop check, with the upload mutex released, and may
+        // block: a parked worker is in the state of one descheduled there. onWsClientUseForTesting
+        // fires immediately before the MegaClient use; returning true makes the site take its
+        // existing stop-bail return instead, so a test can record a use after the engine leaked
+        // without executing it.
+        std::function<void(WsClientUseSite /*site*/, std::uint32_t /*id*/)>
+            onWsPastStopGateForTesting;
+        std::function<bool(WsClientUseSite /*site*/, std::uint32_t /*id*/)> onWsClientUseForTesting;
         // S16 Gate-3 seam: fired from WsUploadFile::queueConfirmedChunkMacs whenever a
         // server-confirmed chunkmac map is queued (worker thread, pre-drain) — the
         // deterministic mid-transfer statecache exercise keys its commit+logout on it.
@@ -972,11 +1007,15 @@ namespace mega {
             onHookResetTransferLastAccessTime = std::move(other.onHookResetTransferLastAccessTime);
             interceptLocklessCSRequest = std::move(other.interceptLocklessCSRequest);
             onHttpReqFinish = std::move(other.onHttpReqFinish);
+            onCurlGlobalCleanup = std::move(other.onCurlGlobalCleanup);
+            onWsSendBoundaryForTesting = std::move(other.onWsSendBoundaryForTesting);
             onWsHandshake = std::move(other.onWsHandshake);
             onWsUploadSustainedHandshakeFailureWindowDs =
                 std::move(other.onWsUploadSustainedHandshakeFailureWindowDs);
             onWsHandshakeFailureCandidateVeto = std::move(other.onWsHandshakeFailureCandidateVeto);
             onWsUploadBlockingReadForTesting = std::move(other.onWsUploadBlockingReadForTesting);
+            onWsPastStopGateForTesting = std::move(other.onWsPastStopGateForTesting);
+            onWsClientUseForTesting = std::move(other.onWsClientUseForTesting);
             onWsConfirmedMacsQueuedForTesting =
                 std::move(other.onWsConfirmedMacsQueuedForTesting);
             onWsUploadFailureDetached = std::move(other.onWsUploadFailureDetached);
@@ -1202,6 +1241,32 @@ namespace mega {
         if (_fn) _fn((HTTPSTATUS), (CURLCODE), (FAILED)); \
     } while (0)
 
+#define DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(REMAININGINSTANCES, PERFORMED) \
+        do \
+        { \
+            std::function<void(int, bool)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onCurlGlobalCleanup; \
+            } \
+            if (_fn) \
+                _fn((REMAININGINSTANCES), (PERFORMED)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_SEND_BOUNDARY(CONN, AFTERSEND, RES) \
+        do \
+        { \
+            std::function<void(const void*, bool, int)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsSendBoundaryForTesting; \
+            } \
+            if (_fn) \
+                _fn((CONN), (AFTERSEND), (RES)); \
+        } \
+        while (0)
+
 #define DEBUG_TEST_HOOK_HEARTBEAT_RECEIVED(STATUSCODE, REQID) \
         { \
             if (globalMegaTestHooks.onHeartbeatReceived) \
@@ -1382,6 +1447,32 @@ namespace mega {
             } \
             if (_fn) \
                 _fn((FILENO)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(SITE, ID) \
+        do \
+        { \
+            std::function<void(WsClientUseSite, std::uint32_t)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsPastStopGateForTesting; \
+            } \
+            if (_fn) \
+                _fn((SITE), (ID)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_CLIENT_USE(SITE, ID, OUT_BAIL) \
+        do \
+        { \
+            std::function<bool(WsClientUseSite, std::uint32_t)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsClientUseForTesting; \
+            } \
+            if (_fn) \
+                (OUT_BAIL) = _fn((SITE), (ID)); \
         } \
         while (0)
 
@@ -1808,6 +1899,8 @@ namespace mega {
 #define DEBUG_TEST_HOOK_INTERCEPT_LOCKLESS_CS_REQUEST(pendingLocklessCS)
 #define DEBUG_TEST_HOOK_INTERCEPT_CS_REQUEST(pendingCS)
 #define DEBUG_TEST_HOOK_HTTPREQ_FINISH(HTTPSTATUS, CURLCODE, FAILED)
+#define DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(REMAININGINSTANCES, PERFORMED)
+#define DEBUG_TEST_HOOK_WS_SEND_BOUNDARY(CONN, AFTERSEND, RES)
 #define DEBUG_TEST_HOOK_HEARTBEAT_RECEIVED(STATUSCODE, REQID)
 #define DEBUG_TEST_HOOK_WS_HANDSHAKE(URL, TIMEOUTMS, ERRSTRING, SHOULDFAIL)
 #define DEBUG_TEST_HOOK_WSUPLOAD_SUSTAINED_HANDSHAKE_FAILURE_WINDOW_DS(WINDOWDS)
@@ -1825,6 +1918,8 @@ namespace mega {
 #define DEBUG_TEST_HOOK_WSPOOL_RECONNECT_ATTEMPT(POOLPTR, RETRYCOUNT, FIRSTFAILUREDS)
 #define DEBUG_TEST_HOOK_WS_HANDSHAKE_FAILURE_CANDIDATE_VETO(POOLPTR, FILENO, OUTVETO)
 #define DEBUG_TEST_HOOK_WSUPLOAD_BLOCKING_READ(FILENO)
+#define DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(SITE, ID)
+#define DEBUG_TEST_HOOK_WS_CLIENT_USE(SITE, ID, OUT_BAIL)
 #define DEBUG_TEST_HOOK_WS_CONFIRMED_MACS_QUEUED(FILENO, QUEUEDMAPS)
 #define DEBUG_TEST_HOOK_WS_ACKSTALL_FORCE_RECONNECT(CONNPTR, POOLPTR)
 #define DEBUG_TEST_HOOK_WS_TAILCOMPLETION_RECOVERY(FILENO, POOLPTR)
