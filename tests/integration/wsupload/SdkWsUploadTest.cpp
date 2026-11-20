@@ -65,6 +65,7 @@ namespace mega::test::wsupload {
 // SDK-6795 strict meta-MAC checks (tests/integration/integrity/headers/MetaMacCheck.h).
 using ::mega::test::integrity::joinLines;
 using ::mega::test::integrity::ScopedMacGapLogWatch;
+using ::mega::test::integrity::ScopedUploadTokenFoldWatch;
 using ::mega::test::integrity::strictMetaMacMatches;
 
 TEST_F(SdkWsUploadTest, SampledByteCorrectness)
@@ -113,6 +114,21 @@ TEST_F(SdkWsUploadTest, SampledByteCorrectness)
     uploadTrackers.reserve(kFileCount);
     auto uploadOptions = makeDefaultUploadOptions();
 
+    // SDK-6820: one file over the ~98.5 MiB fold point is started first, in the same batch as the
+    // small files, so its upload shares the engine with theirs. The small files usually finish
+    // before it folds: the cell covers a folded upload in a multi-file batch, not a fold while
+    // the others send. It is checked by the strict meta-MAC and at the upload-token gate, not
+    // downloaded.
+    constexpr size_t kFoldedFileSize = 128 * 1024 * 1024 + 12345;
+    ScopedUploadTokenFoldWatch foldWatch(*megaApi[0]);
+    const sdk_test::LocalTempFile foldedFile(tmpDir / "byte_sample_folded.bin", kFoldedFileSize);
+    TransferTracker foldedTracker(megaApi[0].get());
+    megaApi[0]->startUpload(foldedFile.getPath().string(),
+                            folder.get(),
+                            nullptr /*cancelToken*/,
+                            &uploadOptions,
+                            &foldedTracker);
+
     for (size_t i = 0; i < kFileCount; ++i)
     {
         uploadTrackers.emplace_back(std::make_unique<TransferTracker>(megaApi[0].get()));
@@ -132,6 +148,13 @@ TEST_F(SdkWsUploadTest, SampledByteCorrectness)
         ASSERT_NE(uploadTrackers[i]->resultNodeHandle, ::mega::INVALID_HANDLE);
         uploadedHandles.push_back(uploadTrackers[i]->resultNodeHandle);
     }
+
+    ASSERT_EQ(foldedTracker.waitForResult(kTimeoutS), API_OK) << "Upload of the folded file failed";
+    EXPECT_TRUE(
+        strictMetaMacMatches(*megaApi[0], foldedTracker.resultNodeHandle, foldedFile.getPath()));
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    EXPECT_TRUE(foldWatch.foldedKeyFor(static_cast<m_off_t>(kFoldedFileSize)));
+#endif
 
     for (size_t i = 0; i < kFileCount; ++i)
     {
@@ -3224,6 +3247,117 @@ TEST_F(SdkWsUploadTest, MultiplePauseResumeCycles)
 
     // SDK-6795: pause/resume cycles must not lose chunk MACs.
     EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(fileName))));
+
+    // Step 6 (SDK-6820): one more pause/resume, on an upload whose chunk MACs are already folded
+    // (an upload over ~98.5 MiB folds its contiguous prefix into one condensed entry). The WS cap
+    // is a token bucket that can hold several seconds of budget, so the upload runs at 20 MiB/s up
+    // to 90 MiB and the cap then drops to 2 MiB/s, which empties the bucket: the fold and the
+    // pause then land well before the end (about 15 s of tail). After the pause the upload must
+    // still be unfinished and folded, and must resume without a restart from byte 0; its node key
+    // must hold the file's meta-MAC, built from the folded map. The file has random content, so
+    // every chunk has its own MAC.
+    static constexpr size_t kFoldedFileSize = 128 * 1024 * 1024 + 4321;
+    static constexpr m_off_t kSlowFrom = 90 * 1024 * 1024;
+    const std::string foldedName =
+        "ws_multi_pause_resume_folded_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin";
+    const sdk_test::LocalTempFile foldedFile(fs::absolute(u8path_compat(foldedName)),
+                                             kFoldedFileSize);
+
+    // Progress and fold state of the upload, read on the client thread.
+    struct FoldedUploadState
+    {
+        bool found = false;
+        bool folded = false;
+        m_off_t progress = 0;
+    };
+
+    const auto foldedUploadState = [this]()
+    {
+        FoldedUploadState state;
+        const bool ran = runOnClientThreadWithResult<FoldedUploadState>(
+            *megaApi[0],
+            state,
+            5,
+            [](::mega::MegaClient* client, std::shared_ptr<std::promise<FoldedUploadState>> promise)
+            {
+                FoldedUploadState s;
+                if (client)
+                {
+                    for (const auto& entry: client->multi_transfers[PUT])
+                    {
+                        const Transfer* const t = entry.second;
+                        if (t && t->size == static_cast<m_off_t>(kFoldedFileSize))
+                        {
+                            s.found = true;
+                            s.folded = t->chunkmacs.hasCondensedPrefix();
+                            s.progress = t->progresscompleted;
+                            break;
+                        }
+                    }
+                }
+                promise->set_value(s);
+            });
+        return ran ? state : FoldedUploadState{};
+    };
+
+    ScopedUploadTokenFoldWatch foldWatch(*megaApi[0]);
+    megaApi[0]->setMaxUploadSpeed(20 * 1024 * 1024);
+    TransferTracker foldedTracker(megaApi[0].get());
+    auto unpauseUploads = makeScopedDestructor(
+        [this]()
+        {
+            megaApi[0]->pauseTransfers(false, MegaTransfer::TYPE_UPLOAD);
+        });
+    megaApi[0]->startUpload(foldedFile.getPath().string(),
+                            rootnode.get(),
+                            nullptr,
+                            &uploadOptions,
+                            &foldedTracker);
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return foldedTracker.finished || foldedUploadState().progress >= kSlowFrom;
+        },
+        600000))
+        << "The upload did not reach " << kSlowFrom << " bytes";
+    ASSERT_FALSE(foldedTracker.finished) << "The upload finished before the slow phase";
+    megaApi[0]->setMaxUploadSpeed(2 * 1024 * 1024);
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return foldedTracker.finished || foldedUploadState().folded;
+        },
+        600000))
+        << "The upload's chunk MACs were not folded";
+    ASSERT_FALSE(foldedTracker.finished) << "The upload finished before it could be paused folded";
+
+    megaApi[0]->pauseTransfers(true, MegaTransfer::TYPE_UPLOAD);
+    ASSERT_TRUE(WaitFor(
+        [this]()
+        {
+            return megaApi[0]->areTransfersPaused(MegaTransfer::TYPE_UPLOAD);
+        },
+        10000))
+        << "Pause of the folded upload was not observed";
+    WaitMillisec(1500);
+    const FoldedUploadState paused = foldedUploadState();
+    LOG_info << "[SdkWsUploadMultiplePauseResumeCycles] folded upload paused at progress="
+             << paused.progress << " of " << kFoldedFileSize << " folded=" << paused.folded;
+    ASSERT_FALSE(foldedTracker.finished) << "The upload finished while paused";
+    ASSERT_TRUE(paused.found && paused.folded) << "Chunk MACs not folded while paused";
+    megaApi[0]->setMaxUploadSpeed(-1);
+    megaApi[0]->pauseTransfers(false, MegaTransfer::TYPE_UPLOAD);
+
+    ASSERT_EQ(foldedTracker.waitForResult(240), API_OK)
+        << "The folded upload did not complete after its pause/resume";
+    EXPECT_TRUE(
+        strictMetaMacMatches(*megaApi[0], foldedTracker.resultNodeHandle, foldedFile.getPath()));
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    EXPECT_TRUE(foldWatch.foldedKeyFor(static_cast<m_off_t>(kFoldedFileSize)));
+    EXPECT_TRUE(foldWatch.neverRestarted(static_cast<m_off_t>(kFoldedFileSize)))
+        << "The paused upload was restarted from byte 0 instead of resuming its folded map";
+#endif
 }
 
 /**
