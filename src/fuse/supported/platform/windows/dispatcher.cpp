@@ -1,4 +1,5 @@
 #include <mega/common/normalized_path.h>
+#include <mega/common/utility.h>
 #include <mega/fuse/common/logging.h>
 #include <mega/fuse/platform/constants.h>
 #include <mega/fuse/platform/dispatcher.h>
@@ -11,6 +12,8 @@
 #include <cassert>
 #include <chrono>
 #include <cinttypes>
+#include <cwchar>
+#include <string>
 #include <thread>
 
 namespace mega
@@ -29,6 +32,22 @@ static void logAccess(const char* function, UINT32 mask);
 static void logAttributes(const char* function, UINT32 mask);
 
 static void logOptions(const char* function, UINT32 mask);
+
+// Normalizes a path received from WinFSP, storing the result in normalized.
+//
+// Paths are WTF-16 and so may contain sequences, such as unpaired surrogates,
+// that can't be normalized. Those are rejected as STATUS_OBJECT_NAME_INVALID
+// here, before the path is looked up or any access check is made, rather than
+// allowed to raise an exception.
+static NTSTATUS normalizePath(const char* function, const wchar_t* path, std::wstring& normalized);
+
+// Logs the exception currently being handled and translates it to an NTSTATUS.
+//
+// The callbacks below are invoked from WinFSP's C dispatch loop, which has no
+// handler of its own: an exception escaping any of them would unwind out of
+// the process and take the mount with it. So every callback is a function-try
+// block that ends here.
+static NTSTATUS unexpected(const char* function);
 
 const FSP_FILE_SYSTEM_INTERFACE Dispatcher::mOperations = {
     /*        GetVolumeInfo */ &Dispatcher::getVolumeInfo,
@@ -97,13 +116,20 @@ const FSP_FILE_SYSTEM_INTERFACE Dispatcher::mOperations = {
     /*           Reserved1e */ nullptr}; // mOperations
 
 NTSTATUS Dispatcher::canDelete(FSP_FILE_SYSTEM* filesystem, PVOID context, PWSTR path)
+try
 {
     assert(filesystem);
     assert(context);
     assert(path);
 
     auto& dispatcher = platform::dispatcher(*filesystem);
-    auto path_ = normalize(path);
+    std::wstring path_;
+
+    // The path's only used for logging here and there's nothing to reject if
+    // it can't be normalized: it was accepted when the file was opened. Treat
+    // it as if it weren't provided, as cleanup(...) does below.
+    if (!NT_SUCCESS(normalizePath("canDelete", path, path_)))
+        path_.clear();
 
     FUSEDebugF("canDelete: context: %p, path: %s", context, fromWideString(path_).c_str());
 
@@ -116,8 +142,13 @@ NTSTATUS Dispatcher::canDelete(FSP_FILE_SYSTEM* filesystem, PVOID context, PWSTR
 
     return result;
 }
+catch (...)
+{
+    return unexpected("canDelete");
+}
 
 void Dispatcher::cleanup(FSP_FILE_SYSTEM* filesystem, PVOID context, PWSTR path, ULONG flags)
+try
 {
     assert(filesystem);
     assert(context);
@@ -125,8 +156,10 @@ void Dispatcher::cleanup(FSP_FILE_SYSTEM* filesystem, PVOID context, PWSTR path,
     auto& dispatcher = platform::dispatcher(*filesystem);
     std::wstring path_;
 
-    if (path)
-        path_ = normalize(&path[1]);
+    // There's nothing to reject here if the path can't be normalized: it was
+    // accepted when the file was opened. Treat it as if it weren't provided.
+    if (path && !NT_SUCCESS(normalizePath("cleanup", &path[1], path_)))
+        path_.clear();
 
     FUSEDebugF("cleanup: context: %p, path: %s, flags: %lx",
                context,
@@ -135,8 +168,13 @@ void Dispatcher::cleanup(FSP_FILE_SYSTEM* filesystem, PVOID context, PWSTR path,
 
     dispatcher.mMount.cleanup(context, path_, flags);
 }
+catch (...)
+{
+    unexpected("cleanup");
+}
 
 void Dispatcher::close(FSP_FILE_SYSTEM* filesystem, PVOID context)
+try
 {
     assert(filesystem);
     assert(context);
@@ -146,6 +184,10 @@ void Dispatcher::close(FSP_FILE_SYSTEM* filesystem, PVOID context)
     FUSEDebugF("close: context: %p", context);
 
     dispatcher.mMount.close(context);
+}
+catch (...)
+{
+    unexpected("close");
 }
 
 NTSTATUS Dispatcher::create(FSP_FILE_SYSTEM* filesystem,
@@ -157,6 +199,7 @@ NTSTATUS Dispatcher::create(FSP_FILE_SYSTEM* filesystem,
                             UINT64,
                             PVOID* context,
                             FSP_FSCTL_FILE_INFO* info)
+try
 {
     assert(filesystem);
     assert(path);
@@ -165,7 +208,10 @@ NTSTATUS Dispatcher::create(FSP_FILE_SYSTEM* filesystem,
     assert(info);
 
     auto& dispatcher = platform::dispatcher(*filesystem);
-    auto path_ = normalize(&path[1]);
+    std::wstring path_;
+
+    if (auto status = normalizePath("create", &path[1], path_); !NT_SUCCESS(status))
+        return status;
 
     FUSEDebugF("create: path: %s", fromWideString(path_).c_str());
 
@@ -181,8 +227,13 @@ NTSTATUS Dispatcher::create(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("create");
+}
 
 NTSTATUS Dispatcher::flush(FSP_FILE_SYSTEM* filesystem, PVOID context, FSP_FSCTL_FILE_INFO* info)
+try
 {
     assert(filesystem);
     assert(context);
@@ -201,11 +252,16 @@ NTSTATUS Dispatcher::flush(FSP_FILE_SYSTEM* filesystem, PVOID context, FSP_FSCTL
 
     return result;
 }
+catch (...)
+{
+    return unexpected("flush");
+}
 
 NTSTATUS Dispatcher::getDirInfoByName(FSP_FILE_SYSTEM* filesystem,
                                       PVOID context,
                                       PWSTR path,
                                       FSP_FSCTL_DIR_INFO* info)
+try
 {
     assert(filesystem);
     assert(context);
@@ -213,7 +269,10 @@ NTSTATUS Dispatcher::getDirInfoByName(FSP_FILE_SYSTEM* filesystem,
     assert(info);
 
     auto& dispatcher = platform::dispatcher(*filesystem);
-    auto path_ = normalize(&path[1]);
+    std::wstring path_;
+
+    if (auto status = normalizePath("getDirInfoByName", &path[1], path_); !NT_SUCCESS(status))
+        return status;
 
     FUSEDebugF("getDirInfoByName: context: %p, path: %s, info: %p",
                context,
@@ -229,10 +288,15 @@ NTSTATUS Dispatcher::getDirInfoByName(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("getDirInfoByName");
+}
 
 NTSTATUS Dispatcher::getFileInfo(FSP_FILE_SYSTEM* filesystem,
                                  PVOID context,
                                  FSP_FSCTL_FILE_INFO* info)
+try
 {
     assert(filesystem);
     assert(context);
@@ -251,11 +315,16 @@ NTSTATUS Dispatcher::getFileInfo(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("getFileInfo");
+}
 
 NTSTATUS Dispatcher::getSecurity(FSP_FILE_SYSTEM* filesystem,
                                  PVOID context,
                                  PSECURITY_DESCRIPTOR descriptor,
                                  SIZE_T* descriptorLength)
+try
 {
     assert(filesystem);
     assert(context);
@@ -275,19 +344,29 @@ NTSTATUS Dispatcher::getSecurity(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("getSecurity");
+}
 
 NTSTATUS Dispatcher::getSecurityByName(FSP_FILE_SYSTEM* filesystem,
                                        PWSTR path,
                                        PUINT32 attributes,
                                        PSECURITY_DESCRIPTOR descriptor,
                                        SIZE_T* descriptorLength)
+try
 {
     assert(filesystem);
     assert(path);
     assert(!!descriptor == !!descriptorLength);
 
     auto& dispatcher = platform::dispatcher(*filesystem);
-    auto path_ = normalize(&path[1]);
+    std::wstring path_;
+
+    // WinFSP asks for a path's descriptor before it performs any access
+    // check, so this is reachable by any local account: it must never throw.
+    if (auto status = normalizePath("getSecurityByName", &path[1], path_); !NT_SUCCESS(status))
+        return status;
 
     FUSEDebugF("getSecurityByName: path: %s", fromWideString(path_).c_str());
 
@@ -301,8 +380,13 @@ NTSTATUS Dispatcher::getSecurityByName(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("getSecurityByName");
+}
 
 NTSTATUS Dispatcher::getVolumeInfo(FSP_FILE_SYSTEM* filesystem, FSP_FSCTL_VOLUME_INFO* info)
+try
 {
     assert(filesystem);
     assert(info);
@@ -313,6 +397,10 @@ NTSTATUS Dispatcher::getVolumeInfo(FSP_FILE_SYSTEM* filesystem, FSP_FSCTL_VOLUME
 
     return dispatcher.mMount.getVolumeInfo(*info);
 }
+catch (...)
+{
+    return unexpected("getVolumeInfo");
+}
 
 NTSTATUS Dispatcher::open(FSP_FILE_SYSTEM* filesystem,
                           PWSTR path,
@@ -320,6 +408,7 @@ NTSTATUS Dispatcher::open(FSP_FILE_SYSTEM* filesystem,
                           UINT32 access,
                           PVOID* context,
                           FSP_FSCTL_FILE_INFO* info)
+try
 {
     assert(filesystem);
     assert(path);
@@ -328,7 +417,10 @@ NTSTATUS Dispatcher::open(FSP_FILE_SYSTEM* filesystem,
 
     auto& dispatcher = platform::dispatcher(*filesystem);
     auto& mount = dispatcher.mMount;
-    auto path_ = normalize(&path[1]);
+    std::wstring path_;
+
+    if (auto status = normalizePath("open", &path[1], path_); !NT_SUCCESS(status))
+        return status;
 
     FUSEDebugF("open: path: %s", fromWideString(path_).c_str());
 
@@ -345,6 +437,10 @@ NTSTATUS Dispatcher::open(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("open");
+}
 
 NTSTATUS Dispatcher::overwrite(FSP_FILE_SYSTEM* filesystem,
                                PVOID context,
@@ -352,6 +448,7 @@ NTSTATUS Dispatcher::overwrite(FSP_FILE_SYSTEM* filesystem,
                                BOOLEAN replaceAttributes,
                                UINT64 allocation,
                                FSP_FSCTL_FILE_INFO* info)
+try
 {
     assert(filesystem);
     assert(context);
@@ -374,6 +471,10 @@ NTSTATUS Dispatcher::overwrite(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("overwrite");
+}
 
 NTSTATUS Dispatcher::read(FSP_FILE_SYSTEM* filesystem,
                           PVOID context,
@@ -381,6 +482,7 @@ NTSTATUS Dispatcher::read(FSP_FILE_SYSTEM* filesystem,
                           UINT64 offset,
                           ULONG length,
                           PULONG numRead)
+try
 {
     assert(filesystem);
     assert(context);
@@ -404,6 +506,10 @@ NTSTATUS Dispatcher::read(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("read");
+}
 
 NTSTATUS Dispatcher::readDirectory(FSP_FILE_SYSTEM* filesystem,
                                    PVOID context,
@@ -412,6 +518,7 @@ NTSTATUS Dispatcher::readDirectory(FSP_FILE_SYSTEM* filesystem,
                                    PVOID buffer,
                                    ULONG length,
                                    PULONG numWritten)
+try
 {
     assert(filesystem);
     assert(context);
@@ -444,12 +551,17 @@ NTSTATUS Dispatcher::readDirectory(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("readDirectory");
+}
 
 NTSTATUS Dispatcher::rename(FSP_FILE_SYSTEM* filesystem,
                             PVOID context,
                             PWSTR sourcePath,
                             PWSTR targetPath,
                             BOOLEAN replace)
+try
 {
     assert(filesystem);
     assert(context);
@@ -457,8 +569,14 @@ NTSTATUS Dispatcher::rename(FSP_FILE_SYSTEM* filesystem,
     assert(targetPath);
 
     auto& dispatcher = platform::dispatcher(*filesystem);
-    auto source_ = normalize(&sourcePath[1]);
-    auto target_ = normalize(&targetPath[1]);
+    std::wstring source_;
+    std::wstring target_;
+
+    if (auto status = normalizePath("rename", &sourcePath[1], source_); !NT_SUCCESS(status))
+        return status;
+
+    if (auto status = normalizePath("rename", &targetPath[1], target_); !NT_SUCCESS(status))
+        return status;
 
     FUSEDebugF("rename: context: %p, replace: %u, source: %s, target: %s",
                context,
@@ -475,6 +593,10 @@ NTSTATUS Dispatcher::rename(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("rename");
+}
 
 NTSTATUS Dispatcher::setBasicInfo(FSP_FILE_SYSTEM* filesystem,
                                   PVOID context,
@@ -484,6 +606,7 @@ NTSTATUS Dispatcher::setBasicInfo(FSP_FILE_SYSTEM* filesystem,
                                   UINT64 written,
                                   UINT64 changed,
                                   FSP_FSCTL_FILE_INFO* info)
+try
 {
     assert(filesystem);
     assert(context);
@@ -504,12 +627,17 @@ NTSTATUS Dispatcher::setBasicInfo(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("setBasicInfo");
+}
 
 NTSTATUS Dispatcher::setFileSize(FSP_FILE_SYSTEM* filesystem,
                                  PVOID context,
                                  UINT64 size,
                                  BOOLEAN allocated,
                                  FSP_FSCTL_FILE_INFO* info)
+try
 {
     assert(filesystem);
     assert(context);
@@ -528,11 +656,16 @@ NTSTATUS Dispatcher::setFileSize(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("setFileSize");
+}
 
 NTSTATUS Dispatcher::setSecurity(FSP_FILE_SYSTEM* filesystem,
                                  PVOID context,
                                  SECURITY_INFORMATION security,
                                  PSECURITY_DESCRIPTOR descriptor)
+try
 {
     assert(filesystem);
     assert(context);
@@ -551,12 +684,21 @@ NTSTATUS Dispatcher::setSecurity(FSP_FILE_SYSTEM* filesystem,
 
     return result;
 }
+catch (...)
+{
+    return unexpected("setSecurity");
+}
 
 void Dispatcher::stopped(FSP_FILE_SYSTEM* filesystem, BOOLEAN normally)
+try
 {
     assert(filesystem);
 
     dispatcher(*filesystem).mMount.stopped(normally);
+}
+catch (...)
+{
+    unexpected("stopped");
 }
 
 NTSTATUS Dispatcher::write(FSP_FILE_SYSTEM* filesystem,
@@ -568,6 +710,7 @@ NTSTATUS Dispatcher::write(FSP_FILE_SYSTEM* filesystem,
                            BOOLEAN noGrow,
                            PULONG numWritten,
                            FSP_FSCTL_FILE_INFO* info)
+try
 {
     assert(filesystem);
     assert(context);
@@ -592,6 +735,10 @@ NTSTATUS Dispatcher::write(FSP_FILE_SYSTEM* filesystem,
                winErrorMessage(FspWin32FromNtStatus(result)).c_str());
 
     return result;
+}
+catch (...)
+{
+    return unexpected("write");
 }
 
 Dispatcher::Dispatcher(Mount& mount, const NormalizedPath& path):
@@ -770,6 +917,50 @@ Dispatcher& dispatcher(FSP_FILE_SYSTEM& filesystem)
     assert(context);
 
     return *reinterpret_cast<Dispatcher*>(context);
+}
+
+NTSTATUS normalizePath(const char* function, const wchar_t* path, std::wstring& normalized)
+{
+    assert(path);
+
+    std::size_t position = 0;
+    auto result = normalize(path, normalized, position);
+
+    // Path's been normalized.
+    if (result == ERROR_SUCCESS)
+        return STATUS_SUCCESS;
+
+    // Path's malformed and we must reject it.
+    //
+    // The path's logged via fromWideString(...) which substitutes U+FFFD for
+    // the sequences that couldn't be normalized rather than failing on them,
+    // along with the index of the first such sequence.
+    if (result == ERROR_NO_UNICODE_TRANSLATION)
+    {
+        FUSEWarningF("%s: rejecting malformed path: %s: invalid at index %zu",
+                     function,
+                     fromWideString(path, std::wcslen(path)).c_str(),
+                     position);
+
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+
+    // Path couldn't be normalized for some other reason, such as a buffer or
+    // resource failure: that's our problem, not the caller's, so it mustn't
+    // be reported as an invalid name.
+    FUSEErrorF("%s: couldn't normalize path: %s: %s",
+               function,
+               fromWideString(path, std::wcslen(path)).c_str(),
+               winErrorMessage(result).c_str());
+
+    return STATUS_UNSUCCESSFUL;
+}
+
+NTSTATUS unexpected(const char* function)
+{
+    FUSEErrorF("Couldn't execute %s request: %s", function, exceptionMessage().c_str());
+
+    return STATUS_UNSUCCESSFUL;
 }
 
 #define ENTRY(enumerant) \
