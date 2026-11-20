@@ -19,6 +19,7 @@
  * This file is part of the MEGA SDK - Client Access Engine.
  */
 
+#include "ChunkMacFoldTestHelpers.h"
 #include "utils.h"
 
 #include <gtest/gtest.h>
@@ -42,72 +43,23 @@ namespace
 
 using ::mega::byte;
 using ::mega::CacheableReader;
-using ::mega::ChunkedHash;
 using ::mega::chunkmac_map;
 using ::mega::SymmCipher;
 
-constexpr m_off_t kMiB = 1024 * 1024;
-constexpr m_off_t kFileSize = 120 * kMiB + 12345;
+using chunkmac_fold_test::kCtrIv;
+using chunkmac_fold_test::kMiB;
+using chunkmac_fold_test::Merge;
+using chunkmac_fold_test::mergeInOrder;
+using chunkmac_fold_test::referenceMetaMac;
+using chunkmac_fold_test::testKey;
+
+constexpr m_off_t kFileSize = chunkmac_fold_test::kFoldFileSize;
 // Heads on the chunk lattice (8 ramp chunks of 4.5 MiB, then 1 MiB chunks): past the fold, and
 // below it (48 chunk MACs, no condensed entry).
 constexpr m_off_t kFoldedHead = 4 * kMiB + kMiB / 2 + 107 * kMiB;
 constexpr m_off_t kUnfoldedHead = 4 * kMiB + kMiB / 2 + 40 * kMiB;
-constexpr int64_t kCtrIv = 0x0123456789abcdefLL;
 constexpr std::uint32_t kFileNo = 7;
 const std::string kSessionUrl = "wss://ws.example/ul/tok";
-
-std::array<byte, SymmCipher::KEYLENGTH> testKey()
-{
-    std::array<byte, SymmCipher::KEYLENGTH> key{};
-    for (unsigned i = 0; i < key.size(); ++i)
-    {
-        key[i] = static_cast<byte>(i * 7 + 3);
-    }
-    return key;
-}
-
-m_off_t chunkLen(const m_off_t pos)
-{
-    return ChunkedHash::chunkceil(pos, kFileSize) - pos;
-}
-
-// The chunk MAC an upload of the chunk at pos builds (one ctr_encrypt over the whole chunk).
-chunkmac_map chunkMacs(SymmCipher& cipher, const m_off_t pos)
-{
-    const auto len = static_cast<size_t>(chunkLen(pos));
-    std::vector<byte> buf(len + SymmCipher::BLOCKSIZE, 0);
-    for (size_t i = 0; i < len; i += 4096)
-    {
-        buf[i] = static_cast<byte>(static_cast<size_t>(pos >> 17) ^ (i >> 12) ^ 0x5a);
-    }
-    chunkmac_map m;
-    m.ctr_encrypt(pos, &cipher, buf.data(), static_cast<unsigned>(len), pos, kCtrIv, false);
-    return m;
-}
-
-// Every chunk in [0, upTo) merged in order, with the fold an upload runs after each merge.
-void mergeInOrder(chunkmac_map& macs, SymmCipher& cipher, const m_off_t upTo)
-{
-    for (m_off_t pos = 0; pos < upTo; pos = ChunkedHash::chunkceil(pos, kFileSize))
-    {
-        auto m = chunkMacs(cipher, pos);
-        macs.finishedUploadChunks(m);
-        macs.updateContiguousProgress(kFileSize);
-        macs.updateMacsmacProgress(&cipher);
-    }
-}
-
-int64_t referenceMetaMac()
-{
-    SymmCipher cipher(testKey().data());
-    chunkmac_map all;
-    for (m_off_t pos = 0; pos < kFileSize; pos = ChunkedHash::chunkceil(pos, kFileSize))
-    {
-        auto m = chunkMacs(cipher, pos);
-        all.finishedUploadChunks(m);
-    }
-    return all.macsmac(&cipher);
-}
 
 // The serialized map: [count:u16] then [key:m_off_t][ChunkMAC: mac[16], offset:u32, finished].
 constexpr size_t kFirstMacAt = sizeof(unsigned short) + sizeof(m_off_t);
@@ -153,7 +105,7 @@ std::string cachedRecord(::mega::MegaClient& client,
 
     SymmCipher cipher(key.data());
     chunkmac_map macs;
-    mergeInOrder(macs, cipher, head);
+    mergeInOrder(macs, cipher, head, Merge::Http);
     if (poisonFold)
     {
         std::string blob;
@@ -346,7 +298,7 @@ TEST(TransferCacheMacMarker, UnmarkedFoldedUploadRestartsFromByteZero)
     EXPECT_NE(t->ctriv, 0);
 
     SymmCipher cipher(t->transferkey.data());
-    mergeInOrder(t->chunkmacs, cipher, kFileSize);
+    mergeInOrder(t->chunkmacs, cipher, kFileSize, Merge::Http);
     EXPECT_TRUE(t->chunkmacs.coversWholeFile(kFileSize));
     EXPECT_EQ(t->chunkmacs.macsmac(&cipher), referenceMetaMac());
 }

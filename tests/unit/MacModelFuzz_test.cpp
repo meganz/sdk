@@ -66,6 +66,7 @@
 
 #if defined(MEGA_USE_WSUPLOAD) && defined(__linux__)
 
+#include "ChunkMacFoldTestHelpers.h"
 #include "utils.h"
 
 #include <mega/file.h>
@@ -120,20 +121,12 @@ using ::mega::ChunkedHash;
 using ::mega::chunkmac_map;
 using ::mega::SymmCipher;
 
-constexpr m_off_t kMiB = 1024 * 1024;
-constexpr int64_t kCtrIv = 0x0123456789abcdefLL;
+using chunkmac_fold_test::kCtrIv;
+using chunkmac_fold_test::kMiB;
+using chunkmac_fold_test::testKey;
+
 constexpr size_t kChunkMacBytes = 24; // sizeof(chunkmac_map::ChunkMAC): mac[16], offset, finished
 constexpr size_t kFoldKeep = 32 * 3 + 5; // updateMacsmacProgress keeps this many entries
-
-std::array<byte, SymmCipher::KEYLENGTH> testKey()
-{
-    std::array<byte, SymmCipher::KEYLENGTH> key{};
-    for (unsigned i = 0; i < key.size(); ++i)
-    {
-        key[i] = static_cast<byte>(i * 7 + 3);
-    }
-    return key;
-}
 
 // ---------------------------------------------------------------------------------------------
 // Reference: per-chunk MACs of a deterministic file content (content depends on the position

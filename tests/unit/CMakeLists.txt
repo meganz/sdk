@@ -2,6 +2,7 @@ add_executable(test_unit)
 
 target_sources(test_unit
     PRIVATE
+    ChunkMacFoldTestHelpers.h
     constants.h
     DefaultedDbTable.h
     DefaultedDirAccess.h

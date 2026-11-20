@@ -25,6 +25,8 @@
  * This file is part of the MEGA SDK - Client Access Engine.
  */
 
+#include "ChunkMacFoldTestHelpers.h"
+
 #include <gtest/gtest.h>
 #include <mega/utils.h>
 
@@ -65,56 +67,20 @@ using ::mega::chunkmac_map;
 
 using ::mega::SymmCipher;
 
-constexpr m_off_t kMiB = 1024 * 1024;
-// Over 101 chunks, so the fold runs (the loop keeps at least 32 * 3 + 5 entries).
-constexpr m_off_t kFileSize = 120 * kMiB + 12345;
+using chunkmac_fold_test::chunkLen;
+using chunkmac_fold_test::chunkMacs;
+using chunkmac_fold_test::kCtrIv;
+using chunkmac_fold_test::kMiB;
+using chunkmac_fold_test::Merge;
+using chunkmac_fold_test::mergeInOrder;
+using chunkmac_fold_test::plainChunk;
+using chunkmac_fold_test::referenceMetaMac;
+using chunkmac_fold_test::testKey;
+
+constexpr m_off_t kFileSize = chunkmac_fold_test::kFoldFileSize;
 // Resume head on the chunk lattice: 8 ramp chunks (4.5 MiB) + 107 one-MiB chunks.
 constexpr m_off_t kResumeHead = 4 * kMiB + kMiB / 2 + 107 * kMiB;
-constexpr int64_t kCtrIv = 0x0123456789abcdefLL;
 constexpr auto kWatchdog = std::chrono::seconds(2);
-
-std::array<byte, SymmCipher::KEYLENGTH> testKey()
-{
-    std::array<byte, SymmCipher::KEYLENGTH> key{};
-    for (unsigned i = 0; i < key.size(); ++i)
-    {
-        key[i] = static_cast<byte>(i * 7 + 3);
-    }
-    return key;
-}
-
-m_off_t chunkLen(const m_off_t pos)
-{
-    return ChunkedHash::chunkceil(pos, kFileSize) - pos;
-}
-
-// Plaintext of the chunk at pos, padded with zeros to the cipher block (as WsPool::sendChunk does).
-std::vector<byte> plainChunk(const m_off_t pos)
-{
-    const auto len = static_cast<size_t>(chunkLen(pos));
-    std::vector<byte> buf(len + SymmCipher::BLOCKSIZE, 0);
-    for (size_t i = 0; i < len; i += 4096)
-    {
-        buf[i] = static_cast<byte>(static_cast<size_t>(pos >> 17) ^ (i >> 12) ^ 0x5a);
-    }
-    return buf;
-}
-
-// The per-chunk MAC map a WS send builds for one chunk (mega::ws::encryptChunk shape:
-// ctr_encrypt with finishesChunk = false; finishedUploadChunks marks it finished on merge).
-chunkmac_map ackedChunkMacs(SymmCipher& cipher, const m_off_t pos)
-{
-    auto buf = plainChunk(pos);
-    chunkmac_map m;
-    m.ctr_encrypt(pos,
-                  &cipher,
-                  buf.data(),
-                  static_cast<unsigned>(chunkLen(pos)),
-                  pos,
-                  kCtrIv,
-                  false);
-    return m;
-}
 
 std::vector<m_off_t> chunkStarts(const m_off_t from, const m_off_t to)
 {
@@ -150,7 +116,7 @@ AckedMacs ackedMacsFor(SymmCipher& cipher, const std::vector<m_off_t>& acked)
     macs->reserve(acked.size());
     for (const m_off_t pos: acked)
     {
-        macs->push_back(ackedChunkMacs(cipher, pos));
+        macs->push_back(chunkMacs(cipher, pos));
     }
     return macs;
 }
@@ -186,27 +152,6 @@ size_t mergeDrainPerAck(UploadMacs& u, std::vector<chunkmac_map>& acks)
 size_t mergeDrain(UploadMacs& u, const std::vector<m_off_t>& acked)
 {
     return mergeDrainOf(u, *ackedMacsFor(u.cipher, acked));
-}
-
-// One drain per ack, in order, for every chunk in [0, upTo).
-void mergeInOrder(UploadMacs& u, const m_off_t upTo)
-{
-    for (const m_off_t pos: chunkStarts(0, upTo))
-    {
-        mergeDrain(u, {pos});
-    }
-}
-
-// Meta-MAC of the whole file without any folding: the reference value.
-int64_t referenceMetaMac()
-{
-    UploadMacs ref;
-    for (const m_off_t pos: chunkStarts(0, kFileSize))
-    {
-        auto m = ackedChunkMacs(ref.cipher, pos);
-        ref.macs.finishedUploadChunks(m);
-    }
-    return ref.macs.macsmac(&ref.cipher);
 }
 
 // Key of the first map entry (the condensed entry once folding started), read from the
@@ -262,7 +207,7 @@ bool returnsWithin(std::function<void()> f, const std::chrono::seconds limit = k
 TEST(ChunkMacMapFoldHang, InOrderWsMergeFoldsToSteadyState)
 {
     UploadMacs u;
-    mergeInOrder(u, kFileSize);
+    mergeInOrder(u.macs, u.cipher, kFileSize, Merge::Ws);
     std::cout << "[fold] steady state: entries=" << u.macs.size() << " fold=" << firstKey(u.macs)
               << " contiguous=" << kFileSize << " lag=" << (kFileSize - firstKey(u.macs))
               << std::endl;
@@ -276,7 +221,7 @@ TEST(ChunkMacMapFoldHang, InOrderWsMergeFoldsToSteadyState)
 TEST(ChunkMacMapFoldHang, ReackedChunkBelowFoldMustNotHangMerge)
 {
     auto u = std::make_unique<UploadMacs>();
-    mergeInOrder(*u, kFileSize);
+    mergeInOrder(u->macs, u->cipher, kFileSize, Merge::Ws);
     const m_off_t fold = firstKey(u->macs);
     ASSERT_GT(fold, 786432);
 
@@ -304,7 +249,7 @@ TEST(ChunkMacMapFoldHang, ReackedChunkZeroBelowFoldMustKeepMetaMacAndNotHang)
 {
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
-    mergeInOrder(*u, kFileSize);
+    mergeInOrder(u->macs, u->cipher, kFileSize, Merge::Ws);
     const m_off_t fold = firstKey(u->macs);
     ASSERT_EQ(u->macs.macsmac(&u->cipher), reference);
 
@@ -376,7 +321,7 @@ std::string blobWithStrayEntry(const chunkmac_map& macs, SymmCipher& cipher, con
     std::string blob;
     macs.serialize(blob);
     chunkmac_map single;
-    auto acked = ackedChunkMacs(cipher, strayPos);
+    auto acked = chunkMacs(cipher, strayPos);
     single.finishedUploadChunks(acked); // empty target: no fold, no assert
     std::string strayBlob;
     single.serialize(strayBlob);
@@ -400,7 +345,7 @@ TEST(ChunkMacMapFoldHang, ReackedChunkAtFoldKeyMustKeepCondensedEntry)
 {
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
-    mergeInOrder(*u, kFileSize);
+    mergeInOrder(u->macs, u->cipher, kFileSize, Merge::Ws);
     const m_off_t fold = firstKey(u->macs);
     const size_t entries = u->macs.size();
     ASSERT_EQ(u->macs.macsmac(&u->cipher), reference);
@@ -460,7 +405,7 @@ TEST(ChunkMacMapFoldHang, WsMergeIgnoresBelowFoldReacksAndKeepsReferenceMetaMac)
 {
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
-    mergeInOrder(*u, kFileSize);
+    mergeInOrder(u->macs, u->cipher, kFileSize, Merge::Ws);
     const m_off_t fold = firstKey(u->macs);
     const size_t entries = u->macs.size();
     const auto prefix = chunkStarts(0, ChunkedHash::chunkceil(fold, kFileSize)); // [0, fold]
@@ -518,7 +463,7 @@ TEST(ChunkMacMapFoldHang, WsMergeKeepsFirstAcceptedMacWhenBelowFoldReackDiffers)
 {
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
-    mergeInOrder(*u, kFileSize);
+    mergeInOrder(u->macs, u->cipher, kFileSize, Merge::Ws);
     const size_t entries = u->macs.size();
 
     UploadMacs* const raw = u.get();
@@ -548,7 +493,7 @@ TEST(ChunkMacMapFoldHang, FoldLoopHealsBelowFoldEntryInsteadOfSpinning)
 {
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
-    mergeInOrder(*u, kFileSize);
+    mergeInOrder(u->macs, u->cipher, kFileSize, Merge::Ws);
     const size_t entries = u->macs.size();
     const m_off_t fold = firstKey(u->macs);
 
@@ -586,7 +531,7 @@ TEST(ChunkMacMapFoldHang, FoldLoopHealsBelowFoldEntryInsteadOfSpinning)
 TEST(ChunkMacMapFoldHang, FoldLoopReportsOverwrittenCondensedEntryAsMissing)
 {
     auto u = std::make_unique<UploadMacs>();
-    mergeInOrder(*u, kResumeHead);
+    mergeInOrder(u->macs, u->cipher, kResumeHead, Merge::Ws);
     const m_off_t fold = firstKey(u->macs);
     ASSERT_GT(fold, 0);
     ASSERT_TRUE(u->macs.coversWholeFile(kResumeHead));
@@ -640,7 +585,7 @@ TEST(ChunkMacMapFoldHang, FoldLoopDoesNotFoldPastAHole)
 {
     const int64_t reference = referenceMetaMac();
     auto u = std::make_unique<UploadMacs>();
-    mergeInOrder(*u, kResumeHead);
+    mergeInOrder(u->macs, u->cipher, kResumeHead, Merge::Ws);
     const m_off_t fold = firstKey(u->macs);
     const m_off_t next = ChunkedHash::chunkceil(fold, kFileSize);
     const size_t entries = u->macs.size();
@@ -702,7 +647,7 @@ TEST(ChunkMacMapFoldHang, RestoredCacheWithBelowFoldEntryHealsAndKeepsMetaMac)
 {
     const int64_t reference = referenceMetaMac();
     UploadMacs before;
-    mergeInOrder(before, kResumeHead);
+    mergeInOrder(before.macs, before.cipher, kResumeHead, Merge::Ws);
     const m_off_t fold = firstKey(before.macs);
     ASSERT_GT(fold, 786432);
     const std::string blob = blobWithStrayEntry(before.macs, before.cipher, 786432);
@@ -765,7 +710,7 @@ public:
         t.ws_session_url = "wss://ws.example/ul/tok";
 
         UploadMacs before;
-        mergeInOrder(before, kResumeHead);
+        mergeInOrder(before.macs, before.cipher, kResumeHead, Merge::Ws);
         std::string blob;
         before.macs.serialize(blob);
         const char* ptr = blob.data();
@@ -1260,7 +1205,7 @@ TEST(ChunkMacMapFoldHang, LegacyCachedFoldedUploadResentOnWsFromZeroNeitherHangs
         UploadMacs legacy;
         for (const m_off_t pos: chunkStarts(0, kResumeHead))
         {
-            auto m = ackedChunkMacs(legacy.cipher, pos);
+            auto m = chunkMacs(legacy.cipher, pos);
             legacy.macs.finishedUploadChunks(m);
             legacy.macs.updateContiguousProgress(kFileSize);
             legacy.macs.updateMacsmacProgress(&legacy.cipher);
