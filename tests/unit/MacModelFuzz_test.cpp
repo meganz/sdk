@@ -30,12 +30,16 @@
  * re-sent frame of a complete slot with a completion, over-credit handled as the whole-file retry
  * production does, and the SDK-6795 coverage gate on. The test fails on any failure signature, on
  * a failed fork, and, for the default campaign itself, when fewer than kMinBelowFoldReacks re-acks
- * at or below the condensed key reached the merge (the campaign must exercise the fold).
+ * at or below the condensed key reached the merge (the campaign must exercise the fold). Every
+ * campaign also has a total wall-time budget, shrinks included: when it is spent, the running
+ * child is killed, no other one starts, and the test fails.
  *
  * Environment (each variable overrides its default):
  *   MAC_FUZZ_SEQS          number of sequences (default kDefaultSequences)
  *   MAC_FUZZ_SEED          first seed (default 1)
  *   MAC_FUZZ_SECONDS       time box in seconds (default 0 = none)
+ *   MAC_FUZZ_BUDGET_SEC    total wall-time budget in seconds (default kWallBudgetSec for each
+ *                          kDefaultSequences sequences, plus MAC_FUZZ_SECONDS; 0 = none)
  *   MAC_FUZZ_TIMEOUT       per-sequence CPU-time limit in seconds (default kDefaultTimeoutSec)
  *   MAC_FUZZ_MAX_MIB       largest file (default 300)
  *   MAC_FUZZ_EXPECT_CLEAN  1 = fail the test on any failure signature (default); 0 = report only
@@ -1831,6 +1835,12 @@ constexpr long kDefaultSequences = 300;
 constexpr long kDefaultTimeoutSec = 10;
 // Wall-time limit for a child that blocks without using CPU.
 constexpr long kWallBackstopSec = 120;
+// Total wall-time budget of a campaign, shrinks included, for each kDefaultSequences sequences:
+// ten times the default campaign in a debug build. Children that block without using CPU cost up
+// to kWallBackstopSec each, so a campaign where they are common ends here and fails.
+constexpr long kWallBudgetSec = 100;
+// Outcome of a sequence that the wall-time budget stopped, or did not let start.
+constexpr const char* kBudgetSig = "WALL_BUDGET_EXCEEDED";
 // Engagement floor of the default campaign: re-acks at or below the condensed key that reached the
 // merge. Measured with the default seeds: 240 for 600 sequences, 88 for 300. The floor is half of
 // that, so a model change that loses most of them fails while small drifts do not.
@@ -1841,11 +1851,22 @@ constexpr long kMinBelowFoldReacks = 44;
 #endif
 
 int gTimeoutSec = static_cast<int>(kDefaultTimeoutSec);
+// End of the campaign's wall-time budget.
+std::chrono::steady_clock::time_point gDeadline = std::chrono::steady_clock::time_point::max();
+// Children killed after kWallBackstopSec (blocked without using CPU), in the campaign and shrinks.
+long gBlockedChildren = 0;
 
 Outcome classify(Outcome o, int status);
 
 Outcome runIsolated(::mega::MegaClient& client, const Params& p, bool trace = false)
 {
+    if (std::chrono::steady_clock::now() >= gDeadline)
+    {
+        Outcome notStarted;
+        notStarted.sig = kBudgetSig;
+        notStarted.detail = "not started: the wall-time budget is spent";
+        return notStarted;
+    }
     std::memset(gPage, 0, sizeof(SharedPage));
     std::fflush(stdout);
     std::cout.flush();
@@ -1874,14 +1895,17 @@ Outcome runIsolated(::mega::MegaClient& client, const Params& p, bool trace = fa
     }
     int status = 0;
     bool wallBackstop = false;
+    bool overBudget = false;
     const auto started = std::chrono::steady_clock::now();
     while (waitpid(pid, &status, WNOHANG) == 0)
     {
-        if (std::chrono::steady_clock::now() - started > std::chrono::seconds(kWallBackstopSec))
+        const auto now = std::chrono::steady_clock::now();
+        wallBackstop = now - started > std::chrono::seconds(kWallBackstopSec);
+        overBudget = now >= gDeadline;
+        if (wallBackstop || overBudget)
         {
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
-            wallBackstop = true;
             break;
         }
         usleep(200);
@@ -1901,10 +1925,19 @@ Outcome runIsolated(::mega::MegaClient& client, const Params& p, bool trace = fa
     o.belowFold = gPage->belowFoldReacks;
     if (wallBackstop)
     {
+        ++gBlockedChildren;
         o.sig = "HANG_WALL_BACKSTOP";
         o.detail = "no exit after " + std::to_string(kWallBackstopSec) +
                    " s of wall time: step=" + std::to_string(gPage->step) +
                    " op=" + opName(gPage->op) + " phase=" + std::to_string(gPage->phase);
+        return o;
+    }
+    if (overBudget)
+    {
+        o.sig = kBudgetSig;
+        o.detail =
+            "killed when the wall-time budget was spent: step=" + std::to_string(gPage->step) +
+            " op=" + opName(gPage->op) + " phase=" + std::to_string(gPage->phase);
         return o;
     }
     o = classify(o, status);
@@ -2012,7 +2045,13 @@ Params shrink(::mega::MegaClient& client, const Params& p, const std::string& si
     auto same = [&](const Params& c)
     {
         ++runs;
-        return fullSig(runIsolated(client, c)) == sig;
+        const auto o = runIsolated(client, c);
+        if (o.sig == kBudgetSig)
+        {
+            runs = budget; // the campaign's wall-time budget is spent: stop shrinking
+            return false;
+        }
+        return fullSig(o) == sig;
     };
     Params best = p;
     // (1) prefix: binary search on the length, then verify.
@@ -2115,6 +2154,8 @@ TEST(MacModelFuzz, Campaign)
     gGateOff = envLong("MAC_FUZZ_GATE_OFF", 0) != 0;
     gKeepCompleteWhenNothingForgotten = envLong("MAC_FUZZ_FORGET_RESETS_COMPLETE", 0) == 0;
     gOvercreditRetry = envLong("MAC_FUZZ_OVERCREDIT_RETRY", 1) != 0;
+    gDeadline = std::chrono::steady_clock::time_point::max();
+    gBlockedChildren = 0;
     std::cout << "[MacFuzz] MODEL serverForgets=" << gServerForgetsPrefixOnResume
               << " completeReanswers=" << gServerCompleteReanswers << " gateOff=" << gGateOff
               << " overcreditRetry=" << gOvercreditRetry
@@ -2159,7 +2200,14 @@ TEST(MacModelFuzz, Campaign)
                                  maxSize == 300 * kMiB && gServerCompleteReanswers &&
                                  gOvercreditRetry && !gServerForgetsPrefixOnResume && !gGateOff &&
                                  gKeepCompleteWhenNothingForgotten;
+    // kWallBudgetSec for each kDefaultSequences sequences (rounded up), plus the time box.
+    const long blocks = std::max(1L, (seqs + kDefaultSequences - 1) / kDefaultSequences);
+    const long budgetSec = envLong("MAC_FUZZ_BUDGET_SEC", kWallBudgetSec * blocks + seconds);
     const auto t0 = std::chrono::steady_clock::now();
+    if (budgetSec > 0)
+    {
+        gDeadline = t0 + std::chrono::seconds(budgetSec);
+    }
 
     struct SigStat
     {
@@ -2171,6 +2219,8 @@ TEST(MacModelFuzz, Campaign)
     std::map<std::string, SigStat> sigs;
     long run = 0, passed = 0, folded = 0, gate = 0, sf = 0, tail = 0, rs = 0, inv = 0, rt = 0,
          oq = 0, red = 0, stl = 0, belowFold = 0;
+    bool overBudget = false;
+    std::string budgetStop;
     for (long i = 0; i < seqs; ++i)
     {
         if (seconds && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(seconds))
@@ -2178,11 +2228,23 @@ TEST(MacModelFuzz, Campaign)
             break;
         }
         const uint64_t seed = static_cast<uint64_t>(firstSeed + i);
+        if (std::chrono::steady_clock::now() >= gDeadline)
+        {
+            overBudget = true;
+            budgetStop = "before seed " + std::to_string(seed);
+            break;
+        }
         const Params p = generate(seed, maxSize);
         const auto o = runIsolated(*client, p);
         if (o.sig == "FORK_FAILED")
         {
             ADD_FAILURE() << "seed " << seed << ": " << o.detail;
+            break;
+        }
+        if (o.sig == kBudgetSig)
+        {
+            overBudget = true;
+            budgetStop = "seed " + std::to_string(seed) + " " + o.detail;
             break;
         }
         ++run;
@@ -2260,11 +2322,19 @@ TEST(MacModelFuzz, Campaign)
     {
         EXPECT_TRUE(sigs.empty()) << sigs.size() << " failure signature(s); see [MacFuzz] lines";
     }
-    if (!seconds)
+    if (overBudget)
+    {
+        ADD_FAILURE() << "the campaign exceeded its wall-time budget of " << budgetSec
+                      << " s (MAC_FUZZ_BUDGET_SEC) after " << secs << " s: " << run << " of "
+                      << seqs << " sequences run, " << gBlockedChildren
+                      << " children blocked without using CPU (killed after " << kWallBackstopSec
+                      << " s each); stopped at " << budgetStop;
+    }
+    else if (!seconds)
     {
         EXPECT_EQ(run, seqs) << "the campaign stopped early";
     }
-    if (defaultCampaign)
+    if (defaultCampaign && !overBudget)
     {
         EXPECT_GT(folded, 0) << "no sequence engaged the fold";
         EXPECT_GE(belowFold, kMinBelowFoldReacks)

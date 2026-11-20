@@ -126,20 +126,29 @@ bool startsWithCondensedEntry(const chunkmac_map& macs)
     return offset == unsigned(-1);
 }
 
-// The record MegaClient's transfer cache holds for a WS upload whose chunk MACs reach `head`, as
-// Transfer::serialize writes it. With `poisonFold`, the condensed MAC is wrong but the map is
-// structurally valid: what a build without the fix could cache after a below-fold re-ack.
-std::string cachedUpload(::mega::MegaClient& client, const m_off_t head, const bool poisonFold)
+// The record MegaClient's transfer cache holds for a transfer of `type` whose chunk MACs reach
+// `head`, as Transfer::serialize writes it; an upload is a WS upload (fileno and session URL). The
+// chunk MACs are built the same way for both directions. With `poisonFold`, the condensed MAC is
+// wrong but the map is structurally valid: what a build without the fix could cache after a
+// below-fold re-ack. `cachedMacs`, if given, receives the chunk MACs written to the record.
+std::string cachedRecord(::mega::MegaClient& client,
+                         const ::mega::direction_t type,
+                         const m_off_t head,
+                         const bool poisonFold,
+                         chunkmac_map* const cachedMacs = nullptr)
 {
-    ::mega::Transfer t(&client, ::mega::PUT);
+    ::mega::Transfer t(&client, type);
     t.filekey.bytes.fill(0); // Transfer leaves filekey unset; serialize() writes it
     t.size = kFileSize;
     t.mtime = 1700000000;
     const auto key = testKey();
     std::copy(key.begin(), key.end(), t.transferkey.begin());
     t.ctriv = kCtrIv;
-    t.ws_fileno = kFileNo;
-    t.ws_session_url = kSessionUrl;
+    if (type == ::mega::PUT)
+    {
+        t.ws_fileno = kFileNo;
+        t.ws_session_url = kSessionUrl;
+    }
     t.lastaccesstime = 1700000000;
 
     SymmCipher cipher(key.data());
@@ -156,10 +165,20 @@ std::string cachedUpload(::mega::MegaClient& client, const m_off_t head, const b
         macs = poisoned;
     }
     t.chunkmacs = macs;
+    if (cachedMacs)
+    {
+        *cachedMacs = macs;
+    }
 
     std::string record;
     EXPECT_TRUE(t.serialize(&record));
     return record;
+}
+
+// The record of a WS upload (see cachedRecord).
+std::string cachedUpload(::mega::MegaClient& client, const m_off_t head, const bool poisonFold)
+{
+    return cachedRecord(client, ::mega::PUT, head, poisonFold);
 }
 
 // The parse rule of Transfer::unserialize in every build since record version 2 (the SDK-6820
@@ -361,4 +380,52 @@ TEST(TransferCacheMacMarker, MarkedFoldedUploadKeepsItsProgress)
     EXPECT_EQ(t->pos, kFoldedHead);
     EXPECT_EQ(t->ws_fileno, kFileNo);
     EXPECT_EQ(t->ws_session_url, kSessionUrl);
+}
+
+// Downloads never go through the WS merge, so the restart rule is for uploads only: a version-2
+// record of a download with folded chunk MACs keeps its progress, its chunk MACs and pos.
+TEST(TransferCacheMacMarker, UnmarkedFoldedDownloadKeepsItsProgress)
+{
+    ::mega::MegaApp app;
+    auto client = mt::makeClient(app);
+    chunkmac_map cached;
+    const auto record =
+        withVersion(cachedRecord(*client, ::mega::GET, kFoldedHead, false, &cached), 2);
+    ASSERT_TRUE(startsWithCondensedEntry(cached)) << "the cached download must be folded";
+
+    auto t = restore(*client, record);
+    ASSERT_TRUE(t);
+    EXPECT_EQ(t->type, ::mega::GET);
+    EXPECT_TRUE(startsWithCondensedEntry(t->chunkmacs));
+    EXPECT_EQ(t->chunkmacs.size(), cached.size());
+    SymmCipher cipher(testKey().data());
+    EXPECT_EQ(t->chunkmacs.macsmac(&cipher), cached.macsmac(&cipher));
+    EXPECT_EQ(t->pos, kFoldedHead);
+    EXPECT_EQ(t->progresscompleted, kFoldedHead);
+}
+
+// A truncated record is rejected without a crash: Transfer::unserialize returns nullptr for every
+// cut point after the local path, for a version-2 record with a fold (the one the restart rule
+// rewrites) and for a version-3 one. Cuts start after the local path because Transfer::unserialize
+// asserts in debug builds when the record ends within its first two fields.
+TEST(TransferCacheMacMarker, TruncatedRecordIsRejected)
+{
+    ::mega::MegaApp app;
+    auto client = mt::makeClient(app);
+    const auto marked = cachedUpload(*client, kFoldedHead, false);
+    for (const auto& record: {withVersion(marked, 2), marked})
+    {
+        CacheableReader r(record);
+        ::mega::direction_t type{};
+        std::string path;
+        ASSERT_TRUE(r.unserializedirection(type) && r.unserializestring(path));
+        const auto pathEnd = static_cast<size_t>(r.ptr - record.data());
+        size_t accepted = 0;
+        for (size_t cut = pathEnd; cut < record.size(); ++cut)
+        {
+            accepted += restore(*client, record.substr(0, cut)) ? 1 : 0;
+        }
+        EXPECT_EQ(accepted, 0u) << "cuts at " << pathEnd << ".." << record.size() - 1;
+        EXPECT_TRUE(restore(*client, record)) << "the whole record must still restore";
+    }
 }

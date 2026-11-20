@@ -139,18 +139,53 @@ size_t wsMergeChunks(chunkmac_map& into, chunkmac_map& acked)
     return into.finishedWsUploadChunks(acked);
 }
 
-// MegaClient::wsMergeDrainedChunkMacs for one drain holding the given acked chunks.
-size_t mergeDrain(UploadMacs& u, const std::vector<m_off_t>& acked)
+// Per-chunk MAC maps of acked chunks, computed before a watchdog window starts so that the window
+// times only the merge and the fold (chunk encryption is slow in debug builds and under valgrind).
+// Shared, because a timed-out worker is detached and may still use them.
+using AckedMacs = std::shared_ptr<std::vector<chunkmac_map>>;
+
+AckedMacs ackedMacsFor(SymmCipher& cipher, const std::vector<m_off_t>& acked)
 {
-    size_t ignored = 0;
+    auto macs = std::make_shared<std::vector<chunkmac_map>>();
+    macs->reserve(acked.size());
     for (const m_off_t pos: acked)
     {
-        auto m = ackedChunkMacs(u.cipher, pos);
+        macs->push_back(ackedChunkMacs(cipher, pos));
+    }
+    return macs;
+}
+
+// MegaClient::wsMergeDrainedChunkMacs for one drain holding the given chunk MACs. Returns the
+// entries it ignored.
+size_t mergeDrainOf(UploadMacs& u, std::vector<chunkmac_map>& drain)
+{
+    size_t ignored = 0;
+    for (auto& m: drain)
+    {
         ignored += wsMergeChunks(u.macs, m);
     }
     u.macs.updateContiguousProgress(kFileSize);
     u.macs.updateMacsmacProgress(&u.cipher);
     return ignored;
+}
+
+// One drain per chunk MAC, in order. Returns the entries it ignored.
+size_t mergeDrainPerAck(UploadMacs& u, std::vector<chunkmac_map>& acks)
+{
+    size_t ignored = 0;
+    for (auto& m: acks)
+    {
+        ignored += wsMergeChunks(u.macs, m);
+        u.macs.updateContiguousProgress(kFileSize);
+        u.macs.updateMacsmacProgress(&u.cipher);
+    }
+    return ignored;
+}
+
+// MegaClient::wsMergeDrainedChunkMacs for one drain holding the given acked chunks.
+size_t mergeDrain(UploadMacs& u, const std::vector<m_off_t>& acked)
+{
+    return mergeDrainOf(u, *ackedMacsFor(u.cipher, acked));
 }
 
 // One drain per ack, in order, for every chunk in [0, upTo).
@@ -246,10 +281,11 @@ TEST(ChunkMacMapFoldHang, ReackedChunkBelowFoldMustNotHangMerge)
     ASSERT_GT(fold, 786432);
 
     UploadMacs* const raw = u.get();
+    const AckedMacs drain = ackedMacsFor(raw->cipher, {786432});
     const bool returned = returnsWithin(
-        [raw]
+        [raw, drain]
         {
-            mergeDrain(*raw, {786432});
+            mergeDrainOf(*raw, *drain);
         });
     if (!returned)
     {
@@ -273,12 +309,18 @@ TEST(ChunkMacMapFoldHang, ReackedChunkZeroBelowFoldMustKeepMetaMacAndNotHang)
     ASSERT_EQ(u->macs.macsmac(&u->cipher), reference);
 
     UploadMacs* const raw = u.get();
-    ASSERT_TRUE(returnsWithin(
-        [raw]
+    const AckedMacs drain1 = ackedMacsFor(raw->cipher, {786432, 0, 131072});
+    bool returned = returnsWithin(
+        [raw, drain1]
         {
-            mergeDrain(*raw, {786432, 0, 131072});
-        }))
-        << "drain 1 was expected to return (chunk 0 takes branch 2)";
+            mergeDrainOf(*raw, *drain1);
+        });
+    if (!returned)
+    {
+        u.release(); // the timed-out thread still uses it
+        ADD_FAILURE() << "drain 1 was expected to return (chunk 0 takes branch 2)";
+        return;
+    }
     const int64_t afterDrain1 = u->macs.macsmac(&u->cipher);
     std::cout << "[fold] drain 1: fold " << fold << " -> " << firstKey(u->macs)
               << " entries=" << u->macs.size()
@@ -287,10 +329,11 @@ TEST(ChunkMacMapFoldHang, ReackedChunkZeroBelowFoldMustKeepMetaMacAndNotHang)
               << std::endl;
     EXPECT_EQ(afterDrain1, reference) << "the folded prefix no longer matches the file's chunks";
 
-    const bool returned = returnsWithin(
-        [raw]
+    const AckedMacs drain2 = ackedMacsFor(raw->cipher, {393216});
+    returned = returnsWithin(
+        [raw, drain2]
         {
-            mergeDrain(*raw, {393216});
+            mergeDrainOf(*raw, *drain2);
         });
     if (!returned)
     {
@@ -364,12 +407,19 @@ TEST(ChunkMacMapFoldHang, ReackedChunkAtFoldKeyMustKeepCondensedEntry)
 
     UploadMacs* const raw = u.get();
     const SharedCount ignored = sharedCount();
-    ASSERT_TRUE(returnsWithin(
-        [raw, fold, ignored]
+    const AckedMacs atFold = ackedMacsFor(raw->cipher, {fold});
+    bool returned = returnsWithin(
+        [raw, atFold, ignored]
         {
-            *ignored += mergeDrain(*raw, {fold});
-        }))
-        << "a re-ack at the fold key does not add an entry, so it was expected to return";
+            *ignored += mergeDrainOf(*raw, *atFold);
+        });
+    if (!returned)
+    {
+        u.release(); // the timed-out thread still uses it
+        ADD_FAILURE()
+            << "a re-ack at the fold key does not add an entry, so it was expected to return";
+        return;
+    }
     const int64_t after = u->macs.macsmac(&u->cipher);
     std::cout << "[fold] key==fold re-ack: fold=" << fold << " ignored=" << *ignored << " entries "
               << entries << "->" << u->macs.size() << " firstKey=" << firstKey(u->macs)
@@ -379,10 +429,11 @@ TEST(ChunkMacMapFoldHang, ReackedChunkAtFoldKeyMustKeepCondensedEntry)
     EXPECT_EQ(after, reference) << "the condensed entry was overwritten by a raw chunk MAC";
     EXPECT_EQ(u->macs.size(), entries);
 
-    const bool returned = returnsWithin(
-        [raw]
+    const AckedMacs belowFold = ackedMacsFor(raw->cipher, {786432});
+    returned = returnsWithin(
+        [raw, belowFold]
         {
-            mergeDrain(*raw, {786432});
+            mergeDrainOf(*raw, *belowFold);
         });
     if (!returned)
     {
@@ -414,24 +465,13 @@ TEST(ChunkMacMapFoldHang, WsMergeIgnoresBelowFoldReacksAndKeepsReferenceMetaMac)
     const size_t entries = u->macs.size();
     const auto prefix = chunkStarts(0, ChunkedHash::chunkceil(fold, kFileSize)); // [0, fold]
 
-    // The re-acked chunks' MACs are computed first, so that the watchdog times only the merge and
-    // the fold (encryption is slow under valgrind).
-    auto prefixMacs = std::make_shared<std::vector<chunkmac_map>>();
-    for (const m_off_t pos: prefix)
-    {
-        prefixMacs->push_back(ackedChunkMacs(u->cipher, pos));
-    }
     UploadMacs* const raw = u.get();
+    const AckedMacs prefixMacs = ackedMacsFor(raw->cipher, prefix);
     const SharedCount ignored = sharedCount();
     bool returned = returnsWithin(
         [raw, prefixMacs, ignored]
         {
-            for (auto& m: *prefixMacs)
-            {
-                *ignored += wsMergeChunks(raw->macs, m);
-            }
-            raw->macs.updateContiguousProgress(kFileSize);
-            raw->macs.updateMacsmacProgress(&raw->cipher);
+            *ignored += mergeDrainOf(*raw, *prefixMacs);
         });
     if (!returned)
     {
@@ -452,10 +492,11 @@ TEST(ChunkMacMapFoldHang, WsMergeIgnoresBelowFoldReacksAndKeepsReferenceMetaMac)
 
     for (const m_off_t pos: prefix)
     {
+        const AckedMacs drain = ackedMacsFor(raw->cipher, {pos});
         returned = returnsWithin(
-            [raw, pos]
+            [raw, drain]
             {
-                mergeDrain(*raw, {pos});
+                mergeDrainOf(*raw, *drain);
             });
         if (!returned)
         {
@@ -482,13 +523,12 @@ TEST(ChunkMacMapFoldHang, WsMergeKeepsFirstAcceptedMacWhenBelowFoldReackDiffers)
 
     UploadMacs* const raw = u.get();
     const SharedCount ignored = sharedCount();
+    const AckedMacs changed = std::make_shared<std::vector<chunkmac_map>>();
+    changed->push_back(modifiedChunkMacs(raw->cipher, 786432));
     const bool returned = returnsWithin(
-        [raw, ignored]
+        [raw, changed, ignored]
         {
-            auto changed = modifiedChunkMacs(raw->cipher, 786432);
-            *ignored += wsMergeChunks(raw->macs, changed);
-            raw->macs.updateContiguousProgress(kFileSize);
-            raw->macs.updateMacsmacProgress(&raw->cipher);
+            *ignored += mergeDrainOf(*raw, *changed);
         });
     if (!returned)
     {
@@ -513,12 +553,12 @@ TEST(ChunkMacMapFoldHang, FoldLoopHealsBelowFoldEntryInsteadOfSpinning)
     const m_off_t fold = firstKey(u->macs);
 
     UploadMacs* const raw = u.get();
+    const AckedMacs stray = ackedMacsFor(raw->cipher, {786432, 0, 131072});
     const bool returned = returnsWithin(
-        [raw]
+        [raw, stray]
         {
-            for (const m_off_t pos: {m_off_t{786432}, m_off_t{0}, m_off_t{131072}})
+            for (auto& m: *stray)
             {
-                auto m = ackedChunkMacs(raw->cipher, pos);
                 raw->macs.finishedUploadChunksForTesting(m); // no below-fold filter
             }
             raw->macs.updateContiguousProgress(kFileSize);
@@ -552,11 +592,12 @@ TEST(ChunkMacMapFoldHang, FoldLoopReportsOverwrittenCondensedEntryAsMissing)
     ASSERT_TRUE(u->macs.coversWholeFile(kResumeHead));
 
     UploadMacs* const raw = u.get();
+    const AckedMacs atFold = ackedMacsFor(raw->cipher, {fold});
     bool returned = returnsWithin(
-        [raw, fold]
+        [raw, atFold]
         {
-            auto m = ackedChunkMacs(raw->cipher, fold);
-            raw->macs.finishedUploadChunksForTesting(m); // overwrites the condensed entry
+            // Overwrites the condensed entry.
+            raw->macs.finishedUploadChunksForTesting(atFold->front());
             raw->macs.updateContiguousProgress(kFileSize);
             raw->macs.updateMacsmacProgress(&raw->cipher);
         });
@@ -574,13 +615,11 @@ TEST(ChunkMacMapFoldHang, FoldLoopReportsOverwrittenCondensedEntryAsMissing)
     EXPECT_EQ(lost.firstMissing, 0);
 
     // The rest of the file is acked through the WS merge: no spin, and the prefix stays missing.
+    const AckedMacs rest = ackedMacsFor(raw->cipher, chunkStarts(kResumeHead, kFileSize));
     returned = returnsWithin(
-        [raw]
+        [raw, rest]
         {
-            for (const m_off_t pos: chunkStarts(kResumeHead, kFileSize))
-            {
-                mergeDrain(*raw, {pos});
-            }
+            mergeDrainPerAck(*raw, *rest);
         },
         std::chrono::seconds(10));
     if (!returned)
@@ -608,14 +647,15 @@ TEST(ChunkMacMapFoldHang, FoldLoopDoesNotFoldPastAHole)
     ASSERT_TRUE(u->macs.dropChunkMacForTesting(next));
 
     UploadMacs* const raw = u.get();
+    const AckedMacs pastHole =
+        ackedMacsFor(raw->cipher, chunkStarts(kResumeHead, kResumeHead + 8 * kMiB));
     bool returned = returnsWithin(
-        [raw]
+        [raw, pastHole]
         {
             // Acks past the hole, folding with the progresscontiguous of the full prefix (no
             // updateContiguousProgress): the loop condition holds, the next entry is not adjacent.
-            for (const m_off_t pos: chunkStarts(kResumeHead, kResumeHead + 8 * kMiB))
+            for (auto& m: *pastHole)
             {
-                auto m = ackedChunkMacs(raw->cipher, pos);
                 raw->macs.finishedUploadChunksForTesting(m);
                 raw->macs.updateMacsmacProgress(&raw->cipher);
             }
@@ -630,14 +670,17 @@ TEST(ChunkMacMapFoldHang, FoldLoopDoesNotFoldPastAHole)
               << firstKey(u->macs) << " entries " << entries << "->" << u->macs.size() << std::endl;
     ASSERT_EQ(firstKey(u->macs), fold) << "the fold must stop at the hole";
 
+    // The missing chunk, then the rest of the file, one drain per ack.
+    std::vector<m_off_t> rest{next};
+    for (const m_off_t pos: chunkStarts(kResumeHead + 8 * kMiB, kFileSize))
+    {
+        rest.push_back(pos);
+    }
+    const AckedMacs restMacs = ackedMacsFor(raw->cipher, rest);
     returned = returnsWithin(
-        [raw, next]
+        [raw, restMacs]
         {
-            mergeDrain(*raw, {next});
-            for (const m_off_t pos: chunkStarts(kResumeHead + 8 * kMiB, kFileSize))
-            {
-                mergeDrain(*raw, {pos});
-            }
+            mergeDrainPerAck(*raw, *restMacs);
         },
         std::chrono::seconds(10));
     if (!returned)
@@ -676,13 +719,12 @@ TEST(ChunkMacMapFoldHang, RestoredCacheWithBelowFoldEntryHealsAndKeepsMetaMac)
     EXPECT_EQ(pos, kResumeHead);
 
     UploadMacs* const raw = u.get();
+    // The resumed attempt sends [head, size).
+    const AckedMacs resumed = ackedMacsFor(raw->cipher, chunkStarts(kResumeHead, kFileSize));
     const bool returned = returnsWithin(
-        [raw]
+        [raw, resumed]
         {
-            for (const m_off_t p: chunkStarts(kResumeHead, kFileSize))
-            {
-                mergeDrain(*raw, {p}); // the resumed attempt sends [head, size)
-            }
+            mergeDrainPerAck(*raw, *resumed);
         },
         std::chrono::seconds(10));
     if (!returned)
@@ -829,10 +871,11 @@ TEST(ChunkMacMapFoldHang, ResumedWsGapRequeueOfRestoredPrefixMustNotHangOrCorrup
     for (const auto& c: gaps)
     {
         const m_off_t pos = c.pos;
+        const AckedMacs drain = ackedMacsFor(raw->cipher, {pos});
         const bool returned = returnsWithin(
-            [raw, pos, ignored]
+            [raw, drain, ignored]
             {
-                *ignored += mergeDrain(*raw, {pos});
+                *ignored += mergeDrainOf(*raw, *drain);
             });
         if (!returned)
         {
@@ -905,10 +948,11 @@ TEST(ChunkMacMapFoldHang, FreshWsUploadOpcode2ChunkRequeueMustNotHangMerge)
               << " fold=" << firstKey(u->macs) << " re-queued chunk=" << gaps[0].pos << std::endl;
 
     UploadMacs* const raw = u.get();
+    const AckedMacs drain = ackedMacsFor(raw->cipher, {opcode2Chunk});
     const bool returned = returnsWithin(
-        [raw]
+        [raw, drain]
         {
-            mergeDrain(*raw, {opcode2Chunk});
+            mergeDrainOf(*raw, *drain);
         });
     if (!returned)
     {
