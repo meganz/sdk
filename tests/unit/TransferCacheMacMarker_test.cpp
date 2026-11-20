@@ -423,7 +423,7 @@ TEST(TransferCacheMacMarker, TruncatedRecordIsRejected)
         size_t accepted = 0;
         for (size_t cut = pathEnd; cut < record.size(); ++cut)
         {
-            accepted += restore(*client, record.substr(0, cut)) ? 1 : 0;
+            accepted += restore(*client, record.substr(0, cut)) ? 1u : 0u;
         }
         EXPECT_EQ(accepted, 0u) << "cuts at " << pathEnd << ".." << record.size() - 1;
         EXPECT_TRUE(restore(*client, record)) << "the whole record must still restore";
