@@ -15,4 +15,8 @@ target_sources(test_integration
     benchmark/BenchmarkRunners.cpp
     benchmark/headers/SdkBenchmarkTest.h
     benchmark/SdkBenchmarkTest.cpp
+    # Restart-resume (RR) family, SDK-6775: the row and axes shared with the WS restore cells,
+    # and the HTTP-upload driver (runs in builds without MEGA_USE_WSUPLOAD, skips in the others).
+    benchmark/headers/RestartResumeBench.h
+    benchmark/SdkRrLegacy_test.cpp
 )

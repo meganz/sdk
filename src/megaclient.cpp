@@ -19773,9 +19773,30 @@ bool MegaClient::startxfer(direction_t d, File* f, TransferDbCommitter& committe
 
             t->skipserialization = donotpersist;
 
+#if defined(MEGASDK_DEBUG_TEST_HOOKS_ENABLED) && defined(MEGA_USE_WSUPLOAD)
+            const m_time_t lastAccessBeforeForTesting = t->lastaccesstime; // 0: new Transfer
+#endif
             t->lastaccesstime = currentTime;
             t->tag = tag;
             f->tag = tag;
+#if defined(MEGASDK_DEBUG_TEST_HOOKS_ENABLED) && defined(MEGA_USE_WSUPLOAD)
+            // SDK-6775 R2a / restart oracle: an upload restored from the transfer cache, its last
+            // access time before and after this point, and a fingerprint of its key and IV (never
+            // the key itself).
+            if (d == PUT && lastAccessBeforeForTesting)
+            {
+                DEBUG_TEST_HOOK_TRANSFER_RESTORED(
+                    t->tag,
+                    lastAccessBeforeForTesting,
+                    t->lastaccesstime,
+                    !t->ws_session_url.empty(),
+                    ws::UploadEngine::keyFpForTesting(t->transferkey.data(),
+                                                      t->transferkey.size(),
+                                                      t->ctriv),
+                    SymmCipher::isZeroKey(t->transferkey.data(), t->transferkey.size()),
+                    t->ctriv == 0);
+            }
+#endif
             t->transfers_it = multi_transfers[d].insert(pair<FileFingerprint*, Transfer*>((FileFingerprint*)t, t));
 
             f->file_it = t->files.insert(t->files.end(), f);

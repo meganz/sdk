@@ -1990,6 +1990,137 @@ void UploadEngine::Impl::bumpQueueVersion()
     }
 }
 
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+// ========== SDK-6775 test seams ==========
+
+UploadEngine::RestoreSnapshotForTesting UploadEngine::Impl::getRestoreSnapshotForTesting() const
+{
+    using Snapshot = UploadEngine::RestoreSnapshotForTesting;
+    Snapshot out;
+    std::lock_guard<std::mutex> g(uploadMutex);
+    const dstime nowDs = SteadyTime::ds();
+    const auto ageDs = [nowDs](const dstime stamp) -> dstime
+    {
+        return stamp ? std::max<dstime>(0, SteadyTime::difference(nowDs, stamp)) : -1;
+    };
+
+    out.found = true;
+    out.admissionVariant = 0; // no admission yet
+    out.bounds = poolMgr.classBoundsForTestingLocked();
+    out.refreshPoolsCount = poolMgr.mRefreshPoolsCount;
+    out.hwm = poolMgr.mHwm;
+
+    for (const auto& p: poolMgr.mPools)
+    {
+        if (!p)
+        {
+            continue;
+        }
+        Snapshot::Pool ps;
+        ps.url = p->mUrl;
+        ps.urlh = urlHashForTesting(p->mUrl);
+        ps.pinned = p->mPinned;
+        ps.retiring = p->mRetiring;
+        // A live class pool's minimum size falls in its own class.
+        ps.cls = p->mPinned || p->mRetiring ?
+                     -1 :
+                     WsPoolMgr::classOfSizeForTesting(out.bounds, p->mMinFileSize);
+        ps.targetConns = p->mNumberOfConnections;
+        ps.activeThreads = static_cast<unsigned>(p->mActiveThreads.size());
+        ps.hasUploadingFile = p->mUploadingFile != nullptr;
+        ps.numPoolFiles = p->mNumPoolFiles;
+        for (const WsConn* const c: p->mConns)
+        {
+            if (!c)
+            {
+                continue;
+            }
+            Snapshot::Conn cs;
+            const auto state = c->readyState.load(std::memory_order_relaxed);
+            cs.localPort = c->mLocalPortForTesting.load(std::memory_order_relaxed);
+            cs.readyState = static_cast<int>(state);
+            cs.forceReconnect = c->mForceReconnect.load(std::memory_order_relaxed);
+            cs.inFlightChunks = static_cast<unsigned>(c->mChunksInFlight.size());
+            for (const auto& inFlight: c->mChunksInFlight)
+            {
+                cs.inFlightBytes += static_cast<std::uint64_t>(inFlight.first.len);
+            }
+            cs.lastInboundAgeDs = ageDs(c->mLastInboundFrameDs.load(std::memory_order_relaxed));
+            cs.lastSendAgeDs = ageDs(c->mLastSendProgressDs.load(std::memory_order_relaxed));
+            if (state == WsConn::ReadyState::OPEN)
+            {
+                ++ps.openConns;
+                ps.boutBytes += cs.inFlightBytes;
+            }
+            ps.conns.push_back(cs);
+        }
+        out.pools.push_back(std::move(ps));
+    }
+
+    for (const WsUploadFile* const f: fileList)
+    {
+        if (!f)
+        {
+            continue;
+        }
+        Snapshot::File fs;
+        fs.fileno = f->fileno();
+        fs.tag = f->transfer().tag;
+        fs.hinted = !f->sessionUrlHint().empty();
+        if (f->mPool)
+        {
+            fs.urlh = urlHashForTesting(f->mPool->mUrl);
+        }
+        else if (fs.hinted)
+        {
+            fs.urlh = urlHashForTesting(f->sessionUrlHint());
+        }
+        fs.size = f->size();
+        fs.cls = WsPoolMgr::classOfSizeForTesting(out.bounds, f->size());
+        fs.paused = f->userPausedForTesting();
+        fs.quotaHeld = f->quotaHeldForTesting();
+        fs.bound = f->hasPool();
+        fs.confirmed = f->bytesConfirmed();
+        fs.keySnapshotted = f->keySnapshottedForTesting();
+        if (fs.keySnapshotted)
+        {
+            fs.keyFp =
+                keyFpForTesting(f->transferKey().data(), f->transferKey().size(), f->ctrIv());
+            fs.keyZero = SymmCipher::isZeroKey(f->transferKey().data(), f->transferKey().size());
+            fs.ivZero = f->ctrIv() == 0;
+        }
+        out.files.push_back(std::move(fs));
+    }
+    return out;
+}
+
+void UploadEngine::Impl::resetHighWaterMarksForTesting()
+{
+    std::lock_guard<std::mutex> g(uploadMutex);
+    poolMgr.mHwm = UploadEngine::RestoreHwmForTesting{};
+}
+
+// Clears only the success-side throttle stamp, then runs the production refreshPools() (the
+// failure backoff and the in-flight latch still apply).
+bool UploadEngine::Impl::forceRefreshPoolsForTesting()
+{
+    std::lock_guard<std::mutex> g(uploadMutex);
+    const auto before = poolMgr.mRefreshPoolsCount;
+    poolMgr.mLastRefreshStartedDs = 0;
+    poolMgr.refreshPools();
+    return poolMgr.mRefreshPoolsCount > before;
+}
+
+// start() supports a prior stop() on the same object: it joins the stopped manager and pool
+// threads outside uploadMutex, clears the stop flags and starts a new manager. Client thread
+// only (start() marks the client-owned quota ledger dirty).
+void UploadEngine::Impl::restartEngineForTesting()
+{
+    stop();
+    start();
+}
+#endif
+
 } // namespace ws
 } // namespace mega
 

@@ -360,6 +360,11 @@ struct WsConn
     // uploadMutex released), relaxed = value not a sync signal.
     std::atomic<dstime> mLastSendProgressDs{0};
     std::atomic<bool> mForceReconnect{false};
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+    // SDK-6775: local TCP port of the current handshake (CURLINFO_LOCAL_PORT at onopen; the
+    // worker writes it, E1 reads it under uploadMutex).
+    std::atomic<std::uint16_t> mLocalPortForTesting{0};
+#endif
 
     // Goodput-saturation gate (SDK-5360, amendment A): per-conn send-buffer backpressure
     // signal. The pool WORKER stores it (relaxed): true at the !haveSpace() check point

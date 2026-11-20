@@ -26,6 +26,9 @@
 #ifdef MEGA_USE_WSUPLOAD
 
 #include "mega/transfer/ws/ws_pool_mgr.h"
+// MEGASDK_DEBUG_TEST_HOOKS_ENABLED and the DEBUG_TEST_HOOK_* seams (WS manager poll): without
+// this include the hook guard is silently false in this TU.
+#include "mega/testhooks.h"
 
 // File-internal types shared with wsupload.cpp (WsPool, SteadyTime,
 // ScopedUnlock, WSUPLOAD_CURL_MULTI_POLL_MS, WSUPLOAD_TRACE). SDK-internal

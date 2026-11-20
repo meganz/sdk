@@ -787,6 +787,16 @@ private:
     // Caller must hold uploadMutex. Does NOT cycle nextIt back to begin() on end() —
     // callers that need that semantics must follow up with cycleNextIt().
     void eraseFromFileListLocked(WsUploadFile* f);
+
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+
+public:
+    // SDK-6775 test seams; bodies appended to wsupload_engine.cpp.
+    UploadEngine::RestoreSnapshotForTesting getRestoreSnapshotForTesting() const;
+    void resetHighWaterMarksForTesting();
+    bool forceRefreshPoolsForTesting();
+    void restartEngineForTesting();
+#endif
 };
 
 } // namespace ws

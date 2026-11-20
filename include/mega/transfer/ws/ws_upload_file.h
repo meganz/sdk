@@ -121,7 +121,28 @@ public:
     {
         mTransferKey = t.transferkey;
         mCtrIv = t.ctriv;
+#ifndef NDEBUG
+        mKeySnapshottedForTesting = true;
+#endif
     }
+
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+    // SDK-6775 E1 (UploadEngine::getRestoreSnapshotForTesting), under uploadMutex.
+    bool keySnapshottedForTesting() const noexcept
+    {
+        return mKeySnapshottedForTesting;
+    }
+
+    bool userPausedForTesting() const noexcept
+    {
+        return mPaused;
+    }
+
+    bool quotaHeldForTesting() const noexcept
+    {
+        return mQuotaHeld;
+    }
+#endif
 
     const std::array<byte, SymmCipher::KEYLENGTH>& transferKey() const noexcept
     {
@@ -788,6 +809,9 @@ private:
     LocalPath mLocalPath; // set in constructor
     std::array<byte, SymmCipher::KEYLENGTH> mTransferKey{}; // set in snapshotCryptoMaterial()
     int64_t mCtrIv{0};
+#ifndef NDEBUG
+    bool mKeySnapshottedForTesting{false}; // snapshotCryptoMaterial() ran at least once
+#endif
     std::unique_ptr<FileAccess> mFA{}; // blocking-opened on first read
     // Atomic so readers that do not hold engineMutex (e.g. the workGeneration() accessor
     // at wsupload.cpp ~700) observe a well-defined value. Writers still serialise via

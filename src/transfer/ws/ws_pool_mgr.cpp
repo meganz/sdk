@@ -488,7 +488,15 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
             pool->setPoolNumConn(1);
         }
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6775 seam: a test may age the pool past POOLFRESHNESS (same comparison).
+        dstime poolFreshnessAgeDs =
+            SteadyTime::difference(impl.currentTime, pool->mPoolCreationTime);
+        DEBUG_TEST_HOOK_WS_POOL_FRESHNESS_AGE_DS(pool, poolFreshnessAgeDs);
+        if (poolFreshnessAgeDs > POOLFRESHNESS)
+#else
         if (SteadyTime::difference(impl.currentTime, pool->mPoolCreationTime) > POOLFRESHNESS)
+#endif
             refreshPools();
 
         // S16 Lever C: a recent budget ASK counts as activity for the refresh decision (an
@@ -639,6 +647,11 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
         }
 
     }
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // SDK-6775 engine-side high-water marks (O(pools + connections), under uploadMutex).
+    updateRestoreHwmLocked();
+#endif
 
     // Tail-completion watchdog (SDK-5360 fu8 Session 9; reworked S11 to a PER-FILE clock).
     // Companion to the ack-stall guard for the state it structurally cannot see: a file whose
@@ -1302,6 +1315,138 @@ unsigned char WsPoolMgr::pinnedPoolConnectionLimit() const
 {
     return mImpl->poolConnectionLimit();
 }
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+// ========== SDK-6775 test seams ==========
+
+std::vector<m_off_t> WsPoolMgr::classBoundsForTestingLocked() const
+{
+    std::vector<std::pair<m_off_t, m_off_t>> ranges; // {min, max} of the live class pools
+    for (const auto& p: mPools)
+    {
+        if (p && !p->mPinned && !p->mRetiring)
+        {
+            ranges.emplace_back(p->mMinFileSize, p->mMaxFileSize);
+        }
+    }
+    std::sort(ranges.begin(), ranges.end());
+    std::vector<m_off_t> bounds;
+    bounds.reserve(ranges.size());
+    for (const auto& r: ranges)
+    {
+        bounds.push_back(r.second);
+    }
+    return bounds;
+}
+
+int WsPoolMgr::classOfSizeForTesting(const std::vector<m_off_t>& bounds, const m_off_t size)
+{
+    for (std::size_t i = 0; i < bounds.size(); ++i)
+    {
+        if (!bounds[i] || size < bounds[i])
+        {
+            return static_cast<int>(i);
+        }
+    }
+    return bounds.empty() ? -1 : static_cast<int>(bounds.size() - 1);
+}
+
+void WsPoolMgr::updateRestoreHwmLocked()
+{
+    const std::vector<m_off_t> bounds = classBoundsForTestingLocked();
+    std::vector<unsigned> headsPerClass(bounds.size(), 0);
+    std::vector<const std::string*> pinnedSendingUrls;
+    std::vector<std::uint32_t> filesInFlight;
+    unsigned pools = 0;
+    unsigned classPools = 0;
+    unsigned pinnedPools = 0;
+    unsigned pinnedSending = 0;
+    unsigned openClass = 0;
+    unsigned openPinned = 0;
+    unsigned poolsWithOpen = 0;
+    unsigned retiringWithWork = 0;
+    for (const auto& p: mPools)
+    {
+        if (!p)
+        {
+            continue;
+        }
+        ++pools;
+        unsigned open = 0;
+        for (const WsConn* const c: p->mConns)
+        {
+            if (!c)
+            {
+                continue;
+            }
+            if (c->readyState.load(std::memory_order_relaxed) == WsConn::ReadyState::OPEN)
+            {
+                ++open;
+            }
+            for (const auto& inFlight: c->mChunksInFlight)
+            {
+                if (std::find(filesInFlight.begin(), filesInFlight.end(), inFlight.first.fileno) ==
+                    filesInFlight.end())
+                {
+                    filesInFlight.push_back(inFlight.first.fileno);
+                }
+            }
+        }
+        (p->mPinned ? pinnedPools : classPools) += 1;
+        (p->mPinned ? openPinned : openClass) += open;
+        poolsWithOpen += open ? 1 : 0;
+        if (p->mUploadingFile && open)
+        {
+            const int cls = classOfSizeForTesting(bounds, p->mUploadingFile->size());
+            if (cls >= 0)
+            {
+                ++headsPerClass[static_cast<std::size_t>(cls)];
+            }
+            if (p->mPinned)
+            {
+                ++pinnedSending;
+                if (std::none_of(pinnedSendingUrls.begin(),
+                                 pinnedSendingUrls.end(),
+                                 [&p](const std::string* u)
+                                 {
+                                     return *u == p->mUrl;
+                                 }))
+                {
+                    pinnedSendingUrls.push_back(&p->mUrl);
+                }
+            }
+        }
+        if (p->mRetiring && !poolHasNoWork(*p))
+        {
+            ++retiringWithWork;
+        }
+    }
+
+    const auto raise = [](unsigned& mark, const std::size_t value)
+    {
+        if (value > mark)
+        {
+            mark = static_cast<unsigned>(value);
+        }
+    };
+    raise(mHwm.hwmPools, pools);
+    raise(mHwm.hwmClassPools, classPools);
+    raise(mHwm.hwmPinnedPools, pinnedPools);
+    raise(mHwm.hwmPinnedUrlsWithWork, pinnedSendingUrls.size());
+    raise(mHwm.hwmPinnedSending, pinnedSending);
+    raise(mHwm.hwmOpenConnsClass, openClass);
+    raise(mHwm.hwmOpenConnsPinned, openPinned);
+    raise(mHwm.hwmOpenConnsTotal, openClass + openPinned);
+    raise(mHwm.hwmPoolsWithOpenConns, poolsWithOpen);
+    raise(mHwm.hwmFilesWithBytesInFlight, filesInFlight.size());
+    raise(mHwm.hwmRetiringPoolsWithWork, retiringWithWork);
+    for (const unsigned heads: headsPerClass)
+    {
+        raise(mHwm.hwmHeadsPerClass, heads);
+    }
+    ++mHwm.passes;
+}
+#endif
 
 } // namespace ws
 } // namespace mega

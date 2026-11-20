@@ -1922,6 +1922,11 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
                              << "] [failedForDs=" << failedForDs << "] [this = " << this << "]";
                     ScopedUnlock unlock(lk);
                     mImpl->invalidatePinnedSessionUrl(mUrl);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                    // SDK-6775 observer (worker, uploadMutex released).
+                    DEBUG_TEST_HOOK_WS_PINNED_INVALIDATED(UploadEngine::urlHashForTesting(mUrl),
+                                                          "handshake");
+#endif
                     continue;
                 }
 

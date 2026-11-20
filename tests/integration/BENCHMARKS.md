@@ -311,6 +311,122 @@ The framework module (`tests/integration/bench_framework/`) provides reusable he
 Future `SdkBenchmarkDownload*` cells can be added with ≤20 LOC of integration by reusing
 these helpers; see `tests/integration/benchmark/` for the existing `SdkBenchmark*` patterns.
 
+## Restart-resume (RR) family (SDK-6775)
+
+Restored uploads after an app restart (hard quit with uploads in progress, relaunch on the same
+cache) against the same files uploaded fresh. The restore must reach fresh-session WS
+performance (far above legacy) with bounded connections: at most one admitted restored file per
+size class, no false ack-stall fire, completed pinned pools retired. The cells are the local
+growth cells of `SdkWsUploadRestoreTest` (`wsupload/SdkWsUploadRestore_test.cpp`); they need a
+Debug build (test hooks) with `MEGA_USE_WSUPLOAD` and skip otherwise. The legacy (HTTP upload)
+arm of the `G_Restore` cells is `SdkRrLegacyTest.G_Restore` (`benchmark/SdkRrLegacy_test.cpp`),
+which runs only in a Debug build without `MEGA_USE_WSUPLOAD`.
+
+| RR cell | Test | Shape | Network (measured process) | Window |
+|---|---|---|---|---|
+| `GRestore` (RR-G4) | `G_Restore` | N=25, C=8, S=24 MiB, PRE=5 MiB | netem 20 Mbit/s (`rr20m`) | 480 s |
+| `GRestore_C3` (mobile) | `G_Restore` | as `GRestore` at C=3 | `rr20m` | 480 s |
+| `G8` | `G_Restore` | N=4, C=8, S=8 MiB, PRE=5 MiB | 1 Mbit/s (`rr1m`) | 480 s |
+| `RFast` | `G_Restore` | N=20, C=8, S=20 MiB, PRE=5 MiB | unshaped | 480 s |
+| `RSlow` | `G_Restore` | N=20, C=8, S=50 MiB, PRE=5 MiB | 10 Mbit/s (`rr10m`) | 1200 s |
+| `GMixed` | `G_Mixed` | 12 restored, 6 per live size class (2 classes), C=8, PRE=2 MiB | `rr20m` | 480 s |
+| `BMixclass` | `B_Mixclass` | 6 restored + 6 fresh in one class, S=24 MiB, PRE=5 MiB | `rr20m` | 480 s |
+| `Mixed` (RR-Mixed) | `RR_Mixed` | 20 restored (S=24 MiB, PRE=5 MiB) waiting + 1000 × 128 KiB fresh, C=8 | `rr20m` | 1200 s |
+
+`Mixed` (extended-local, `R6775_EXTENDED=1`) checks at steady state and after
+`setMaxConnections(4)` and `(8)` that every waiting restored pool holds one parked thread and no
+connection (restored pools busy beyond the size classes = no waiting state), and carries the
+mixed workload's throughput (restored and small bytes) and the MassNotify-relevant counters
+(`preflight_peak`, `action_queue_peak`, `refreshes`) plus `small_*` / `r5_*` fields.
+
+Size classes come from the live USC bounds (5 MiB / 1 TiB on the test account: two usable
+classes), never from constants. The `rr*` profiles are network-layer rates in
+`scripts/ci/net_profiles.env`; `RR_SHAPE=<profile|none>` overrides a cell's profile.
+
+**Twins.** `restore` (the default) and `fresh`: the same files uploaded fresh in one process under
+the same shape, the same-session reference of the restore cell.
+
+**Two-process driver.** `bash tests/integration/run_bench.sh --rr <cell> <n> [restore|fresh] [K=V ...]`
+runs `n` samples, strictly one process at a time:
+
+- restore: process 1 (unshaped, `R6775_PHASE=stage`) stages the files on distinct pool URLs at
+  C=1 under a cap, fills them to the quit point (below), writes `stage.txt` + `session.txt` into
+  a fresh `R6775_DIR` and hard-quits; process 2 (`R6775_PHASE=restore`, under the cell's netem profile)
+  relaunches on that cache and is the measured process: `rss_max_kb` is its own peak and
+  `rss_delta_kb` / CPU are taken from the release point, so the staging peak and the hard-quit
+  leak never reach the row;
+- fresh: one process (`R6775_TWIN=fresh`, peak RSS reset at its start through
+  `/proc/self/clear_refs`).
+
+**Quit point (every arm).** Confirmed bytes move in whole chunks. T = the first chunk boundary at
+or above PRE (5.5 MiB for PRE = 5 MiB). Each staged file is filled alone (the others paused) and
+paused at T: an HTTP upload when its confirmed bytes reach T (the pause drops its request in
+flight), a WS upload when the bytes handed to its pool (E1 confirmed + bytes in flight) reach T
+(a paused WS file still completes the chunks already handed off). Then every file is resumed
+under a 16 kB/s cap, so no further chunk completes before the quit. The quit point is read last
+thing before the quit and must lie in [T, T + one chunk] (6.5 MiB for PRE = 5 MiB), else
+INVALID_STAGING. A WS cell fills at 4 MB/s until 2 MiB below T and at 1 MB/s after; the HTTP arm
+at 1 MB/s (its request size follows the measured speed, so a request covers one chunk near T).
+
+The account is env index `R6775_ACCOUNT` (default 2), never the fixture's accounts (their
+clean-up purges the cloud drive). `R6775_ARM` (default `a2`) names the build's arm in the row.
+`scripts/ci/netem_profile.sh` forwards only `MEGA_*` through sudo, so the driver passes the
+cell's `R6775_*` variables as `env` arguments. `K=V` arguments override the cell's shape.
+
+**Rows.** One JSON line per sample in `rr_<cell>_<twin>.jsonl` (`$BENCH_COLLECT_DIR`, default
+`$HOME/mega_tests/rr_bench`), and after each sample the consolidated `rr_<cell>_<twin>.json`
+(`{"schema_version":3,"cells":[...]}`, the form of `bench_report_<PID>.json`). Name the `.json`
+in a manifest: `aggregate_bench.py` and `rss_equiv_check.py` load it at any n, while a one-line
+JSONL loads as zero rows. A row:
+
+```json
+{"schema_version":3,"name":"RR_GRestore","cell_id":"RR_GRestore:restore","rr_cell":"GRestore",
+ "rr_twin":"restore","direction":"upload","file_size_mib":24,"connections":8,
+ "duration_ms":190000,"aggregate_kbps":2500.0,"user_cpu_ms":41000,"sys_cpu_ms":9000,
+ "rss_delta_kb":30000,"rss_max_kb":180000,"ttfc_ms":15000,"kendall_tau":0.9,"fires":0,
+ "completed":25,"activeFilesMax":25,"filesWithProgressMax":2,"connsInUseMax":24,"wsEngine":1,
+ "hwmPools":4,"hwmPinnedPools":25,"wsOpenConns":24,"preflight_peak":3,"action_queue_peak":40,
+ "bounds":{"found":true,"admissionVariant":1,"classes":2,"hwmAdmittedPerClass":1,
+           "hwmHeadsPerClass":2,"hwmPinnedSending":1,"hwmPinnedUrlsWithWork":2,
+           "hwmOpenConnsPinned":16,"hwmOpenConnsTotal":24,"hwmPoolsWithOpenConns":3,
+           "maxOpenPinnedWaiting":0,"handoffGapMsMedian":900},
+ "quit_point_target_bytes":5767168,"quit_point_bytes":[5767168,5767168,...]}
+```
+
+- `name` is the same for both twins, so `aggregate_bench.py` pairs a restore cell with its fresh
+  twin; `cell_id` (`RR_<cell>:<twin>`) tells them apart, and the driver refuses to append a row
+  to a JSONL that holds another cell id.
+- Aggregator axes: `duration_ms` (release to the last completion, or the window end),
+  `aggregate_kbps` (KiB/s over the bytes uploaded after the quit point), `rss_max_kb`,
+  `rss_delta_kb`, `user_cpu_ms`, `sys_cpu_ms`. The row also carries the cell's own fields (TTFC, Kendall tau of completion vs
+  queue order, fires, the retirement linger, the MO result).
+- Comparable axes, measured the same way on every arm (one client-thread walk per second from
+  the release): `activeFilesMax` (uploads in `STATE_ACTIVE`), `filesWithProgressMax` (uploads
+  whose confirmed bytes advanced since the previous walk), `connsInUseMax` (the connections of the
+  upload TransferSlots plus the OPEN connections of the WS engine's pools).
+- `bounds`: the engine high-water marks of the restore (E1) plus `handoffGapMsMedian` (admission
+  to the first credit of that file). `found=false` means not measured, never a pass or a failure.
+- Legacy rows (`wsEngine:0`, `arm:"legacy"`): the same keys and cell id; every WS axis (`fires`,
+  `hwmPools`, `hwmPinnedPools`, `wsOpenConns`, the `bounds` values, `preflight_peak`, ...) is a
+  structural 0 (no WS engine), and `bounds.found` is false. The comparable axes are measured.
+- `quit_point_bytes`: each staged file's confirmed bytes at the quit, in file order (0 on a fresh
+  twin); `quit_point_target_bytes`: T for (PRE, S).
+
+**Comparisons.** Restore cells: candidate rows against the pre-fix arm and legacy (manifest as in
+"Benchmarking a branch vs develop"); fresh twin: a second manifest with the candidate's restore
+rows as candidate and its fresh rows as a baseline (`"is_develop": false`), throughput only.
+
+**Legacy arm.** Build the same tree with `-DMEGA_USE_WSUPLOAD=OFF` (Debug, bench framework ON)
+and point `BENCH_BUILD_DIR` at it: `run_bench.sh --rr <GRestore|GRestore_C3|G8|RFast|RSlow> <n>
+[restore|fresh]` then runs `SdkRrLegacyTest.G_Restore` with the same shape, two-process timing
+and row (`R6775_ARM` defaults to `legacy`). Staging starts every file at C=1 under the staging cap
+and fills it to the quit point (an HTTP upload has its own upload URL, so there is no URL to
+rotate; the dispatcher runs only about 30 s of work at the measured speed, which the
+one-at-a-time fill also handles); the restore relaunches under the held
+sc catch-up, applies C without a cap and is measured from the release; the `[R6775_STAGE] ... VALID` line logs the bytes each restored
+transfer kept. MO: strict meta-MAC, key/IV non-zero and unique on every completed file, one
+download. The other cells have no legacy arm.
+
 ## Extending this file
 
 When a new scenario or test is used for benchmarking:

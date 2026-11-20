@@ -334,6 +334,141 @@ public:
     };
     BenchThrottleSnapshot getAndResetBenchThrottleStats();
 
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+    // SDK-6775 test seams (Debug builds only; tests guard their use with #ifndef NDEBUG).
+    // Engine-side high-water marks, folded by WsPoolMgr::checkPools under uploadMutex and reset
+    // by resetHighWaterMarksForTesting(). "Sending" = a pool with an uploading file and at least
+    // one OPEN connection; a head = such a pool, counted in the size class of its file.
+    struct RestoreHwmForTesting
+    {
+        unsigned hwmPools = 0;
+        unsigned hwmClassPools = 0;
+        unsigned hwmPinnedPools = 0;
+        unsigned hwmPinnedUrlsWithWork = 0; // distinct URLs of sending pinned pools
+        unsigned hwmPinnedSending = 0;
+        unsigned hwmOpenConnsClass = 0;
+        unsigned hwmOpenConnsPinned = 0;
+        unsigned hwmOpenConnsTotal = 0;
+        unsigned hwmPoolsWithOpenConns = 0;
+        unsigned hwmFilesWithBytesInFlight = 0;
+        unsigned hwmRetiringPoolsWithWork = 0;
+        unsigned hwmHeadsPerClass = 0;
+        unsigned hwmAdmittedPerClass = 0; // no admission before the admission commit: 0
+        std::uint64_t passes = 0; // checkPools passes folded since the last reset
+    };
+
+    // E1: one consistent snapshot of the engine (taken under uploadMutex; call it on the client
+    // thread). Ages are in ds, -1 = not available. Fields of mechanisms that do not exist yet keep
+    // their defaults (admissionVariant 0: no admission).
+    struct RestoreSnapshotForTesting
+    {
+        struct Conn
+        {
+            std::uint16_t localPort = 0;
+            int readyState = 0; // WsConn::ReadyState: 0 CONNECTING, 1 OPEN, 2 CLOSING, 3 CLOSED
+            bool forceReconnect = false;
+            unsigned inFlightChunks = 0;
+            std::uint64_t inFlightBytes = 0;
+            dstime lastInboundAgeDs = -1;
+            dstime lastSendAgeDs = -1;
+            dstime sendEnteredAgeDs = -1;
+            dstime openedAgeDs = -1;
+        };
+
+        struct Pool
+        {
+            std::string url;
+            std::string urlh;
+            bool pinned = false;
+            bool retiring = false;
+            bool admitted = false;
+            bool waiting = false;
+            int cls = -1; // size class (class pools: their index in bounds)
+            unsigned targetConns = 0;
+            unsigned activeThreads = 0;
+            unsigned openConns = 0;
+            bool hasUploadingFile = false;
+            int numPoolFiles = 0;
+            std::uint64_t boutBytes = 0; // bytes in flight over the OPEN connections
+            double rpBps = 0;
+            std::string rateSrc;
+            int episode = 0;
+            dstime noReferenceSinceAgeDs = -1;
+            bool hasLiveReference = false;
+            std::vector<Conn> conns;
+        };
+
+        struct File
+        {
+            std::uint32_t fileno = 0;
+            int tag = 0; // the Transfer's tag (read on the client thread)
+            std::string urlh; // of the bound pool's URL, else of the session URL hint
+            bool hinted = false; // restored with a session URL hint (pinned)
+            m_off_t size = 0;
+            int cls = -1;
+            bool paused = false;
+            bool quotaHeld = false;
+            bool admissionHeld = false;
+            bool bound = false;
+            m_off_t confirmed = 0;
+            bool keySnapshotted = false; // key and IV taken from the Transfer at the last pick
+            std::string keyFp; // see keyFpForTesting
+            bool keyZero = false;
+            bool ivZero = false;
+        };
+
+        bool found = false;
+        int admissionVariant = 0;
+        std::vector<m_off_t> bounds; // max size of each size class, 0 = unbounded
+        std::uint64_t refreshPoolsCount = 0;
+        std::vector<Pool> pools;
+        std::vector<File> files;
+        RestoreHwmForTesting hwm;
+    };
+
+    RestoreSnapshotForTesting getRestoreSnapshotForTesting() const;
+    void resetHighWaterMarksForTesting();
+    // One refreshPools() that bypasses only the success-side throttle (WS_REFRESH_MIN_INTERVAL);
+    // the failure backoff and the in-flight latch still apply. True if a refresh was launched.
+    bool forceRefreshPoolsForTesting();
+    // stop() then start() on this engine (client thread: start() marks the quota ledger dirty).
+    void restartEngineForTesting();
+
+    // Header-only (inline), so they link in every Debug build, with or without MEGA_USE_WSUPLOAD.
+    // First 8 lower-case hex digits of SHA-256(url): the URL's log/test identity (no token).
+    static std::string urlHashForTesting(const std::string& url)
+    {
+        return sha256Hex8ForTesting(url);
+    }
+
+    // First 8 lower-case hex digits of SHA-256(key || ctriv bytes): compares a file's key and IV
+    // across a restart without exposing them. Equals the value derived from the completed node's
+    // key (AES key = k[0..3] ^ k[4..7], IV = k[4..5]).
+    static std::string keyFpForTesting(const byte* key, std::size_t keyLen, std::int64_t ctriv)
+    {
+        std::string material(reinterpret_cast<const char*>(key), keyLen);
+        material.append(reinterpret_cast<const char*>(&ctriv), sizeof(ctriv));
+        return sha256Hex8ForTesting(material);
+    }
+
+    static std::string sha256Hex8ForTesting(const std::string& data)
+    {
+        HashSHA256 hash;
+        hash.add(reinterpret_cast<const byte*>(data.data()), static_cast<unsigned>(data.size()));
+        std::string digest;
+        hash.get(&digest);
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out;
+        for (std::size_t i = 0; i < 4 && i < digest.size(); ++i)
+        {
+            const auto c = static_cast<unsigned char>(digest[i]);
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 15]);
+        }
+        return out;
+    }
+#endif
+
     // Set desired WS upload speed limit in bytes per second (<=0 means unlimited).
     void setMaxUploadSpeed(m_off_t bytesPerSecond);
 

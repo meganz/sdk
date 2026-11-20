@@ -144,6 +144,16 @@ struct WsPoolMgr
     // limits without pulling in UploadEngine::Impl's full definition. Body
     // lives in src/transfer/ws/wsupload.cpp where Impl is visible.
     unsigned char pinnedPoolConnectionLimit() const;
+
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+    // SDK-6775 test seams (bodies at the end of ws_pool_mgr.cpp); all under uploadMutex.
+    UploadEngine::RestoreHwmForTesting mHwm;
+    void updateRestoreHwmLocked();
+    // Max size of each live size-class pool, in class order (0 = unbounded).
+    std::vector<m_off_t> classBoundsForTestingLocked() const;
+    // Size class of `size` (sizes above the last bound clamp to the last class); -1 if none.
+    static int classOfSizeForTesting(const std::vector<m_off_t>& bounds, m_off_t size);
+#endif
 };
 
 } // namespace ws
