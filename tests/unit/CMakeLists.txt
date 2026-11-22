@@ -126,6 +126,7 @@ target_sources_conditional(test_unit
 target_sources_conditional(test_unit
     FLAG UNIX
     PRIVATE
+    CurlHttpIoSpeedLimit_test.cpp
     FdWatchSet_test.cpp
     PosixWaiter_test.cpp
     PosixConsoleWaiter_test.cpp
