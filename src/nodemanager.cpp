@@ -244,9 +244,9 @@ void NodeManager::notifyNode_internal(std::shared_ptr<Node> n, sharedNode_vector
         if (n->changed.modifiedByThisClient && !n->changed.removed && n->attrstring)
         {
             // report a "NO_KEY" event
-
-            char* buf = new char[n->nodekey().size() * 4 / 3 + 4];
-            Base64::btoa((byte*)n->nodekey().data(), n->nodekey().size(), buf);
+            //
+            // Only metadata the API already holds goes into the report: handle, type, size,
+            // length of the (still encrypted) attribute string and the change flags.
 
             int changed = 0;
             changed |= (int)n->changed.removed;
@@ -265,29 +265,18 @@ void NodeManager::notifyNode_internal(std::shared_ptr<Node> n, sharedNode_vector
             changed |= n->changed.sensitive << 13;
             changed |= n->changed.pwd << 14;
 
-            auto attrlen = n->attrstring->size();
-            string base64attrstring;
-            base64attrstring.resize(static_cast<size_t>(attrlen * 4 / 3 + 4));
-            base64attrstring.resize(Base64::btoa((byte*)n->attrstring->data(),
-                                                 n->attrstring->size(),
-                                                 (char*)base64attrstring.data()));
-
-            char report[512];
-            Base64::btoa((const byte *)&n->nodehandle, MegaClient::NODEHANDLE, report);
+            char report[128];
+            Base64::btoa((const byte*)&n->nodehandle, MegaClient::NODEHANDLE, report);
             snprintf(report + 8,
                      sizeof(report) - 8,
-                     " %d %" PRIu64 " %zu %X %.200s %.200s",
+                     " %d %" PRIu64 " %zu %X",
                      n->type,
                      n->size,
-                     attrlen,
-                     changed,
-                     buf,
-                     base64attrstring.c_str());
+                     n->attrstring->size(),
+                     changed);
 
             mClient.reportevent("NK", report, 0);
             mClient.sendevent(99400, report, 0);
-
-            delete [] buf;
         }
 
     }
