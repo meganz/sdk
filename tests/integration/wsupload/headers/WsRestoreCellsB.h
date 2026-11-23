@@ -1832,7 +1832,7 @@ inline OracleResult checkRequeue(const FireCheck& fc,
 // t_d is deadlineFrom's time: f itself, or (r67d, user ruling 2026-11-22) the last of the later
 // fires that continued f's stall (sameStall=1): with a per-connection heal, the chunks f requeued
 // may be staged again on a connection still left from it and are confirmed only after that
-// connection's own fire. H is measured from t_d.
+// connection's own fire. H is measured from t_d. graceMs replaces the 15 s (printed as grace=).
 inline OracleResult checkProgress(const Fire& f,
                                   const Fire& deadlineFrom,
                                   const int tag,
@@ -1842,7 +1842,8 @@ inline OracleResult checkProgress(const Fire& f,
                                   const StallEvents& ev,
                                   const TransferRecorder& rec,
                                   const std::string& urlh,
-                                  const std::uint32_t fileno)
+                                  const std::uint32_t fileno,
+                                  const std::optional<long long> graceMs = std::nullopt)
 {
     OracleResult r;
     // H: the first reconnect handshake to the URL after the fire -> its open.
@@ -1864,7 +1865,7 @@ inline OracleResult checkProgress(const Fire& f,
             break;
         }
     }
-    const auto deadline = deadlineFrom.t + Ms(hMs + 15000);
+    const auto deadline = deadlineFrom.t + Ms(hMs + graceMs.value_or(15000));
     m_off_t base = -1;
     std::optional<Clock::time_point> advanced;
     for (const auto& smp: e1.samples())
@@ -1919,6 +1920,7 @@ inline OracleResult checkProgress(const Fire& f,
     r.detail = "advanceAfterMs=" +
                (advanced ? std::to_string(msBetween(f.t, *advanced)) : std::string("never")) +
                " H=" + std::to_string(hMs) + "ms" +
+               (graceMs ? " grace=" + std::to_string(*graceMs) + "ms" : std::string()) +
                (deadlineFrom.t > f.t ?
                     " mpFrom=+" + std::to_string(msBetween(f.t, deadlineFrom.t)) + "ms" :
                     "") +

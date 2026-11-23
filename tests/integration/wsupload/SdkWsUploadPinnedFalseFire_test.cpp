@@ -20,6 +20,7 @@
 
 #include "mega/scoped_helpers.h"
 #include "mega/testhooks.h"
+#include "mega/utils.h"
 #include "megaapi.h"
 #include "sdk_test_utils.h"
 #include "SdkTest_test.h"
@@ -31,6 +32,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -619,8 +622,34 @@ bool runColdFirstCreditCell(StallScenario& sc, const long long limitMs)
     return sc.report(firesBefore == 0 ? Outcome::Green : Outcome::RedOther, detail);
 }
 
+// MP grace of a DET cell: max(15 s, 2 x the largest chunk of a file of `size` bytes (the
+// ChunkedHash lattice the pool sends) at the runner's line rate, R6775_SHAPING "<n>kbit" or
+// "<n>mbit"): at 128 kbit/s one requeued 1 MiB chunk alone needs 66 s. 15 s without a rate.
+long long detectionGraceMs(const m_off_t size)
+{
+    constexpr long long kGraceMs = 15000;
+    const std::string p = envStr("R6775_SHAPING");
+    const std::string suffix = p.size() > 4 ? p.substr(p.size() - 4) : std::string();
+    const long long unit = suffix == "kbit" ? 1000 : (suffix == "mbit" ? 1000000 : 0);
+    long long n = 0;
+    const char* end = p.data() + (unit ? p.size() - 4 : 0);
+    const auto parsed = std::from_chars(p.data(), end, n);
+    if (!unit || parsed.ec != std::errc() || parsed.ptr != end || n <= 0)
+    {
+        return kGraceMs;
+    }
+    m_off_t largest = 0;
+    for (m_off_t pos = 0; pos < size;)
+    {
+        const m_off_t next = ::mega::ChunkedHash::chunkceil(pos, size);
+        largest = std::max(largest, next - pos);
+        pos = next;
+    }
+    return std::max<long long>(kGraceMs, 2 * largest * 1000 / (n * unit / 8));
+}
+
 // DET: silence A mid-file (or from its first byte) on a shaped link: MD against both bounds,
-// rate source as registered, MP after the recovery, MO.
+// rate source as registered, MP after the recovery, MO once no upload of the cell is left.
 bool runDetectionCell(StallScenario& sc,
                       const std::set<std::string>& rateSrc,
                       const long long capMs)
@@ -657,6 +686,7 @@ bool runDetectionCell(StallScenario& sc,
     const auto fc =
         checkFire(fires.front(), sc.e1(), sc.events(), sc.echo(), sc.releasedAt(), true);
     const auto md = checkDetection(fc, armed, rateSrc);
+    const auto finishBy = Clock::now() + Ms(capMs);
     const bool finished = sc.waitFor(
         [&sc]()
         {
@@ -688,10 +718,40 @@ bool runDetectionCell(StallScenario& sc,
                                   sc.events(),
                                   sc.recorder(),
                                   a.urlh,
-                                  a.fileno);
+                                  a.fileno,
+                                  detectionGraceMs(static_cast<m_off_t>(a.size)));
     const bool green = finished && sc.completed("A") && md.ok && fc.honoured && mp.ok;
     std::string detail =
         "MD=" + md.detail + " " + fireCheckText(fc) + " MP=" + mp.detail + " " + frames;
+    // MO downloads only once no upload of the cell is left on the shaped link (DET_128k: behind
+    // the siblings' upload queue no download connected within curl's 12 s). The others get what
+    // is left of A's budget; then whatever still runs is cancelled and its end awaited.
+    std::vector<std::string> ids;
+    for (const auto& f: sc.files())
+    {
+        ids.push_back(f.role.id);
+    }
+    const auto allEnded = [&sc, &ids]()
+    {
+        return std::all_of(ids.begin(),
+                           ids.end(),
+                           [&sc](const std::string& id)
+                           {
+                               return sc.finished(id);
+                           });
+    };
+    (void)sc.waitFor(allEnded, std::max(0LL, msBetween(Clock::now(), finishBy)));
+    std::string cancelled;
+    for (const auto& id: sc.cancelUnfinished(ids))
+    {
+        cancelled += (cancelled.empty() ? "" : ",") + id;
+    }
+    detail += cancelled.empty() ? "" : " cancelledBeforeMO=" + cancelled;
+    if (!sc.waitFor(allEnded, 60000))
+    {
+        detail += " MO=FAILED | an upload still live 60 s after its cancel: no download";
+        return sc.report(Outcome::RedOther, detail);
+    }
     const auto mo = sc.verify({}, /*requireAll=*/false);
     detail += " MO=" + mo.str();
     return sc.report(green && mo.ok ? Outcome::Green : Outcome::RedOther, detail);
@@ -1125,7 +1185,8 @@ void detection(SdkWsUploadPinnedFalseFireTest& t,
                const char* cell,
                const bool atFirstByte,
                const std::set<std::string>& rateSrc,
-               const long long capMs)
+               const long long capMs,
+               const std::size_t f1Size = 32 * kMiB)
 {
     (void)t;
     std::string why;
@@ -1140,7 +1201,7 @@ void detection(SdkWsUploadPinnedFalseFireTest& t,
     spec.conns = 8;
     spec.roles = {restored("A", SizeRole::Big, atFirstByte ? 24 * kMiB : 6 * kMiB),
                   restored("B", SizeRole::Small, 4 * kMiB),
-                  fresh("F1", SizeRole::Big, 32 * kMiB)};
+                  fresh("F1", SizeRole::Big, f1Size)};
     SilenceSpec s;
     s.target = "A";
     s.kind = Silence::Relay;
@@ -1177,7 +1238,10 @@ TEST_F(SdkWsUploadPinnedFalseFireTest, DET_128k)
 #ifndef NDEBUG
     CELLSB_REQUIRE_SHAPING("128kbit");
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
-    detection(*this, *this, mRemote, "DET_128k", false, {}, 1700000);
+    // F1 (the fresh sibling in A's class sharing the link) at 6 MiB, not 32: A + B + F1 = 16 MiB
+    // is 1049 s at 16 kB/s, under half of the shortest window from the release to the end of the
+    // finish wait (W_MAX 600 s + 1700 s); 42 MiB (2750 s) left A and F1 unfinished.
+    detection(*this, *this, mRemote, "DET_128k", false, {}, 1700000, 6 * kMiB);
 #endif
 }
 
@@ -1189,7 +1253,8 @@ TEST_F(SdkWsUploadPinnedFalseFireTest, DET_t0_1M)
 #ifndef NDEBUG
     CELLSB_REQUIRE_SHAPING("1mbit");
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
-    // Silent from A's first byte while siblings upload: MD via rateSrc=engine.
-    detection(*this, *this, mRemote, "DET_t0_1M", true, {"engine"}, 840000);
+    // Silent from A's first byte while siblings upload: MD via rateSrc=engine, or hist once the
+    // siblings finished more than W0 before the fire (w >= 2 x A's 24 MiB at the engine's rate).
+    detection(*this, *this, mRemote, "DET_t0_1M", true, {"engine", "hist"}, 840000);
 #endif
 }
