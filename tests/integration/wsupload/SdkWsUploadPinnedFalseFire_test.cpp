@@ -20,7 +20,6 @@
 
 #include "mega/scoped_helpers.h"
 #include "mega/testhooks.h"
-#include "mega/utils.h"
 #include "megaapi.h"
 #include "sdk_test_utils.h"
 #include "SdkTest_test.h"
@@ -622,10 +621,12 @@ bool runColdFirstCreditCell(StallScenario& sc, const long long limitMs)
     return sc.report(firesBefore == 0 ? Outcome::Green : Outcome::RedOther, detail);
 }
 
-// MP grace of a DET cell: max(15 s, 2 x the largest chunk of a file of `size` bytes (the
-// ChunkedHash lattice the pool sends) at the runner's line rate, R6775_SHAPING "<n>kbit" or
-// "<n>mbit"): at 128 kbit/s one requeued 1 MiB chunk alone needs 66 s. 15 s without a rate.
-long long detectionGraceMs(const m_off_t size)
+// MP grace of a DET cell: the product's stall window for the bytes in flight on A's pool at the
+// mpFrom fire (its L2 Bout), at the runner's line rate (R6775_SHAPING "<n>kbit" or "<n>mbit")
+// instead of the pool's estimate: clamp(2 x Bout / line rate, 15 s, W_MAX). The pool re-sends
+// that set on parallel connections that share the link, so the first ack is not one chunk's
+// time. 15 s without a rate or a Bout.
+long long detectionGraceMs(const long long boutBytes)
 {
     constexpr long long kGraceMs = 15000;
     const std::string p = envStr("R6775_SHAPING");
@@ -634,18 +635,11 @@ long long detectionGraceMs(const m_off_t size)
     long long n = 0;
     const char* end = p.data() + (unit ? p.size() - 4 : 0);
     const auto parsed = std::from_chars(p.data(), end, n);
-    if (!unit || parsed.ec != std::errc() || parsed.ptr != end || n <= 0)
+    if (!unit || parsed.ec != std::errc() || parsed.ptr != end || n <= 0 || boutBytes <= 0)
     {
         return kGraceMs;
     }
-    m_off_t largest = 0;
-    for (m_off_t pos = 0; pos < size;)
-    {
-        const m_off_t next = ::mega::ChunkedHash::chunkceil(pos, size);
-        largest = std::max(largest, next - pos);
-        pos = next;
-    }
-    return std::max<long long>(kGraceMs, 2 * largest * 1000 / (n * unit / 8));
+    return std::clamp<long long>(2 * boutBytes * 1000 / (n * unit / 8), kGraceMs, kWMaxMs);
 }
 
 // DET: silence A mid-file (or from its first byte) on a shaped link: MD against both bounds,
@@ -686,18 +680,35 @@ bool runDetectionCell(StallScenario& sc,
     const auto fc =
         checkFire(fires.front(), sc.e1(), sc.events(), sc.echo(), sc.releasedAt(), true);
     const auto md = checkDetection(fc, armed, rateSrc);
-    const auto finishBy = Clock::now() + Ms(capMs);
-    const bool finished = sc.waitFor(
-        [&sc]()
+    // A's finish budget is capMs from its last fire, for at most one fire per held connection:
+    // requeued chunks restaged on a connection still held come back only at that connection's
+    // own fire, a window after the pool's last inbound frame.
+    const auto maxFires = static_cast<std::size_t>(sc.spec().conns);
+    auto finishBy = Clock::now() + Ms(capMs);
+    bool finished = false;
+    for (;;)
+    {
+        finished = sc.waitFor(
+            [&sc]()
+            {
+                return sc.finished("A");
+            },
+            std::max(0LL, msBetween(Clock::now(), finishBy)));
+        const auto aFires = sc.firesOn("A");
+        const auto next = aFires.back().t + Ms(capMs);
+        if (finished || aFires.size() > maxFires || next <= finishBy)
         {
-            return sc.finished("A");
-        },
-        capMs);
+            break;
+        }
+        finishBy = next;
+    }
+    const auto finishedAt = Clock::now();
     // MP once A finished (progress after the fire exists only then), from the last fire of the
     // first fire's stall as evalTarget does (rule D): the first fire, then every consecutive later
     // fire logging sameStall=1.
     const auto allFires = sc.firesOn("A");
     const Fire* mpFrom = &allFires.front();
+    long long mpBout = lineFieldInt(fc.l2, "Bout").value_or(0);
     for (std::size_t i = 1; i < allFires.size(); ++i)
     {
         const auto later =
@@ -707,6 +718,7 @@ bool runDetectionCell(StallScenario& sc,
             break;
         }
         mpFrom = &allFires[i];
+        mpBout = lineFieldInt(later.l2, "Bout").value_or(mpBout);
     }
     const RoleFile a = sc.file("A");
     const auto mp = checkProgress(allFires.front(),
@@ -719,10 +731,21 @@ bool runDetectionCell(StallScenario& sc,
                                   sc.recorder(),
                                   a.urlh,
                                   a.fileno,
-                                  detectionGraceMs(static_cast<m_off_t>(a.size)));
+                                  detectionGraceMs(mpBout));
     const bool green = finished && sc.completed("A") && md.ok && fc.honoured && mp.ok;
     std::string detail =
         "MD=" + md.detail + " " + fireCheckText(fc) + " MP=" + mp.detail + " " + frames;
+    // Fire waves on A (fires more than 1 s apart): one wave is the value without restaged chunks.
+    std::size_t waves = 0;
+    for (std::size_t i = 0; i < allFires.size(); ++i)
+    {
+        waves += i == 0 || msBetween(allFires[i - 1].t, allFires[i].t) > 1000 ? 1u : 0u;
+    }
+    detail += " fires=" + std::to_string(allFires.size()) + " waves=" + std::to_string(waves) +
+              " finishMs=" +
+              (finished ? std::to_string(msBetween(allFires.front().t, finishedAt)) :
+                          std::string("never")) +
+              (allFires.size() > maxFires ? " fires>conns" : "");
     // MO downloads only once no upload of the cell is left on the shaped link (DET_128k: behind
     // the siblings' upload queue no download connected within curl's 12 s). The others get what
     // is left of A's budget; then whatever still runs is cancelled and its end awaited.

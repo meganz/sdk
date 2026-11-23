@@ -1491,7 +1491,10 @@ bool waitPoolRateKnown(StallScenario& sc, const RoleFile& a, std::string& state)
 // with a pinned watchdog the first block starts at E1 rateSrc=pool with w + 3 s below 10 s (the
 // later blocks are judged on their fires' L2, never on an E1 sample read after their own credit).
 // Engagement (else INVALID_NOT_ENGAGED): >= 3 blocks held for their full length, and on the arms
-// with a pinned watchdog (a2, a2m) >= 2 fires inside a block.
+// with a pinned watchdog (a2, a2m) >= 1 fire inside a block (recorded as firesInBlock). One fire on
+// a blocked send exercises every gated term below; a second one needs the pool's rate to outlast
+// block 0 (2 x Bout / Rp below the 9.5 s block), and a block without a credit roughly halves that
+// rate, so under load only the first block catches a fire.
 // Recorded: fires, L2 sendBlocked=1 lines, void lines, the resends (requeued chunks, opcode-2
 // duplicates), the fire intervals without a credit, E1 rateSrc/Rp of A's pool at each block
 // start. Signatures: NO_COMPLETION, the registered RED of a2-S3 (the honour after the send's
@@ -1746,7 +1749,7 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
     const Arm arm = declaredArm();
     const bool watchdogArm = armHasPinnedWatchdog(arm);
     const auto invalid = sc.validity("A");
-    if (fullBlocks < 3 || (watchdogArm && firesInBlock < 2) ||
+    if (fullBlocks < 3 || (watchdogArm && firesInBlock < 1) ||
         (invalid && invalid->first != InvalidCode::NotEngaged))
     {
         sc.cleanup();
@@ -1755,7 +1758,7 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
                               invalidMessage(
                                   InvalidCode::NotEngaged,
                                   "engagement fullBlocks>=3" +
-                                      std::string(watchdogArm ? " firesInBlock>=2" : "") +
+                                      std::string(watchdogArm ? " firesInBlock>=1" : "") +
                                       " not met: " + detail));
         return false;
     }
@@ -1968,10 +1971,11 @@ bool runIdleThenSendCell(StallScenario& sc, const IdleThenSendOps& ops, const lo
 // (0 fires at a cold window test nothing). Validity (else INVALID_STAGING; Linux and macOS):
 // a fire on a link whose accept cadence, the longest gap between two send-accepts on A's
 // connection while slow (E1), exceeded W0 / 3 judges the link, not the product: "the kernel takes
-// the frame in pieces" is the registered shape, a cadence near W0 is another link (macOS loopback
-// opens its window in 2 x MSS steps, about 4-5 s at 8 KB/s). A fire within that cadence stays RED
-// (a product question). Recorded: E1 rateSrc and w of A's pool at every sample of the slow phase,
-// maxAcceptGapMs. RED signatures: NO_COMPLETION, INVALIDATED.
+// the frame in pieces" is the registered shape, a cadence near W0 is another link (on macOS
+// loopback the relay's 8 KB/s reader leaves no byte accepted for more than 30 s, so the cell runs
+// there only extended-local). A fire within that cadence stays RED (a product question).
+// Recorded: E1 rateSrc and w of A's pool at every sample of the slow phase, maxAcceptGapMs. RED
+// signatures: NO_COMPLETION, INVALIDATED.
 bool runSlowRelayCell(StallScenario& sc,
                       ::sdk_test::SilentRelay& relay,
                       const std::uint64_t rateBps,
@@ -4221,10 +4225,16 @@ TEST_F(SdkWsUploadPinnedStallTest, FP_SlowRelay)
 {
     LOG_info << "___TEST SdkWsUploadPinnedStallTest.FP_SlowRelay___";
     WS_RESTORE_REQUIRE_HOOKS();
+#ifdef __APPLE__
+    // macOS: extended-local (R6775_EXTENDED=1). On macOS loopback the relay's 8 KB/s reader leaves
+    // the client with no accepted byte for more than 30 s (W0 = 30 s): a silent connection by the
+    // watchdog's rule, so the cell reports INVALID_STAGING there.
+    WS_CELLSB_REQUIRE_EXTENDED();
+#endif
 #ifndef NDEBUG
 #ifndef _WIN32
-    // W0 = 30 s on Linux and macOS (set before the SDK threads start: setenv is not thread-safe):
-    // three times the relay's slowest accept gap seen (9.1 s), still below the product's 45 s.
+    // W0 = 30 s on Linux (set before the SDK threads start: setenv is not thread-safe): three
+    // times the relay's slowest accept gap seen (9.1 s), still below the product's 45 s.
     ScopedEnvVar w0("R6775_ACKSTALL_S", "30");
 #endif
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
@@ -4234,9 +4244,9 @@ TEST_F(SdkWsUploadPinnedStallTest, FP_SlowRelay)
     // One restored file on one connection through the relay, 1 MiB/s app cap; once its rate is
     // known its tunnel forwards 8 KB/s until 2 MiB more are confirmed (about 260 s) or 400 s
     // passed, then the link is fast again.
-    // Linux and macOS: the relay's accept gaps on an 8 KB/s link reach 9.1 s (Linux) and 4-5 s
-    // (macOS loopback, 2 x MSS steps), above the hooked W0 of 5 s, so W0 is 30 s there (accept gaps
-    // <= W0 / 3, measured by the cell as validity). Registered: 0 fires, 0 L7, 0 L3.
+    // Linux: the relay's accept gaps on an 8 KB/s link reach 9.1 s, above the hooked W0 of 5 s, so
+    // W0 is 30 s there (accept gaps <= W0 / 3, measured by the cell as validity). macOS loopback
+    // gaps exceed 30 s (see above). Registered: 0 fires, 0 L7, 0 L3.
     spec.conns = 1;
     spec.capBps = static_cast<long long>(kMiB);
     spec.roles = {restoredRole("A", SizeRole::Big, 16 * kMiB)};
