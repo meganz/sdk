@@ -479,9 +479,12 @@ public:
                 std::lock_guard<std::mutex> lk(st->mutex);
                 st->opens.push_back(o);
                 fn = st->cb.onOpen;
+                st->inFlight += fn ? 1u : 0u;
             }
             if (fn)
-                fn(o);
+            {
+                runCounted(st, fn, o);
+            }
         };
         h.onWsConnClosed = [st](const ::mega::WsConnEventForTesting& ev, const char* reason)
         {
@@ -491,9 +494,12 @@ public:
                 std::lock_guard<std::mutex> lk(st->mutex);
                 st->closes.push_back(c);
                 fn = st->cb.onClose;
+                st->inFlight += fn ? 1u : 0u;
             }
             if (fn)
-                fn(c);
+            {
+                runCounted(st, fn, c);
+            }
         };
         h.onWsAckStallForceReconnect = [st](::mega::ws::WsConn* conn, ::mega::ws::WsPool* pool)
         {
@@ -515,9 +521,12 @@ public:
                 }
                 st->fires.push_back(f);
                 fn = st->cb.onFire;
+                st->inFlight += fn ? 1u : 0u;
             }
             if (fn)
-                fn(f);
+            {
+                runCounted(st, fn, f);
+            }
         };
         h.onWsPinnedInvalidated = [st](const std::string& urlh, const char* reason)
         {
@@ -526,9 +535,12 @@ public:
                 std::lock_guard<std::mutex> lk(st->mutex);
                 st->invalidations.push_back({Clock::now(), urlh, reason ? reason : ""});
                 fn = st->cb.onInvalidated;
+                st->inFlight += fn ? 1u : 0u;
             }
             if (fn)
-                fn(urlh);
+            {
+                runCounted(st, fn, urlh);
+            }
         };
         h.onWsAdmissionReleased = [st](const std::string& urlh, const char* reason)
         {
@@ -563,10 +575,13 @@ public:
                 {
                     st->firstCredit[fileno] = now;
                     fn = st->cb.onFirstCredit;
+                    st->inFlight += fn ? 1u : 0u;
                 }
             }
             if (fn)
-                fn(fileno);
+            {
+                runCounted(st, fn, fileno);
+            }
         };
         mInstalled = true;
     }
@@ -591,8 +606,17 @@ public:
             h.onWsSilentByteShortfallRecovery = nullptr;
             h.onWsConfirmedMacsQueuedForTesting = nullptr;
         }
-        std::lock_guard<std::mutex> lk(mState->mutex);
+        std::unique_lock<std::mutex> lk(mState->mutex);
         mState->cb = Callbacks{};
+        if (!mState->idle.wait_for(lk,
+                                   std::chrono::seconds(60),
+                                   [this]()
+                                   {
+                                       return mState->inFlight == 0;
+                                   }))
+        {
+            printLine("[R6775_CLEANUP] a scenario callback was still running after 60 s");
+        }
     }
 
     std::vector<ConnOpen> opens() const
@@ -783,7 +807,31 @@ private:
         std::map<std::uint32_t, Clock::time_point> firstCredit;
         std::map<std::uint32_t, Clock::time_point> lastCredit;
         std::map<std::uint32_t, std::vector<Clock::time_point>> credits; // in time order
+        unsigned inFlight = 0;
+        std::condition_variable idle;
     };
+
+    // Runs a scenario callback that was copied (and counted in st->inFlight) under st->mutex.
+    template<class Fn, class Arg>
+    static void runCounted(const std::shared_ptr<State>& st, const Fn& fn, const Arg& arg)
+    {
+        // Decrements on every exit, a throwing callback included.
+        struct Done
+        {
+            const std::shared_ptr<State>& st;
+
+            ~Done()
+            {
+                {
+                    std::lock_guard<std::mutex> lk(st->mutex);
+                    --st->inFlight;
+                }
+                st->idle.notify_all();
+            }
+        } done{st};
+
+        fn(arg);
+    }
 
     std::shared_ptr<State> mState;
     bool mInstalled = false;
