@@ -182,6 +182,8 @@ std::string formatTunnelLine(const TunnelInfo& info)
     add("heldDown", std::to_string(info.heldDownBytes));
     add("discarded", std::to_string(info.discardedBytes));
     add("creditsInHold", std::to_string(info.creditsInHold));
+    add("sentAtArm", std::to_string(info.clientBytesSentAtArm));
+    add("creditsPreHold", std::to_string(info.creditsPreHold));
     return line;
 }
 
@@ -251,6 +253,9 @@ std::optional<TunnelInfo> parseTunnelLine(const std::string& line)
     info.heldDownBytes = number("heldDown");
     info.discardedBytes = number("discarded");
     info.creditsInHold = number("creditsInHold");
+    // Optional: a relay without the forwarded-bytes heal rule does not send them.
+    info.clientBytesSentAtArm = parseUnsigned(text("sentAtArm")).value_or(0);
+    info.creditsPreHold = parseUnsigned(text("creditsPreHold")).value_or(0);
     if (!ok)
     {
         return std::nullopt;

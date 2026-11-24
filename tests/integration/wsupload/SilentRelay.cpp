@@ -757,10 +757,20 @@ void SilentRelay::noteCreditOnArmedPort(std::uint16_t port)
     {
         return;
     }
+    if (!creditIsHealThroughHold(tunnel->info.mode,
+                                 tunnel->info.clientBytesSent,
+                                 tunnel->info.clientBytesSentAtArm))
+    {
+        ++tunnel->info.creditsPreHold;
+        return;
+    }
     ++tunnel->info.creditsInHold;
-    noteInvalidLocked(RelayValidity::HealedEarly,
-                      "credit on client port " + std::to_string(port) + " (tunnel #" +
-                          std::to_string(tunnel->info.id) + ") in " + toString(tunnel->info.mode));
+    noteInvalidLocked(
+        RelayValidity::HealedEarly,
+        "credit on client port " + std::to_string(port) + " (tunnel #" +
+            std::to_string(tunnel->info.id) + ") in " + toString(tunnel->info.mode) + " after " +
+            std::to_string(tunnel->info.clientBytesSent - tunnel->info.clientBytesSentAtArm) +
+            " B forwarded to the client since its arm");
 }
 
 RelayValidity SilentRelay::validity(std::string* why) const
@@ -1084,6 +1094,8 @@ void SilentRelay::pump(const std::shared_ptr<Tunnel>& tunnel,
     std::uint64_t upstreamRead = 0;
     std::uint64_t clientSent = 0;
     std::uint64_t discarded = 0;
+    std::uint64_t sentAtArm = 0;
+    bool leakNoted = false;
     {
         std::lock_guard<std::mutex> lock(mMutex);
         mode = tunnel->info.mode;
@@ -1119,6 +1131,8 @@ void SilentRelay::pump(const std::shared_ptr<Tunnel>& tunnel,
                 forwardTokens = 0;
                 forwardRefillAt = std::chrono::steady_clock::now();
                 absorbed = 0;
+                sentAtArm = clientSent;
+                t.info.clientBytesSentAtArm = clientSent;
                 peekBlocked = false;
                 t.appliedGen = t.requestedGen;
                 t.info.mode = mode;
@@ -1169,6 +1183,15 @@ void SilentRelay::pump(const std::shared_ptr<Tunnel>& tunnel,
             t.info.upstreamBytesSent = upstreamSent;
             t.info.upstreamBytesRead = upstreamRead;
             t.info.clientBytesSent = clientSent;
+            if (!leakNoted && (mode == RelayMode::HoldBoth || mode == RelayMode::HoldDown) &&
+                clientSent > sentAtArm)
+            {
+                leakNoted = true;
+                noteInvalidLocked(RelayValidity::HealedEarly,
+                                  "tunnel #" + std::to_string(t.info.id) + " forwarded " +
+                                      std::to_string(clientSent - sentAtArm) +
+                                      " B to the client in " + toString(mode));
+            }
             t.info.absorbedSinceArm = absorbed;
             t.info.heldUpBytes = up.size();
             t.info.heldDownBytes = down.size();

@@ -3793,6 +3793,22 @@ public:
                       " lagMaxMs=" + std::to_string(mE1->lagMaxMs()) +
                       " buildMaxMs=" + std::to_string(mE1->buildMaxMs()));
         }
+        if (mRelay)
+        {
+            // E1 credits on armed relay ports: in a hold with no byte forwarded since the arm
+            // (creditsPreHold: residue or a stale stamp) or after forwarded bytes (creditsInHold).
+            std::uint64_t preHold = 0;
+            std::uint64_t inHold = 0;
+            const auto tunnels = mRelay->tunnels();
+            for (const auto& t: tunnels)
+            {
+                preHold += t.creditsPreHold;
+                inHold += t.creditsInHold;
+            }
+            printLine("[R6775_RELAY] cell=" + mSpec.cell +
+                      " tunnels=" + std::to_string(tunnels.size()) + " creditsPreHold=" +
+                      std::to_string(preHold) + " creditsInHold=" + std::to_string(inHold));
+        }
         mEvents.uninstall();
         if (mStage)
         {
@@ -4366,6 +4382,9 @@ private:
             }
             if (s.kind == Silence::Relay)
             {
+                // For HoldBoth/HoldDown the relay alone decides HEALED_EARLY (its pump flags any
+                // byte sent to the client in the hold); a credit noted here only counts as
+                // creditsPreHold unless bytes were forwarded since the arm.
                 if (!mTargeting || (s.relay.mode != ::sdk_test::RelayMode::HoldBoth &&
                                     s.relay.mode != ::sdk_test::RelayMode::HoldDown))
                 {

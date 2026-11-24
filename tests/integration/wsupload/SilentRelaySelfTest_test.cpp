@@ -1212,6 +1212,7 @@ TEST(SilentRelaySelfTest, ValidityCodes)
         SilentRelay relay;
         TunnelClient client(relay.port(), stub.target());
         ASSERT_TUNNEL_OPEN(client);
+        ASSERT_TRUE(stub.waitForConnections(1));
         const auto port = client.localPort();
         relay.noteCreditOnArmedPort(port); // FORWARD: a normal credit
         ASSERT_TRUE(relay.armTunnelByClientPort(port, RelayArm{RelayMode::StallUp, 0}));
@@ -1220,10 +1221,31 @@ TEST(SilentRelaySelfTest, ValidityCodes)
         EXPECT_EQ(relay.validity(), RelayValidity::Valid);
 
         ASSERT_TRUE(relay.armTunnelByClientPort(port, RelayArm{RelayMode::HoldBoth, 0}));
+        stub.send(0, pattern(4 * 1024, 9)); // held: nothing reaches the client
+        ASSERT_TRUE(eventually(
+            [&]
+            {
+                return tunnelOf(relay, port).heldDownBytes == 4u * 1024;
+            }))
+            << describe(relay, port);
+        relay.noteCreditOnArmedPort(port); // seen by E1, no byte forwarded in the hold
+        EXPECT_EQ(relay.validity(), RelayValidity::Valid);
+        EXPECT_EQ(tunnelOf(relay, port).creditsPreHold, 1u);
+        EXPECT_EQ(tunnelOf(relay, port).creditsInHold, 0u);
+
+        // Bytes forwarded since the arm: the 4 KiB held above flow once the downstream opens.
+        ASSERT_TRUE(relay.armTunnelByClientPort(port, RelayArm{RelayMode::StallUp, 0}));
+        ASSERT_TRUE(eventually(
+            [&]
+            {
+                const TunnelInfo i = tunnelOf(relay, port);
+                return i.clientBytesSent > i.clientBytesSentAtArm;
+            }))
+            << describe(relay, port);
         relay.noteCreditOnArmedPort(port);
         std::string why;
         EXPECT_EQ(relay.validity(&why), RelayValidity::HealedEarly);
-        EXPECT_NE(why.find("HOLD_BOTH"), std::string::npos) << why;
+        EXPECT_NE(why.find(sdk_test::toString(RelayMode::StallUp)), std::string::npos) << why;
         EXPECT_EQ(tunnelOf(relay, port).creditsInHold, 1u);
     }
 
@@ -1239,9 +1261,22 @@ TEST(SilentRelaySelfTest, ValidityCodes)
     info.dropped = true;
     info.heldUpBytes = 12345;
     info.creditsInHold = 2;
+    info.clientBytesSentAtArm = 9;
+    info.creditsPreHold = 3;
     const auto parsed = sdk_test::parseTunnelLine(sdk_test::formatTunnelLine(info));
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(sdk_test::formatTunnelLine(*parsed), sdk_test::formatTunnelLine(info));
+}
+
+// A credit on a tunnel that is not forwarding is a heal only with bytes forwarded since the arm.
+TEST(SilentRelaySelfTest, HealThroughHoldNeedsForwardedBytes)
+{
+    using sdk_test::creditIsHealThroughHold;
+    EXPECT_FALSE(creditIsHealThroughHold(RelayMode::Forward, 10, 0));
+    EXPECT_FALSE(creditIsHealThroughHold(RelayMode::HoldBoth, 5, 5));
+    EXPECT_TRUE(creditIsHealThroughHold(RelayMode::HoldBoth, 6, 5));
+    EXPECT_TRUE(creditIsHealThroughHold(RelayMode::HoldDown, 6, 5));
+    EXPECT_FALSE(creditIsHealThroughHold(RelayMode::StallUp, 5, 5));
 }
 
 #ifndef _WIN32
@@ -1292,8 +1327,13 @@ TEST(SilentRelaySelfTest, ControlChannelDrivesTheRelay)
 
     control.noteCreditOnArmedPort(port);
     std::string why;
-    EXPECT_EQ(control.validity(&why), RelayValidity::NotEngaged) << "first invalidity wins";
-    EXPECT_NE(why.find("INVALID_HEALED_EARLY"), std::string::npos) << why;
+    EXPECT_EQ(control.validity(&why), RelayValidity::NotEngaged);
+    EXPECT_EQ(why.find("INVALID_HEALED_EARLY"), std::string::npos) << why;
+    EXPECT_TRUE(eventually(
+        [&]
+        {
+            return tunnelOf(relay, port).creditsPreHold == 1;
+        }));
 
     control.dropTunnelByClientPort(port);
     EXPECT_EQ(tunnelOf(relay, port).closeReason, "dropped");

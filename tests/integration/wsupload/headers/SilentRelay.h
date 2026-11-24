@@ -86,7 +86,8 @@ enum class RelayValidity : std::uint8_t
     // An arm that did not engage: armTunnelByClientPort() found no live tunnel, or a host arm
     // matched no CONNECT.
     NotEngaged,
-    // noteCreditOnArmedPort() on a tunnel inside a hold: bytes leaked through the hold.
+    // Bytes reached the client through a hold: the pump sent some in HOLD_BOTH/HOLD_DOWN, or
+    // noteCreditOnArmedPort() found bytes forwarded since the arm.
     HealedEarly,
     // Computed by the harness from the E1 URLs at arm time (S-pin-hs); never set by the relay.
     SameHost,
@@ -119,7 +120,18 @@ struct TunnelInfo
     std::uint64_t heldDownBytes{0}; // buffered upstream bytes not yet sent to the client
     std::uint64_t discardedBytes{0}; // buffered bytes discarded by a drop or a mirrored close
     std::uint64_t creditsInHold{0}; // noteCreditOnArmedPort() calls while in a hold
+    std::uint64_t clientBytesSentAtArm{0}; // clientBytesSent when the applied arm took effect
+    std::uint64_t creditsPreHold{0}; // credits noted in a hold with no byte forwarded since its arm
 };
+
+// A credit seen on a tunnel that is not forwarding is a heal through the relay only if the relay
+// sent bytes to the client since the arm took effect.
+inline bool creditIsHealThroughHold(const RelayMode mode,
+                                    const std::uint64_t clientSentNow,
+                                    const std::uint64_t clientSentAtArm) noexcept
+{
+    return mode != RelayMode::Forward && clientSentNow > clientSentAtArm;
+}
 
 // Implemented in process (SilentRelay) and over the control socket of the standalone
 // silent_relay process (SilentRelayControlClient, POSIX).
