@@ -1965,7 +1965,10 @@ bool runIdleThenSendCell(StallScenario& sc, const IdleThenSendOps& ops, const lo
 // than the window until the pool's rate reflects the slow link: fires inside the send, void
 // once it returns. Elsewhere the kernel takes the frame in pieces: no fire.
 // Gated: completion within limitMs, 0 L3, 0 invalidations, 0 L7, the confirmed bytes advance
-// between consecutive fires, MO; on Linux and macOS 0 fires. Validity (else NOT_ENGAGED): the
+// between consecutive fires (Windows: except one void fire that continues the previous fire's
+// stall inside the next blocked frame, sendBlocked=1 sameStall=1, counted as
+// firesContinuingBlockedStall; a second consecutive one is counted), MO; on Linux and macOS 0
+// fires. Validity (else NOT_ENGAGED): the
 // relay arm applied, A's tunnels carried at most 1.5 x rateBps while slow, and where the build
 // publishes a pinned window, E1 showed A's pool at rateSrc=pool with bytes in flight while slow
 // (0 fires at a cold window test nothing). Validity (else INVALID_STAGING; Linux and macOS):
@@ -2065,23 +2068,48 @@ bool runSlowRelayCell(StallScenario& sc,
                                             0;
     const auto fires = sc.firesOn("A");
     unsigned firesWithoutCredit = 0;
+    unsigned firesContinuingBlockedStall = 0;
     unsigned voidedFires = 0;
+#ifdef _WIN32
+    bool prevContinued = false; // the previous fire was itself excused
+#endif
     std::optional<m_off_t> prevConfirmed;
     for (std::size_t i = 0; i < fires.size(); ++i)
     {
         const auto smp = sc.e1().lastBefore(fires[i].t);
         const auto* e = smp ? findFileByTag(smp->s, a.tag) : nullptr;
-        if (e && prevConfirmed && e->confirmed <= *prevConfirmed)
+        const auto until = i + 1 < fires.size() ? fires[i + 1].t : Clock::now();
+        const bool voided = voidLinesOf(sc.echo(), fires[i].conn, fires[i].t - Ms(100), until) > 0;
+        voidedFires += voided ? 1u : 0u;
+        bool continuesBlockedStall = false;
+#ifdef _WIN32
+        // Schannel blocks the send for a whole frame (1 MiB at 8 KB/s: about 131 s), and the
+        // worker reads inbound frames only between sends, so the previous chunk's ack cannot be
+        // read before this frame returns. A void fire that continues the previous fire's stall
+        // inside the next blocked frame (sendBlocked=1 sameStall=1) is not a fire without credit.
+        // Only one in a row: the worker reads after the second frame, so a second consecutive
+        // continuing fire is counted.
+        if (voided && !prevContinued)
         {
-            ++firesWithoutCredit;
+            if (const auto l2 = findL2(sc.echo(), fires[i], sc.releasedAt()))
+            {
+                continuesBlockedStall = lineFieldInt(l2->text, "sendBlocked").value_or(0) == 1 &&
+                                        lineFieldInt(l2->text, "sameStall").value_or(0) == 1;
+            }
         }
+#endif
+        const bool noCredit = e && prevConfirmed && e->confirmed <= *prevConfirmed;
+        if (noCredit)
+        {
+            ++(continuesBlockedStall ? firesContinuingBlockedStall : firesWithoutCredit);
+        }
+#ifdef _WIN32
+        prevContinued = noCredit && continuesBlockedStall;
+#endif
         if (e)
         {
             prevConfirmed = e->confirmed;
         }
-        const auto until = i + 1 < fires.size() ? fires[i + 1].t : Clock::now();
-        voidedFires +=
-            voidLinesOf(sc.echo(), fires[i].conn, fires[i].t - Ms(100), until) > 0 ? 1u : 0u;
     }
     unsigned ackstallCloses = 0;
     for (const auto& c: sc.events().closes())
@@ -2102,6 +2130,7 @@ bool runSlowRelayCell(StallScenario& sc,
         " completed=" + (completedInTime ? "1" : "0") + " wallMs=" + std::to_string(msSince(t0)) +
         " maxAcceptGapMs=" + std::to_string(maxAcceptGapMs) +
         " w0Ms=" + std::to_string(ackStallW0Ms());
+    detail += " firesContinuingBlockedStall=" + std::to_string(firesContinuingBlockedStall);
     const auto slowEnd = slowAt + Ms(slowForMs);
     const auto windowEngaged = poolWindowEngaged(sc.e1(), a.urlh, slowAt, slowEnd);
     detail += std::string(" poolWindow=") +
@@ -5923,8 +5952,13 @@ std::size_t urlhLines(StallScenario& sc,
 // sees one older than its grace (validity: a fire on A <= 1 s before a hold start is
 // INVALID_STAGING).
 // Validity: the gate armed A and the seam engaged (CELLSB_REQUIRE_VALID); the three holds ran (else
-// NOT_ENGAGED); the first hold started <= 2 s after the arm with no fire on A before it and the
-// window E1 published for A then was shorter than a hold (else INVALID_STAGING).
+// NOT_ENGAGED); the window E1 published for A was shorter than 14 s at the arm or within 20 s of
+// it (a gate rate depressed by load), the first hold started <= 5 s after that with no fire on A
+// before it (else INVALID_STAGING).
+// Poll holds: a frame inside hold i restarts A's stall clock; when its fire then falls due after
+// hold i + 1 starts, resume i is not judged (deferred, D@ in neutralFiresPerResume) and that fire
+// is judged at resume i + 1. Green needs every resume neutral or deferred, >= 2 neutral, and no
+// L2 on A with episode > 0 (maxEpisode == 0).
 bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const bool checkPoolsHolds)
 {
     const RoleFile a = sc.file("A");
@@ -5943,6 +5977,21 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
         return false;
     }
     const auto armAt = *sc.armedAt("A");
+    // The window must be shorter than a hold; under load the gate can arm on a depressed rate, so
+    // wait (<= 20 s) for the window to fall below the bound, and measure the staging from then.
+    constexpr long long kWindowMaxMs = 14000;
+    auto holdsFrom = armAt;
+    if (const auto w = publishedWindowMs(sc, a.urlh); w && *w >= kWindowMaxMs)
+    {
+        (void)sc.waitFor(
+            [&sc, &a, maxMs = kWindowMaxMs]()
+            {
+                const auto now = publishedWindowMs(sc, a.urlh);
+                return !now || *now < maxMs;
+            },
+            20000);
+        holdsFrom = Clock::now();
+    }
     const auto wAtArm = publishedWindowMs(sc, a.urlh);
     std::vector<std::pair<Clock::time_point, Clock::time_point>> held;
     // Per hold: A's last server frame or accepted write by its end (quietSince); a frame in a
@@ -5974,11 +6023,11 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     {
         firesBeforeHold += f.t < held.front().first ? 1u : 0u;
     }
-    const long long armToHoldMs = msBetween(armAt, held.front().first);
+    const long long armToHoldMs = msBetween(holdsFrom, held.front().first);
     // The rule's bound is "no fire before the first hold" (firesBeforeHold); the wall-time gate
     // only keeps the first hold well inside W (10 s) and leaves a late pass under load.
     constexpr long long kArmToHoldMaxMs = 5000;
-    if (armToHoldMs > kArmToHoldMaxMs || firesBeforeHold > 0 || (wAtArm && *wAtArm >= 14000))
+    if (armToHoldMs > kArmToHoldMaxMs || firesBeforeHold > 0 || (wAtArm && *wAtArm >= kWindowMaxMs))
     {
         sc.cleanup();
         ADD_FAILURE() << invalidMessage(
@@ -5999,6 +6048,7 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     const auto l2 = l2LinesOf(sc, a.urlh, sc.releasedAt());
     std::string perResume;
     unsigned resumesWithNeutralFire = 0;
+    unsigned deferredResumes = 0;
     unsigned afterFreezeFires = 0;
     long long maxEpisode = 0;
     for (const auto& l: l2)
@@ -6011,6 +6061,13 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     {
         const auto& [start, end] = held[i];
         const auto due = std::max(end, quietAtEnd[i] + Ms(wHoldMs)) + Ms(5000);
+        if (i + 1 < held.size() && quietAtEnd[i] + Ms(wHoldMs) >= held[i + 1].first)
+        {
+            // A frame inside hold i put the fire after the next hold's start: judged there.
+            ++deferredResumes;
+            perResume += (perResume.empty() ? "D@" : ",D@") + std::to_string(msBetween(end, due));
+            continue;
+        }
         unsigned neutral = 0;
         for (const auto& l: l2)
         {
@@ -6064,8 +6121,10 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
         const auto mo = sc.verify({}, /*requireAll=*/done);
         detail += std::string(" MP=") + (mp ? "ok" : "FAIL") + " completed=" + (done ? "1" : "0") +
                   " MO=" + mo.str() + " wallMs=" + std::to_string(msSince(t0));
-        const bool green = freezes.size() == 3 && minGapDs >= 150 && resumesWithNeutralFire == 3 &&
-                           inv.empty() && l7.empty() && mp && done && mo.ok;
+        const bool green = freezes.size() == 3 && minGapDs >= 150 && maxEpisode == 0 &&
+                           resumesWithNeutralFire + deferredResumes == 3 &&
+                           resumesWithNeutralFire >= 2 && inv.empty() && l7.empty() && mp && done &&
+                           mo.ok;
         return sc.report(green ? Outcome::Green : Outcome::RedOther, detail);
     }
     // CheckPools holds: no fire pending when a hold started (see above), never healed; the
@@ -6642,8 +6701,12 @@ std::optional<Fire> nextFireOn(StallScenario& sc,
     return out;
 }
 
-// Re-arms A's SendCap (4 MiB per connection, healed at the fire) once A credited after `since`.
-bool rearmAfterCredit(StallScenario& sc, const RoleFile& a, const Clock::time_point since)
+// Re-arms A's SendCap (4 MiB per connection, healed at the fire unless !healOnFire) once A credited
+// after `since`.
+bool rearmAfterCredit(StallScenario& sc,
+                      const RoleFile& a,
+                      const Clock::time_point since,
+                      const bool healOnFire = true)
 {
     const bool credited = sc.waitFor(
         [&sc, &a, since]()
@@ -6654,7 +6717,7 @@ bool rearmAfterCredit(StallScenario& sc, const RoleFile& a, const Clock::time_po
         30000);
     if (credited)
     {
-        SilenceSpec s = capSilence("A", kCap4M, /*healOnFire=*/true, ArmAt::Manual);
+        SilenceSpec s = capSilence("A", kCap4M, healOnFire, ArmAt::Manual);
         s.rateSrc = {"pool"};
         sc.arm(s);
     }
@@ -6680,8 +6743,10 @@ bool rearmAfterCredit(StallScenario& sc, const RoleFile& a, const Clock::time_po
 //     grace, the worker outside any send and the connection silent: exactly one L7 for U_A at the
 //     fire + 10 s (+- a pass) with inSend=0, the fire sendBlocked=0; W1 is admitted after it and
 //     U_A is not admitted again while the worker is held (the unhonoured mark survives the read:
-//     U_A stays barred); the honour closes. RED (a2-RC6, no unhonoured-fire release): 0 L7, W1 not
-//     admitted (NO_RC6_RELEASE).
+//     U_A stays barred); the honour closes, or (as 2b) the fire is void by a server frame after the
+//     park. The cap is not healed at this fire, only after the park, so the connection stays silent
+//     whatever the worker's position when the fire lands. RED (a2-RC6, no unhonoured-fire
+//     release): 0 L7, W1 not admitted (NO_RC6_RELEASE).
 // Then A is healed; every file completes; MO. Validity: the gate armed A and the seam engaged
 // (CELLSB_REQUIRE_VALID); each phase's fire came and its hold engaged (else NOT_ENGAGED).
 bool runHonourRaceCell(StallScenario& sc, ScopedHonourReadPark& park)
@@ -6836,7 +6901,7 @@ bool runHonourRaceCell(StallScenario& sc, ScopedHonourReadPark& park)
     // Phase 3: the unhonoured-fire release's proof, the honour read held past the grace (worker
     // outside a send).
     const auto since3 = Clock::now();
-    if (!rearmAfterCredit(sc, a, r2b ? *r2b : f2b->t))
+    if (!rearmAfterCredit(sc, a, r2b ? *r2b : f2b->t, /*healOnFire=*/false))
     {
         return invalid(InvalidCode::NotEngaged, "A never credited after phase 2b: " + detail);
     }
@@ -6862,8 +6927,12 @@ bool runHonourRaceCell(StallScenario& sc, ScopedHonourReadPark& park)
         !l7.empty() && admitLineAt(sc.echo(), a.urlh, l7.front().when).has_value();
     park.release();
     const auto r3 = park.waitReleased(5000);
+    sc.heal("A");
     std::this_thread::sleep_for(Ms(1500));
     const auto close3 = sc.events().closeOf(f3->conn, f3->t);
+    // A server frame after the park voids the fire instead of the close (the product's rule, as
+    // in phase 2b).
+    const bool void3 = r3 && voidLinesOf(sc.echo(), f3->conn, *r3 - Ms(100), Clock::now()) > 0;
     // The unhonoured-fire release at the 10 s floor: the worker is outside a send (inSend=0) and
     // the fire's frame was not blocked (sendBlocked=0).
     const long long l7AfterFireMs = l7.empty() ? -1 : msBetween(f3->t, l7.front().when);
@@ -6872,12 +6941,13 @@ bool runHonourRaceCell(StallScenario& sc, ScopedHonourReadPark& park)
     const long long blocked3 = l2f3 ? lineFieldInt(l2f3->text, "sendBlocked").value_or(-1) : -1;
     constexpr long long kRc6FloorMs = 10000;
     constexpr long long kPassMs = 1500;
+    const std::string noClose3 = void3 ? "void" : "none";
     detail +=
         " p3{holdMs=" + std::to_string(holdMs) + " L7=" + std::to_string(l7.size()) +
         " L7AfterFireMs=" + std::to_string(l7AfterFireMs) + " inSend=" + std::to_string(inSend) +
         " sendBlocked=" + std::to_string(blocked3) + " w1Admitted=" + (w1Admit ? "1" : "0") +
-        " uaReadmittedInPark=" + (uaReadmitted ? "1" : "0") + " close=" +
-        (close3 && r3 && close3->t >= *r3 - Ms(100) ? close3->reason : std::string("none")) + "}";
+        " uaReadmittedInPark=" + (uaReadmitted ? "1" : "0") +
+        " close=" + (close3 && r3 && close3->t >= *r3 - Ms(100) ? close3->reason : noClose3) + "}";
     if (l7.empty())
     {
         sc.heal("A");
@@ -6886,8 +6956,8 @@ bool runHonourRaceCell(StallScenario& sc, ScopedHonourReadPark& park)
     }
     const bool phase3 = l7.size() == 1 && l7AfterFireMs >= kRc6FloorMs - kPassMs &&
                         l7AfterFireMs <= kRc6FloorMs + kPassMs && inSend == 0 && blocked3 == 0 &&
-                        w1Admit.has_value() && !uaReadmitted && close3 &&
-                        close3->reason == "ackstall";
+                        w1Admit.has_value() && !uaReadmitted &&
+                        ((close3 && close3->reason == "ackstall") || (!close3 && void3));
     // Everything completes.
     sc.heal("A");
     const bool allDone = waitAllFinished(sc, 240000);

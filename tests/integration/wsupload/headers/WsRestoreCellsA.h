@@ -466,10 +466,11 @@ private:
                                        const std::uint32_t except,
                                        const std::map<std::uint32_t, Clock::time_point>& frames)
     {
+        // A file still in E1 without its completion frame references its URL, also once all its
+        // bytes are confirmed: the completion comes on that pool, and D6 starts at the frame.
         for (const auto& f: s.files)
         {
-            if (f.fileno != except && f.urlh == urlh && !frames.count(f.fileno) &&
-                f.confirmed < f.size)
+            if (f.fileno != except && f.urlh == urlh && !frames.count(f.fileno))
             {
                 return true;
             }

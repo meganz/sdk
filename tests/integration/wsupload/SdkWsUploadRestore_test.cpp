@@ -19,6 +19,7 @@
 #include "megaapi.h"
 #include "sdk_test_utils.h"
 #include "SdkTest_test.h"
+#include "wsupload/headers/ScopedUploadSpeedLimit.h"
 #include "wsupload/headers/SdkWsUploadTest.h"
 #include "wsupload/headers/WsRestoreCapabilities.h"
 #include "wsupload/headers/WsRestoreCellsA.h"
@@ -102,6 +103,9 @@ TEST_F(SdkWsUploadRestoreTest, E1SnapshotSmoke)
     TransferTracker ut(&api);
     ::mega::MegaUploadOptions options;
     options.mtime = ::mega::MegaUploadOptions::INVALID_CUSTOM_MOD_TIME;
+    // 2 MiB/s (about 6 s for the file): the upload spans many checkPools passes, so a pass sees a
+    // chunk in flight (hwmFilesWithBytesInFlight) also on a loaded agent.
+    ::mega::test::wsupload::ScopedUploadSpeedLimit cap(api, 2 * 1024 * 1024);
     api.startUpload(name, root.get(), nullptr, &options, &ut);
 
     // E1 while the upload runs: the file once its key and IV were snapshotted at the pick.
@@ -176,8 +180,10 @@ TEST_F(SdkWsUploadRestoreTest, E1SnapshotSmoke)
     const auto summary = census.summary();
     EXPECT_GE(summary.samples, 1u) << "the [WSG] census took no sample";
     EXPECT_EQ(summary.maxPinnedSending, 0u);
+    // Any failed assertion of the cell (the HWM and E1 checks above included) is not a PASS.
     logVerdict(kCell,
-               verdict.ok && run.ok ? VerdictClass::Pass : VerdictClass::UnexpectedRed,
+               verdict.ok && run.ok && !::testing::Test::HasFailure() ? VerdictClass::Pass :
+                                                                        VerdictClass::UnexpectedRed,
                "keyFp=" + file->keyFp + " classPools=" + std::to_string(classPools) +
                    " census=" + std::to_string(summary.samples) +
                    " pinnedProbe=" + std::to_string(::mega::test::wsupload::kHasSdk6515Pin));
