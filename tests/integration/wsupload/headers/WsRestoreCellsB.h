@@ -2801,6 +2801,20 @@ struct Role
     std::size_t pre = 0; // restored: confirmed bytes before the quit (PRE)
 };
 
+// When a seam silence with healOnFire heals: at the target's ack-stall fire (the seam's
+// heal-at-fire, on the manager thread), or at the close of a target connection with
+// reason=ackstall (the scenario's close observer), so the connection stays silent through the
+// honour read whatever the worker's position when the fire lands.
+// Close: SendCap and RecvSwallow only (a SendBlock worker sleeps inside curlSend until healed, so
+// it never closes: a SendBlock silence heals at the fire), and one connection per target (C = 1):
+// the URL heals at its first ack-stall close, so with C > 1 the other fired connections would be
+// healed before their own honour reads.
+enum class HealAt
+{
+    Fire,
+    Close,
+};
+
 struct SilenceSpec
 {
     std::string target;
@@ -2808,6 +2822,9 @@ struct SilenceSpec
     std::uint64_t param = 4 * kMiB;
     unsigned connLimit = 0;
     bool healOnFire = true;
+    // Seams (SendCap, SendBlock, RecvSwallow) with healOnFire only; relay silences heal at the
+    // fire.
+    HealAt healAt = HealAt::Fire;
     // r67d, with healOnFire: a relay target arms the connections opened after the first fire with
     // relayAfterHeal (else it stops arming them).
     std::optional<::sdk_test::RelayArm> relayAfterHeal;
@@ -3189,6 +3206,9 @@ public:
     {
         const RoleFile f = file(s.target);
         const std::string url = f.url;
+        const bool closeHeal = s.healOnFire && s.healAt == HealAt::Close &&
+                               (s.kind == Silence::SendCap || s.kind == Silence::RecvSwallow);
+        const bool seamHealOnFire = s.healOnFire && !closeHeal;
         switch (s.kind)
         {
             case Silence::SendCap:
@@ -3196,13 +3216,13 @@ public:
                            ::mega::WsUrlSeamHook::Mode::SendCap,
                            s.param,
                            s.connLimit,
-                           s.healOnFire);
+                           seamHealOnFire);
                 break;
             case Silence::SendBlock:
-                armUrlSeam(url, ::mega::WsUrlSeamHook::Mode::SendBlock, s.param, 0, s.healOnFire);
+                armUrlSeam(url, ::mega::WsUrlSeamHook::Mode::SendBlock, s.param, 0, seamHealOnFire);
                 break;
             case Silence::RecvSwallow:
-                armUrlSeam(url, ::mega::WsUrlSeamHook::Mode::RecvSwallow, 0, 0, s.healOnFire);
+                armUrlSeam(url, ::mega::WsUrlSeamHook::Mode::RecvSwallow, 0, 0, seamHealOnFire);
                 break;
             case Silence::Relay:
                 if (mTargeting)
@@ -3230,15 +3250,28 @@ public:
             std::lock_guard<std::mutex> g(mArmMutex);
             mArmedAt[s.target] = Clock::now();
             mArmedSpecs[s.target] = s;
+            if (closeHeal)
+            {
+                mHealAtClose.insert(s.target);
+            }
+            else
+            {
+                mHealAtClose.erase(s.target);
+            }
         }
         printLine("[R6775_ARM] cell=" + mSpec.cell + " target=" + s.target + " urlh=" + f.urlh +
                   " kind=" + std::to_string(static_cast<int>(s.kind)) + " param=" +
-                  std::to_string(s.param) + " healOnFire=" + (s.healOnFire ? "1" : "0"));
+                  std::to_string(s.param) + " healOnFire=" + (s.healOnFire ? "1" : "0") +
+                  " healAt=" + (s.healAt == HealAt::Close ? "close" : "fire"));
     }
 
     void heal(const std::string& id)
     {
         const RoleFile f = file(id);
+        {
+            std::lock_guard<std::mutex> g(mArmMutex);
+            mHealAtClose.erase(id);
+        }
         healUrlSeam(f.url);
         if (mTargeting)
         {
@@ -3674,6 +3707,10 @@ private:
             {
                 mTargeting->onClose(c);
             }
+            if (c.reason == "ackstall")
+            {
+                healAtClose(c);
+            }
             std::function<void(const ConnClose&)> fn;
             {
                 std::lock_guard<std::mutex> g(mCloseHookMutex);
@@ -3700,6 +3737,47 @@ private:
             }
         };
         return cb;
+    }
+
+    // HealAt::Close: an ack-stall close of a connection of a target armed to heal at its close
+    // heals the target's URL seam (once per arm), synchronously on the closing thread (the seam
+    // takes only its own mutex, as noteAckStallFire from the fire observer).
+    void healAtClose(const ConnClose& c)
+    {
+        std::set<std::string> pending;
+        {
+            std::lock_guard<std::mutex> g(mArmMutex);
+            pending = mHealAtClose;
+        }
+        for (const auto& id: pending)
+        {
+            const RoleFile f = file(id);
+            if (f.urlh != c.urlh)
+            {
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> g(mArmMutex);
+                if (!mHealAtClose.erase(id))
+                {
+                    continue;
+                }
+            }
+            healUrlSeam(f.url);
+            long long afterFireMs = -1;
+            const auto fires = mEvents.fires();
+            for (auto it = fires.rbegin(); it != fires.rend(); ++it)
+            {
+                if (it->conn == c.conn && it->t <= c.t)
+                {
+                    afterFireMs = msBetween(it->t, c.t);
+                    break;
+                }
+            }
+            printLine("[R6775_HEAL] cell=" + mSpec.cell + " target=" + id + " urlh=" + c.urlh +
+                      " at=close port=" + std::to_string(c.port) +
+                      " afterFireMs=" + std::to_string(afterFireMs));
+        }
     }
 
     void createFreshFiles()
@@ -4193,6 +4271,7 @@ private:
     mutable std::mutex mArmMutex;
     std::map<std::string, Clock::time_point> mArmedAt;
     std::map<std::string, SilenceSpec> mArmedSpecs;
+    std::set<std::string> mHealAtClose; // armed HealAt::Close targets not healed yet
     std::vector<SilenceSpec> mPendingBound;
     std::optional<Clock::time_point> mGateFrom; // pool-rate gates count credits from here
     std::atomic<bool> mGateCapActive{false};

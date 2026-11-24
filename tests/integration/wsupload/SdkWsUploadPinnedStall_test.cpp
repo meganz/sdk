@@ -6701,12 +6701,12 @@ std::optional<Fire> nextFireOn(StallScenario& sc,
     return out;
 }
 
-// Re-arms A's SendCap (4 MiB per connection, healed at the fire unless !healOnFire) once A credited
-// after `since`.
+// Re-arms A's SendCap (4 MiB per connection) once A credited after `since`; `heal`: healed at the
+// fire, at the ack-stall close of the fired connection, or never (the cell heals it).
 bool rearmAfterCredit(StallScenario& sc,
                       const RoleFile& a,
                       const Clock::time_point since,
-                      const bool healOnFire = true)
+                      const std::optional<HealAt> heal)
 {
     const bool credited = sc.waitFor(
         [&sc, &a, since]()
@@ -6717,7 +6717,8 @@ bool rearmAfterCredit(StallScenario& sc,
         30000);
     if (credited)
     {
-        SilenceSpec s = capSilence("A", kCap4M, healOnFire, ArmAt::Manual);
+        SilenceSpec s = capSilence("A", kCap4M, heal.has_value(), ArmAt::Manual);
+        s.healAt = heal.value_or(HealAt::Fire);
         s.rateSrc = {"pool"};
         sc.arm(s);
     }
@@ -6725,8 +6726,10 @@ bool rearmAfterCredit(StallScenario& sc,
 }
 
 // SPinHonourRace_Seam: A (C = 1, URL U_A) is silenced
-// at its pool-rate gate (SendCap 4 MiB, healed at the fire), W = 5 s; W1 waits in A's class; S1
-// and S2 (small, one URL) are held paused until A's first fire.
+// at its pool-rate gate (SendCap 4 MiB, healed at the ack-stall close of the fired connection:
+// HealAt::Close, [R6775_HEAL] at=close), W = 5 s; W1 waits in A's class; S1 and S2 (small, one URL)
+// are held paused until A's first fire. Phase 2 re-arms the cap the same way. Healed at the fire,
+// a worker already past its honour check would send on the healed rule and void the fire.
 //  1. The honour read of A's first fire is held 1.5 s while S1 and S2 resume and complete (the
 //     manager wakes): exactly one L2 on the parked connection within the park; the honour closes
 //     (reason=ackstall); 0 void on a connection opened after the fire. RED (a2-R6-4, the flag
@@ -6816,7 +6819,7 @@ bool runHonourRaceCell(StallScenario& sc, ScopedHonourReadPark& park)
             }
         });
     const auto since2 = Clock::now();
-    if (!rearmAfterCredit(sc, a, close1 ? close1->t : f1->t))
+    if (!rearmAfterCredit(sc, a, close1 ? close1->t : f1->t, HealAt::Close))
     {
         return invalid(InvalidCode::NotEngaged, "A never credited after phase 1: " + detail);
     }
@@ -6901,7 +6904,7 @@ bool runHonourRaceCell(StallScenario& sc, ScopedHonourReadPark& park)
     // Phase 3: the unhonoured-fire release's proof, the honour read held past the grace (worker
     // outside a send).
     const auto since3 = Clock::now();
-    if (!rearmAfterCredit(sc, a, r2b ? *r2b : f2b->t, /*healOnFire=*/false))
+    if (!rearmAfterCredit(sc, a, r2b ? *r2b : f2b->t, std::nullopt))
     {
         return invalid(InvalidCode::NotEngaged, "A never credited after phase 2b: " + detail);
     }
@@ -7188,7 +7191,11 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinHonourRace_Seam)
                   restoredRole("W1", SizeRole::Big, 24 * kMiB),
                   s1,
                   s2};
-    spec.silences = {poolRateGated(capSilence("A", kCap4M, /*healOnFire=*/true))};
+    // Healed at the ack-stall close of its first fire (HealAt::Close), not at the fire: the parked
+    // connection stays silent through the honour read whatever the worker's position.
+    SilenceSpec silenceA = poolRateGated(capSilence("A", kCap4M, /*healOnFire=*/true));
+    silenceA.healAt = HealAt::Close;
+    spec.silences = {silenceA};
     spec.gateCapBps = kGateCapBps;
     // The cap stays after the gate, so A cannot finish between the phases whatever the link (the
     // cell was INVALID_NOT_ENGAGED on a fast link with the cap lifted).
