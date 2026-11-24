@@ -431,21 +431,34 @@ namespace mega::test::wsupload::restore
 // E1 and the engine seams
 // ---------------------------------------------------------------------------------------------
 
-bool fetchRestoreSnapshot(::mega::MegaApi& api, Snapshot& out, const int timeoutSeconds)
+bool fetchRestoreSnapshotTimed(::mega::MegaApi& api, TimedSnapshot& out, const int timeoutSeconds)
 {
-    return runOnClientThreadWithResult<Snapshot>(
+    return runOnClientThreadWithResult<TimedSnapshot>(
         api,
         out,
         timeoutSeconds,
-        [](::mega::MegaClient* client, std::shared_ptr<std::promise<Snapshot>> promise)
+        [](::mega::MegaClient* client, std::shared_ptr<std::promise<TimedSnapshot>> promise)
         {
-            Snapshot s;
+            TimedSnapshot r;
+            r.before = std::chrono::steady_clock::now();
             if (client && client->wsEngine())
             {
-                s = client->wsEngine()->getRestoreSnapshotForTesting();
+                r.s = client->wsEngine()->getRestoreSnapshotForTesting();
             }
-            promise->set_value(std::move(s));
+            r.after = std::chrono::steady_clock::now();
+            promise->set_value(std::move(r));
         });
+}
+
+bool fetchRestoreSnapshot(::mega::MegaApi& api, Snapshot& out, const int timeoutSeconds)
+{
+    TimedSnapshot r;
+    if (!fetchRestoreSnapshotTimed(api, r, timeoutSeconds))
+    {
+        return false;
+    }
+    out = std::move(r.s);
+    return true;
 }
 
 namespace

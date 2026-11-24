@@ -21,7 +21,10 @@ namespace
 {
 
 using ::mega::test::wsupload::restore::cellsb::ConnOpen;
+using ::mega::test::wsupload::restore::cellsb::E1Sample;
 using ::mega::test::wsupload::restore::cellsb::healOpens;
+using ::mega::test::wsupload::restore::cellsb::stampLower;
+using ::mega::test::wsupload::restore::cellsb::stampUpper;
 using Clock = std::chrono::steady_clock;
 using Ms = std::chrono::milliseconds;
 
@@ -132,6 +135,39 @@ TEST_F(WsStallHealDetector, OnlyOpensInsideTheDetectionWindowAreReported)
     const auto heals = healOpens(before.opens(), mReleased, mEngaged, mUntil, 2);
     // kConnB is the second identity: the ramp; the reopen of kConnA was before the engagement.
     EXPECT_TRUE(heals.empty());
+}
+
+// The stamp of an E1 age lies in [taken - (age + 1) ds, t - (age - 1) ds]; no stamp for -1.
+TEST_F(WsStallHealDetector, StampIntervalContainsTheStamp)
+{
+    E1Sample s;
+    s.taken = mT0;
+    s.t = mT0 + Ms(2);
+    ASSERT_TRUE(stampLower(s, 37).has_value());
+    ASSERT_TRUE(stampUpper(s, 37).has_value());
+    EXPECT_EQ(*stampLower(s, 37), mT0 - Ms(3800));
+    EXPECT_EQ(*stampUpper(s, 37), mT0 + Ms(2) - Ms(3600));
+    EXPECT_FALSE(stampLower(s, -1).has_value());
+    EXPECT_FALSE(stampUpper(s, -1).has_value());
+}
+
+// A sample whose build took 1.5 s: the lower bound does not move, the upper one moves 1.5 s
+// later, so a "newer than X" check cannot flag what the fast sample did not.
+TEST_F(WsStallHealDetector, ASlowSampleOnlyWidensTheInterval)
+{
+    E1Sample fast;
+    fast.taken = mT0;
+    fast.t = mT0 + Ms(2);
+    E1Sample slow;
+    slow.taken = mT0;
+    slow.t = mT0 + Ms(1500);
+    ASSERT_TRUE(stampLower(slow, 37).has_value());
+    ASSERT_TRUE(stampUpper(slow, 37).has_value());
+    EXPECT_EQ(*stampLower(slow, 37), *stampLower(fast, 37));
+    EXPECT_EQ(*stampUpper(slow, 37), mT0 + Ms(1500) - Ms(3600));
+    const auto x = mT0 - Ms(3700);
+    EXPECT_FALSE(*stampLower(fast, 37) > x);
+    EXPECT_FALSE(*stampLower(slow, 37) > x);
 }
 
 #endif

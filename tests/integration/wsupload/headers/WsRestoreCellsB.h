@@ -1250,7 +1250,10 @@ inline std::optional<std::size_t> sizeForRole(const std::vector<m_off_t>& bounds
 
 struct E1Sample
 {
+    // The client thread's clock right after the engine built the snapshot (never the sampler
+    // thread's: its wake-up can lag by a host stall), and right before (`taken`).
     Clock::time_point t;
+    Clock::time_point taken;
     Snapshot s;
 };
 
@@ -1261,7 +1264,9 @@ public:
         mApi(api),
         mCell(std::move(cell)),
         mPeriod(period)
-    {}
+    {
+        mLagForTestingMs = envInt("R6775_E1_LAG_MS", 0);
+    }
 
     ~E1History()
     {
@@ -1337,6 +1342,24 @@ public:
         return mTimeouts;
     }
 
+    long long lagMaxMs() const
+    {
+        std::lock_guard<std::mutex> g(mMutex);
+        return mLagMaxMs;
+    }
+
+    long long buildMaxMs() const
+    {
+        std::lock_guard<std::mutex> g(mMutex);
+        return mBuildMaxMs;
+    }
+
+    std::size_t count() const
+    {
+        std::lock_guard<std::mutex> g(mMutex);
+        return mSamples.size();
+    }
+
 private:
     void run()
     {
@@ -1359,8 +1382,17 @@ private:
                 }
             }
             E1Sample smp;
-            const bool ok = fetchRestoreSnapshot(mApi, smp.s, 3) && smp.s.found;
-            smp.t = Clock::now();
+            TimedSnapshot ts;
+            const bool ok = fetchRestoreSnapshotTimed(mApi, ts, 3) && ts.s.found;
+            // Test knob (proof of the time base): delays every fifth sample on this thread.
+            if (mLagForTestingMs > 0 && (mIndex++ % 5) == 2)
+            {
+                std::this_thread::sleep_for(Ms(mLagForTestingMs));
+            }
+            const auto woke = Clock::now();
+            smp.s = std::move(ts.s);
+            smp.taken = ts.before;
+            smp.t = ts.after;
             std::function<void(const E1Sample&)> cb;
             {
                 std::lock_guard<std::mutex> g(mMutex);
@@ -1369,6 +1401,10 @@ private:
                     ++mTimeouts;
                     continue;
                 }
+                const long long lag = msBetween(smp.t, woke);
+                const long long build = msBetween(smp.taken, smp.t);
+                mLagMaxMs = lag > mLagMaxMs ? lag : mLagMaxMs;
+                mBuildMaxMs = build > mBuildMaxMs ? build : mBuildMaxMs;
                 mSamples.push_back(smp);
                 cb = mOnSample;
             }
@@ -1397,6 +1433,10 @@ private:
     std::vector<E1Sample> mSamples;
     std::function<void(const E1Sample&)> mOnSample;
     unsigned mTimeouts = 0;
+    long long mLagForTestingMs = 0;
+    unsigned mIndex = 0;
+    long long mLagMaxMs = 0;
+    long long mBuildMaxMs = 0;
 };
 
 inline const Snapshot::Pool* poolOfUrlh(const Snapshot& s,
@@ -1478,6 +1518,28 @@ inline std::optional<Clock::time_point> stampOf(const Clock::time_point t, const
         return std::nullopt;
     }
     return t - Ms(static_cast<long long>(ageDs) * 100);
+}
+
+// The interval that contains the true time of an E1 age: the engine read its clock between
+// smp.taken and smp.t, and both the stamp and that clock are floored to a decisecond. A check
+// that flags "newer than X" uses stampLower; "older than X" uses stampUpper. A slow sample only
+// widens the interval.
+inline std::optional<Clock::time_point> stampLower(const E1Sample& smp, const dstime ageDs)
+{
+    if (ageDs < 0)
+    {
+        return std::nullopt;
+    }
+    return smp.taken - Ms((static_cast<long long>(ageDs) + 1) * 100);
+}
+
+inline std::optional<Clock::time_point> stampUpper(const E1Sample& smp, const dstime ageDs)
+{
+    if (ageDs < 0)
+    {
+        return std::nullopt;
+    }
+    return smp.t - Ms((static_cast<long long>(ageDs) - 1) * 100);
 }
 
 // Arms whose build runs the pinned watchdog (it publishes the pool window in E1 and L2).
@@ -3726,6 +3788,10 @@ public:
         if (mE1)
         {
             mE1->stop();
+            printLine("[R6775_E1] cell=" + mSpec.cell + " samples=" + std::to_string(mE1->count()) +
+                      " timeouts=" + std::to_string(mE1->timeouts()) +
+                      " lagMaxMs=" + std::to_string(mE1->lagMaxMs()) +
+                      " buildMaxMs=" + std::to_string(mE1->buildMaxMs()));
         }
         mEvents.uninstall();
         if (mStage)
@@ -4314,17 +4380,18 @@ private:
                     }
                     for (const auto& c: p.conns)
                     {
-                        const auto in = stampOf(smp.t, c.lastInboundAgeDs);
+                        const auto in = stampLower(smp, c.lastInboundAgeDs);
+                        const auto inMax = stampUpper(smp, c.lastInboundAgeDs);
                         const auto armT = armedAt[id];
                         if (ports.count(c.localPort) && in && *in > armT + std::chrono::seconds(1))
                         {
-                            // An inbound frame after the hold settled: is it after this port's
-                            // open (the open seed is not a credit)?
+                            // Provably after the hold settled: is it this port's open seed (the
+                            // interval overlaps the open event within 300 ms)?
                             bool seed = false;
                             for (const auto& o: mEvents.opensOf(f.urlh))
                             {
-                                seed = seed || (o.port == c.localPort &&
-                                                std::llabs(msBetween(o.t, *in)) < 300);
+                                seed = seed || (o.port == c.localPort && *in <= o.t + Ms(300) &&
+                                                *inMax >= o.t - Ms(300));
                             }
                             if (!seed)
                             {
@@ -4340,7 +4407,9 @@ private:
                 const auto st = urlSeamStats(f.url);
                 if (st.blockedSends > 0 || st.blockWaits > 0 || st.swallowed > 0)
                 {
-                    mEngagedAt[id] = smp.t;
+                    // The statistics are read live on this thread: the engagement is at or before
+                    // now, whatever the sample's own time.
+                    mEngagedAt[id] = Clock::now();
                 }
                 continue;
             }

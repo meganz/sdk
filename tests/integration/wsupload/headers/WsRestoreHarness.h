@@ -180,6 +180,17 @@ using Snapshot = ::mega::ws::UploadEngine::RestoreSnapshotForTesting;
 
 // E1. False on a client-thread timeout; out.found == false when the client has no WS engine.
 bool fetchRestoreSnapshot(::mega::MegaApi& api, Snapshot& out, int timeoutSeconds = 10);
+
+// E1 with the client thread's clock right before and right after the engine built it: the engine
+// read its own clock (the reference of every age in the snapshot) between the two.
+struct TimedSnapshot
+{
+    Snapshot s;
+    std::chrono::steady_clock::time_point before;
+    std::chrono::steady_clock::time_point after;
+};
+
+bool fetchRestoreSnapshotTimed(::mega::MegaApi& api, TimedSnapshot& out, int timeoutSeconds = 10);
 bool resetHighWaterMarks(::mega::MegaApi& api, int timeoutSeconds = 10);
 // True if a refresh was launched.
 bool forceRefreshPools(::mega::MegaApi& api, int timeoutSeconds = 10);
