@@ -15,6 +15,9 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
 #include <vector>
 
 namespace
@@ -22,6 +25,7 @@ namespace
 
 using ::mega::test::wsupload::restore::cellsb::ConnOpen;
 using ::mega::test::wsupload::restore::cellsb::E1Sample;
+using ::mega::test::wsupload::restore::cellsb::freezeBreach;
 using ::mega::test::wsupload::restore::cellsb::healOpens;
 using ::mega::test::wsupload::restore::cellsb::stampLower;
 using ::mega::test::wsupload::restore::cellsb::stampUpper;
@@ -61,6 +65,64 @@ private:
     Clock::time_point mT0;
     std::vector<ConnOpen> mOpens;
 };
+
+// One connection of the frozen URL as the engine sees it: absolute stamps (ms from t0).
+struct ConnAt
+{
+    std::uint16_t port = 0;
+    long long inboundMs = 0;
+    long long openedMs = 0;
+};
+
+const std::string kUrlh = "0000abcd";
+
+// An E1 sample stored at t0 + atMs whose build took buildMs; the engine read its clock at the
+// start of the build (the earliest it can), and the ages are floored to a decisecond.
+E1Sample sampleAt(const Clock::time_point t0,
+                  const long long atMs,
+                  const std::vector<ConnAt>& conns,
+                  const long long buildMs = 0)
+{
+    E1Sample smp;
+    smp.t = t0 + Ms(atMs);
+    smp.taken = smp.t - Ms(buildMs);
+    smp.s.found = true;
+    const long long engineMs = atMs - buildMs;
+    ::mega::ws::UploadEngine::RestoreSnapshotForTesting::Pool p;
+    p.urlh = kUrlh;
+    p.pinned = true;
+    for (const auto& c: conns)
+    {
+        ::mega::ws::UploadEngine::RestoreSnapshotForTesting::Conn sc;
+        sc.localPort = c.port;
+        sc.lastInboundAgeDs = static_cast<::mega::dstime>((engineMs - c.inboundMs) / 100);
+        sc.openedAgeDs = static_cast<::mega::dstime>((engineMs - c.openedMs) / 100);
+        p.conns.push_back(sc);
+    }
+    smp.s.pools.push_back(p);
+    return smp;
+}
+
+// Freeze backstop tables (freezeBreach): the reference sample is at 10 s; connection 1 opened at
+// 1 s and read its last frame at 4 s.
+constexpr long long kRefMs = 10000;
+const ConnAt kQuiet{1, 4000, 1000};
+
+// Samples every 200 ms from the reference on, with `conn` in [fromMs, toConnMs] (kQuiet otherwise).
+std::vector<E1Sample>
+    backstopRun(const Clock::time_point t0,
+                const long long toMs,
+                const ConnAt& conn,
+                const long long fromMs,
+                const long long toConnMs = (std::numeric_limits<long long>::max)())
+{
+    std::vector<E1Sample> out;
+    for (long long t = kRefMs; t <= toMs; t += 200)
+    {
+        out.push_back(sampleAt(t0, t, {t >= fromMs && t <= toConnMs ? conn : kQuiet}));
+    }
+    return out;
+}
 
 class WsStallHealDetector: public ::testing::Test
 {
@@ -168,6 +230,101 @@ TEST_F(WsStallHealDetector, ASlowSampleOnlyWidensTheInterval)
     const auto x = mT0 - Ms(3700);
     EXPECT_FALSE(*stampLower(fast, 37) > x);
     EXPECT_FALSE(*stampLower(slow, 37) > x);
+}
+
+// 1. The same stamp in every sample, one sample built in 1.5 s: no breach.
+TEST_F(WsStallHealDetector, BackstopUnchangedStampIsNoBreachEvenWithASlowSample)
+{
+    auto samples = backstopRun(mT0, 20000, kQuiet, 0);
+    samples[20] = sampleAt(mT0, kRefMs + 20 * 200, {kQuiet}, 1500);
+    const auto b = freezeBreach(samples, kUrlh, mT0 + Ms(kRefMs), mT0 + Ms(20000), {});
+    EXPECT_EQ(b.credits, 0u);
+    EXPECT_EQ(b.stamps, 0u);
+}
+
+// 2. A newer inbound stamp proven by one sample only: no breach; by two samples: one.
+TEST_F(WsStallHealDetector, BackstopNewerStampNeedsTwoSamples)
+{
+    const ConnAt framed{1, 12000, 1000};
+    const auto once = backstopRun(mT0, 20000, framed, 12200, 12200);
+    EXPECT_EQ(freezeBreach(once, kUrlh, mT0 + Ms(kRefMs), mT0 + Ms(20000), {}).stamps, 0u);
+    const auto twice = backstopRun(mT0, 20000, framed, 12200, 12400);
+    EXPECT_EQ(freezeBreach(twice, kUrlh, mT0 + Ms(kRefMs), mT0 + Ms(20000), {}).stamps, 1u);
+}
+
+// 3. A connection whose open stamp moved, or whose port is not in the reference sample, with its
+// inbound stamp at its open seed: no breach. Once it reads a frame (>= 2 ds after its own open) in
+// two consecutive samples: one.
+TEST_F(WsStallHealDetector, BackstopReopenedConnectionCountsOnlyAFrameAfterItsOpen)
+{
+    const ConnAt reopened{1, 12000, 12000};
+    EXPECT_EQ(freezeBreach(backstopRun(mT0, 20000, reopened, 12200),
+                           kUrlh,
+                           mT0 + Ms(kRefMs),
+                           mT0 + Ms(20000),
+                           {})
+                  .stamps,
+              0u);
+    const ConnAt newPort{2, 12000, 12000};
+    EXPECT_EQ(freezeBreach(backstopRun(mT0, 20000, newPort, 12200),
+                           kUrlh,
+                           mT0 + Ms(kRefMs),
+                           mT0 + Ms(20000),
+                           {})
+                  .stamps,
+              0u);
+    const ConnAt newPortRead{2, 13000, 12000};
+    EXPECT_EQ(freezeBreach(backstopRun(mT0, 20000, newPortRead, 13200, 13200),
+                           kUrlh,
+                           mT0 + Ms(kRefMs),
+                           mT0 + Ms(20000),
+                           {})
+                  .stamps,
+              0u);
+    EXPECT_EQ(freezeBreach(backstopRun(mT0, 20000, newPortRead, 13200),
+                           kUrlh,
+                           mT0 + Ms(kRefMs),
+                           mT0 + Ms(20000),
+                           {})
+                  .stamps,
+              1u);
+}
+
+// 4. Credits: before the reference sample 0, inside the window 1, after `until` 0.
+TEST_F(WsStallHealDetector, BackstopCreditsCountOnlyInsideTheWindow)
+{
+    const auto samples = backstopRun(mT0, 20000, kQuiet, 0);
+    const auto ref = mT0 + Ms(kRefMs);
+    const auto until = mT0 + Ms(20000);
+    EXPECT_EQ(freezeBreach(samples, kUrlh, ref, until, {ref - Ms(300)}).credits, 0u);
+    EXPECT_EQ(freezeBreach(samples, kUrlh, ref, until, {ref + Ms(300)}).credits, 1u);
+    EXPECT_EQ(freezeBreach(samples, kUrlh, ref, until, {until + Ms(300)}).credits, 0u);
+}
+
+// Without the reference sample the stamp term abstains with a reason (it would otherwise treat
+// every connection as opened since).
+TEST_F(WsStallHealDetector, BackstopAbstainsWithoutTheReferenceSample)
+{
+    auto samples = backstopRun(mT0, 20000, ConnAt{1, 12000, 1000}, 12200);
+    samples.erase(samples.begin());
+    const auto b = freezeBreach(samples, kUrlh, mT0 + Ms(kRefMs), mT0 + Ms(20000), {});
+    EXPECT_EQ(b.stamps, 0u);
+    EXPECT_FALSE(b.abstained.empty());
+    EXPECT_TRUE(freezeBreach(backstopRun(mT0, 20000, kQuiet, 0),
+                             kUrlh,
+                             mT0 + Ms(kRefMs),
+                             mT0 + Ms(20000),
+                             {})
+                    .abstained.empty());
+}
+
+// 5. Samples after `until` are ignored.
+TEST_F(WsStallHealDetector, BackstopSamplesAfterTheWindowAreIgnored)
+{
+    const ConnAt framed{1, 21000, 1000};
+    const auto samples = backstopRun(mT0, 25000, framed, 21200);
+    EXPECT_EQ(freezeBreach(samples, kUrlh, mT0 + Ms(kRefMs), mT0 + Ms(20000), {}).stamps, 0u);
+    EXPECT_EQ(freezeBreach(samples, kUrlh, mT0 + Ms(kRefMs), mT0 + Ms(25000), {}).stamps, 1u);
 }
 
 #endif

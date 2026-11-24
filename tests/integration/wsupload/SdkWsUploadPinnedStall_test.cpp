@@ -5997,11 +5997,16 @@ std::size_t urlhLines(StallScenario& sc,
 // lines on A within w of each hold's end).
 // Validity: the gate armed A and the seam engaged (CELLSB_REQUIRE_VALID); the three holds ran (else
 // NOT_ENGAGED); no fire on A before the first hold, and every hold at most 150 s (a longer one
-// needs a pool rate below about 85 kB/s with 6 MiB in flight, no CI link) (else INVALID_STAGING);
-// the freeze held: no credit of A from 300 ms after the arm, and no inbound stamp on a connection
-// of A not opened since the arm that moved > 1 s from its own first sample after the arm, up to
-// the heal (Poll) or to the end of the holds (CheckPools) (else INVALID_STAGING, the backstop:
-// unreachable while the freeze holds). armToHoldMs and wHold1Ms are printed.
+// needs a pool rate below about 130 kB/s (the hold is 2 x (Bout + C x 1 MiB) / Rp + 3 s; 6.4 MB in
+// flight, C = 3), no CI link) (else INVALID_STAGING); the freeze held (else INVALID_STAGING, the
+// backstop freezeBreach: unreachable while the freeze holds): no credit of A after hold 1's settled
+// sample (the one the hold was sized from; anything earlier is in the Bout and the rate the hold
+// used), no stamp that two samples prove newer than the same connection's stamp in that sample on
+// a connection whose open stamp did not move, and no connection opened since that reads a frame
+// (inbound >= 2 ds after its own open in two consecutive samples); the window ends at the heal
+// (Poll), the end of the holds (CheckPools) or A's first L3 or invalidation. CheckPools: A's URL is
+// not invalidated before the end of the holds (else INVALID_STAGING). armToHoldMs and wHold1Ms are
+// printed.
 // Poll holds: a frame inside hold i restarts A's stall clock; when its fire then falls due after
 // hold i + 1 starts, resume i is not judged (deferred, D@ in neutralFiresPerResume) and that fire
 // is judged at resume i + 1 (with the freeze this counts 0). Each resume is judged with the window
@@ -6052,6 +6057,7 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
         long long wMs = 0;
         long long headroomMs = 0;
         std::string trail; // the Bout values seen while waiting
+        Clock::time_point at; // the settled sample
     };
 
     const auto settle = [&sc, &a]()
@@ -6075,6 +6081,7 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
                 else if (msBetween(since, smp->t) >= kSettleMs)
                 {
                     r.ok = true;
+                    r.at = smp->t;
                     r.ms = msSince(from);
                     r.boutB = p->boutBytes;
                     r.wMs = pinnedWindowMs(smp->s, a.urlh).value_or(ackStallW0Ms());
@@ -6286,25 +6293,28 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
                                             " wHold1Ms=" + std::to_string(wHold1) + " " + schedule);
         return false;
     }
-    // The freeze backstop, from the arm to `until`:
-    //  - no credit of A from armAt + 300 ms (a frame that passed the swallow check just before the
-    //    RecvSwallow rule was armed still waits for uploadMutex before it credits; any such credit
-    //    is before the first settled sample, which the holds are sized from);
-    //  - no inbound stamp on a connection of A not opened since the arm that moved by > 1 s from
-    //    the same connection's stamp in the first E1 sample after the arm (a stamp compared with
-    //    its own earlier sample, not with armAt: the sampler's latency and the ds floor shift both
-    //    alike). The credit term alone would miss a non-ack frame (a server event), which stamps
-    //    without crediting.
-    // The window also ends where A's frozen URL is abandoned: A's first L3 line (logged under
-    // uploadMutex when the invalidation is queued, before the drain runs it and before A can be
-    // restarted anywhere: same thread, program order) or A's first invalidation event, whichever
-    // is first. A credit carries only the fileno (onWsConfirmedMacsQueuedForTesting), so credits of
-    // A restarted on another URL cannot be told apart by URL; they all come after that point. On
-    // a2 the Poll cell has no invalidation (the window is unchanged) and the CheckPools cell's
-    // comes after its holds (unchanged too); on a2-R6-5 the Poll cell's freeze counts as episodes
-    // and A restarts on a fresh URL after its L3.
-    const auto freezeBroken =
-        [&sc, &a, armAt](Clock::time_point until) -> std::optional<std::string>
+    // The freeze backstop, from hold 1's sizing to `until`:
+    //  (freezeBreach, WsRestoreCellsB.h; "hold 1's sizing" is its settled sample)
+    //  - no credit of A after that sample (anything credited earlier is in the Bout and the rate
+    //    the hold was sized from);
+    //  - no inbound stamp that two samples prove newer (stampLower) than the same connection's
+    //    stamp in that sample (stampUpper), on a connection whose open stamp did not move;
+    //  - no connection opened since (every one re-opens at resume 1) whose inbound stamp is >= 2 ds
+    //    newer than its own open seed in two consecutive samples.
+    //  The samples' brackets make a late sampler widen the interval, never flag. The credit term
+    //  alone would miss a non-ack frame (a server event), which stamps without crediting.
+    // The window ends at the heal (Poll) or the end of the holds (CheckPools), or earlier where A's
+    // frozen URL is abandoned: A's first L3 line (logged under uploadMutex when the invalidation is
+    // queued, before the drain runs it and before A can be restarted anywhere: same thread,
+    // program order) or A's first invalidation event, whichever is first. A credit carries only the
+    // fileno (onWsConfirmedMacsQueuedForTesting), so credits of A restarted on another URL cannot
+    // be told apart by URL; they all come after that point. On a2 the Poll cell has no
+    // invalidation (the window is unchanged) and the CheckPools cell's comes after its holds (else
+    // INVALID_STAGING below); on a2-R6-5 the Poll cell's freeze counts as episodes and A restarts
+    // on a fresh URL after its L3.
+    // Where A's frozen URL stops being the target: `until`, or earlier A's first L3 line or
+    // invalidation (from there A legitimately restarts and credits elsewhere).
+    const auto frozenUrlEnd = [&sc, &a, armAt](Clock::time_point until)
     {
         std::string end = "until";
         for (const auto& l: sc.echo().lines(kL3Marker, armAt))
@@ -6323,45 +6333,34 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
                 end = "invalidation";
             }
         }
-        const std::size_t credits = sc.events().creditCountIn(a.fileno, armAt + Ms(300), until);
-        unsigned stamps = 0;
-        const auto opens = sc.events().opensOf(a.urlh, armAt);
-        std::map<std::uint16_t, Clock::time_point> firstStamp; // per port, first sample after arm
-        for (const auto& smp: sc.e1().samples())
+        return std::make_pair(until, end);
+    };
+    const auto freezeBroken = [&sc, &a, &holdSettle, &frozenUrlEnd](
+                                  const Clock::time_point requested) -> std::optional<std::string>
+    {
+        const auto window = frozenUrlEnd(requested);
+        const Clock::time_point until = window.first;
+        const Settled& ref = holdSettle.front();
+        const FreezeBreach b = freezeBreach(sc.e1().samples(),
+                                            a.urlh,
+                                            ref.at,
+                                            until,
+                                            sc.events().creditTimesOf(a.fileno));
+        const std::size_t credits = b.credits;
+        const unsigned stamps = b.stamps;
+        if (!b.abstained.empty())
         {
-            if (smp.t <= armAt || smp.t > until)
-            {
-                continue;
-            }
-            const auto* p = poolOfUrlh(smp.s, a.urlh, true);
-            if (!p)
-            {
-                continue;
-            }
-            for (const auto& c: p->conns)
-            {
-                const auto in = stampOf(smp.t, c.lastInboundAgeDs);
-                const bool reopened = std::any_of(opens.begin(),
-                                                  opens.end(),
-                                                  [&c](const ConnOpen& o)
-                                                  {
-                                                      return o.port == c.localPort;
-                                                  });
-                if (!in || reopened)
-                {
-                    continue;
-                }
-                const auto first = firstStamp.emplace(c.localPort, *in).first->second;
-                stamps += *in > first + std::chrono::seconds(1) ? 1u : 0u;
-            }
+            printLine("[R6775_BACKSTOP] cell=" + sc.spec().cell +
+                      " stamp term abstained: " + b.abstained);
         }
         if (credits == 0 && stamps == 0)
         {
             return std::nullopt;
         }
-        return "A credited or stamped an inbound frame after its arm: credits=" +
+        return "A credited or read a frame after hold 1 was sized: credits=" +
                std::to_string(credits) + " inboundStamps=" + std::to_string(stamps) +
-               " windowEnd=" + end + "@" + std::to_string(msBetween(armAt, until)) + "ms";
+               " windowEnd=" + window.second + "@" + std::to_string(msBetween(ref.at, until)) +
+               "ms";
     };
     const auto frozenOrInvalid = [&sc, &freezeBroken, &schedule](const Clock::time_point until)
     {
@@ -6508,6 +6507,16 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     // Until the end of the holds (after the third resume A is invalidated and restarts elsewhere).
     if (!frozenOrInvalid(held.back().second))
     {
+        return false;
+    }
+    if (const auto e = frozenUrlEnd(held.back().second); e.second != "until")
+    {
+        sc.cleanup();
+        ADD_FAILURE() << invalidMessage(InvalidCode::Staging,
+                                        "A's URL was invalidated before the holds ended (" +
+                                            e.second + " " +
+                                            std::to_string(msBetween(e.first, held.back().second)) +
+                                            " ms before the end of hold 3) " + schedule);
         return false;
     }
     std::string l2NearEnd;

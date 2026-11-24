@@ -730,23 +730,12 @@ public:
             it->second.end() - std::lower_bound(it->second.begin(), it->second.end(), since));
     }
 
-    // The credits of `fileno` in (from, to].
-    std::size_t creditCountIn(const std::uint32_t fileno,
-                              const Clock::time_point from,
-                              const Clock::time_point to) const
+    // Every credit of `fileno`, in time order.
+    std::vector<Clock::time_point> creditTimesOf(const std::uint32_t fileno) const
     {
         std::lock_guard<std::mutex> lk(mState->mutex);
         const auto it = mState->credits.find(fileno);
-        if (it == mState->credits.end())
-        {
-            return 0;
-        }
-        return static_cast<std::size_t>(std::count_if(it->second.begin(),
-                                                      it->second.end(),
-                                                      [from, to](const Clock::time_point t)
-                                                      {
-                                                          return t > from && t <= to;
-                                                      }));
+        return it == mState->credits.end() ? std::vector<Clock::time_point>{} : it->second;
     }
 
     // The first close of `conn` at or after `from`.
@@ -1540,6 +1529,96 @@ inline std::optional<Clock::time_point> stampUpper(const E1Sample& smp, const ds
         return std::nullopt;
     }
     return smp.t - Ms((static_cast<long long>(ageDs) - 1) * 100);
+}
+
+// The freeze backstop of the manager-freeze cells, as a pure function of the E1 samples and the
+// credit times of the frozen file. `refAt` is the settled sample the first hold was sized from
+// (it must be one of `samples`); the window is (refAt, until].
+//  - credits: credits in (refAt, until] (anything credited earlier is in the Bout and the rate
+//    the hold was sized from);
+//  - stamps: connections of `urlh` that read a frame in the window, each proven by two samples:
+//    a connection of the reference sample whose open stamp did not move, with an inbound stamp
+//    provably newer (stampLower) than its reference stamp (stampUpper); or a connection opened
+//    since the reference sample, whose inbound stamp is >= 2 ds newer than its own open seed in
+//    two consecutive samples (both ages come from the same engine clock read; one sample can
+//    catch onopen between its stores).
+struct FreezeBreach
+{
+    std::size_t credits = 0;
+    unsigned stamps = 0;
+    // Non-empty when the stamp term could not judge (stamps is then 0): the reference sample is
+    // not among `samples` or shows no pool of `urlh`.
+    std::string abstained;
+};
+
+inline FreezeBreach freezeBreach(const std::vector<E1Sample>& samples,
+                                 const std::string& urlh,
+                                 const Clock::time_point refAt,
+                                 const Clock::time_point until,
+                                 const std::vector<Clock::time_point>& creditTimes)
+{
+    FreezeBreach r;
+    for (const auto t: creditTimes)
+    {
+        r.credits += t > refAt && t <= until ? 1u : 0u;
+    }
+    std::map<std::uint16_t, Clock::time_point> refIn; // per port: the latest its stamp can be
+    std::map<std::uint16_t, Clock::time_point> refOpened;
+    std::map<std::uint16_t, unsigned> moved; // samples that prove a newer inbound stamp
+    std::map<std::uint16_t, unsigned> reopenStreak; // consecutive samples: inbound after own open
+    std::set<std::uint16_t> breached;
+    bool refSeen = false;
+    for (const auto& smp: samples)
+    {
+        const auto* p = smp.t >= refAt && smp.t <= until ? poolOfUrlh(smp.s, urlh, true) : nullptr;
+        if (!p)
+        {
+            continue;
+        }
+        refSeen = refSeen || smp.t == refAt;
+        for (const auto& c: p->conns)
+        {
+            if (smp.t == refAt)
+            {
+                if (const auto in = stampUpper(smp, c.lastInboundAgeDs))
+                {
+                    refIn[c.localPort] = *in;
+                }
+                if (const auto opened = stampUpper(smp, c.openedAgeDs))
+                {
+                    refOpened[c.localPort] = *opened;
+                }
+                continue;
+            }
+            const auto ri = refIn.find(c.localPort);
+            const auto ro = refOpened.find(c.localPort);
+            const auto in = stampLower(smp, c.lastInboundAgeDs);
+            const auto opened = stampLower(smp, c.openedAgeDs);
+            if (ri == refIn.end() || ro == refOpened.end() || (opened && *opened > ro->second))
+            {
+                // Opened since the reference sample: its own open stamp is the seed.
+                const bool after = c.openedAgeDs >= 0 && c.lastInboundAgeDs >= 0 &&
+                                   c.openedAgeDs - c.lastInboundAgeDs >= 2;
+                auto& streak = reopenStreak[c.localPort];
+                streak = after ? streak + 1 : 0;
+                if (streak >= 2)
+                {
+                    breached.insert(c.localPort);
+                }
+                continue;
+            }
+            if (in && *in > ri->second && ++moved[c.localPort] >= 2)
+            {
+                breached.insert(c.localPort);
+            }
+        }
+    }
+    r.stamps = refSeen ? static_cast<unsigned>(breached.size()) : 0u;
+    if (!refSeen)
+    {
+        r.abstained = "the reference sample is not among the samples or shows no pool of " + urlh;
+    }
+    return r;
 }
 
 // Arms whose build runs the pinned watchdog (it publishes the pool window in E1 and L2).
