@@ -722,6 +722,22 @@ public:
                                                 std::optional<Clock::time_point>(it->second);
     }
 
+    // The first credit of any file at or after `since` (the engine's first credit of a session).
+    std::optional<Clock::time_point> firstCreditSince(const Clock::time_point since) const
+    {
+        std::lock_guard<std::mutex> lk(mState->mutex);
+        std::optional<Clock::time_point> first;
+        for (const auto& entry: mState->credits)
+        {
+            const auto it = std::lower_bound(entry.second.begin(), entry.second.end(), since);
+            if (it != entry.second.end() && (!first || *it < *first))
+            {
+                first = *it;
+            }
+        }
+        return first;
+    }
+
     // The first and the last credit of `fileno` at or after `since`. A relaunched session numbers
     // its files from 1 again: count from its release.
     std::optional<std::pair<Clock::time_point, Clock::time_point>>

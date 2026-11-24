@@ -299,6 +299,18 @@ std::optional<std::string> unregisteredPublishedRateSrc(StallScenario& sc, const
     {
         return std::nullopt;
     }
+    // Until the relaunched engine's first credit a floor window is the only one the product can
+    // publish; it is a wrong regime only if nothing credits within the pool-rate gate's time, or if
+    // it is still steady from 3 s after that credit (the product republishes at its next manager
+    // pass, the cell sees it in the next E1 sample: the same allowance the rule gives the open).
+    if (src == "floor")
+    {
+        const auto fc = sc.events().firstCreditSince(sc.releasedAt());
+        if (fc ? earlier->t < *fc + Ms(3000) : msSince(sc.releasedAt()) < kPoolRateGateTimeoutMs)
+        {
+            return std::nullopt;
+        }
+    }
     return src;
 }
 
