@@ -4272,9 +4272,9 @@ TEST_F(SdkWsUploadPinnedStallTest, FP_SlowRelay)
 #endif
 #ifndef NDEBUG
 #ifndef _WIN32
-    // W0 = 30 s on Linux (set before the SDK threads start: setenv is not thread-safe): three
-    // times the relay's slowest accept gap seen (9.1 s), still below the product's 45 s.
-    ScopedEnvVar w0("R6775_ACKSTALL_S", "30");
+    // W0 = 30 s on Linux: three times the relay's slowest accept gap seen (9.1 s), still below
+    // the product's 45 s.
+    ScopedAckStallSeconds w0(30);
 #endif
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
     ScopedAckStallWindow ackWindow;
@@ -4328,8 +4328,7 @@ TEST_F(SdkWsUploadPinnedStallTest, FP_SlowAfterHeal_W45)
     WS_RESTORE_REQUIRE_HOOKS();
     WS_RESTORE_REQUIRE_LOCAL();
 #ifndef NDEBUG
-    // Set before the SDK threads start: setenv is not thread-safe.
-    ScopedEnvVar w0("R6775_ACKSTALL_S", "45");
+    ScopedAckStallSeconds w0(45);
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
     ScopedAckStallWindow ackWindow;
     ScenarioSpec spec;
@@ -7380,7 +7379,7 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinFreeze_Seam)
     WS_RESTORE_REQUIRE_HOOKS();
 #ifndef NDEBUG
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
-    ScopedEnvVar w0("R6775_ACKSTALL_S", "10");
+    ScopedAckStallSeconds w0(10);
     ScopedAckStallWindow ackWindow;
     auto spec = freezeSpec("SPinFreeze_Seam");
     spec.expect.a2noR65 = 'R'; // FREEZE_COUNTED
@@ -7397,7 +7396,7 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinFreeze_ManagerHeld_Seam)
     WS_RESTORE_REQUIRE_HOOKS();
 #ifndef NDEBUG
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
-    ScopedEnvVar w0("R6775_ACKSTALL_S", "10");
+    ScopedAckStallSeconds w0(10);
     ScopedAckStallWindow ackWindow;
     auto spec = freezeSpec("SPinFreeze_ManagerHeld_Seam");
     spec.roles = {restoredRole("A", SizeRole::Big, 64 * kMiB)};
@@ -7425,7 +7424,7 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinFreeze_RealSigstop)
     GTEST_SKIP() << "Linux only (SIGSTOP from a forked helper)";
 #elif !defined(NDEBUG)
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
-    ScopedEnvVar w0("R6775_ACKSTALL_S", "10");
+    ScopedAckStallSeconds w0(10);
     ScopedAckStallWindow ackWindow;
     ScenarioSpec spec;
     spec.cell = "SPinFreeze_RealSigstop";

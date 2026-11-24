@@ -221,16 +221,31 @@ inline bool reportVerdict(const std::string& cell,
 // Ack-stall window (W0)
 // ---------------------------------------------------------------------------------------------
 
-// R6775_ACKSTALL_S=45: the long variant (no hook, the product's 45 s); any other positive value
-// sets the hook to that many seconds; unset: 5 s.
+// A cell's own W0 in seconds (0: none), set by ScopedAckStallSeconds; read before the
+// environment, so no cell calls setenv while the SDK and curl threads run.
+inline std::atomic<long long>& ackStallSecondsOverride()
+{
+    static std::atomic<long long> seconds{0};
+    return seconds;
+}
+
+// W0 in seconds: the cell's override, else R6775_ACKSTALL_S, else 0 (the 5 s default).
+inline long long ackStallSeconds()
+{
+    const long long o = ackStallSecondsOverride().load();
+    return o > 0 ? o : envInt("R6775_ACKSTALL_S", 0);
+}
+
+// 45 (R6775_ACKSTALL_S=45 or a cell's override): the long variant (no hook, the product's 45 s);
+// any other positive value sets the hook to that many seconds; unset: 5 s.
 inline bool ackStallLongVariant()
 {
-    return envInt("R6775_ACKSTALL_S", 0) == 45;
+    return ackStallSeconds() == 45;
 }
 
 inline dstime ackStallW0Ds()
 {
-    const long long s = envInt("R6775_ACKSTALL_S", 0);
+    const long long s = ackStallSeconds();
     return s > 0 ? static_cast<dstime>(s * 10) : 50;
 }
 
@@ -276,49 +291,26 @@ private:
     bool mInstalled = false;
 };
 
-// Sets an environment variable for its lifetime and restores the previous value (e.g. a cell's
-// own R6775_ACKSTALL_S, so every helper that reads W0 sees the cell's window). Construct it before
-// the ScopedAckStallWindow and the scenario.
-class ScopedEnvVar
+// A cell's own W0 (seconds) for its lifetime, restoring the previous override after it, so every
+// helper that reads W0 sees the cell's window. Process-local (no setenv: not thread-safe once the
+// SDK and curl threads run). Construct it before the ScopedAckStallWindow and the scenario.
+class ScopedAckStallSeconds
 {
 public:
-    ScopedEnvVar(std::string name, const std::string& value):
-        mName(std::move(name))
+    explicit ScopedAckStallSeconds(const long long seconds):
+        mOld(ackStallSecondsOverride().exchange(seconds))
+    {}
+
+    ~ScopedAckStallSeconds()
     {
-        if (const char* old = std::getenv(mName.c_str()))
-        {
-            mOld = old;
-        }
-        set(value.c_str());
+        ackStallSecondsOverride().store(mOld);
     }
 
-    ~ScopedEnvVar()
-    {
-        set(mOld ? mOld->c_str() : nullptr);
-    }
-
-    ScopedEnvVar(const ScopedEnvVar&) = delete;
-    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+    ScopedAckStallSeconds(const ScopedAckStallSeconds&) = delete;
+    ScopedAckStallSeconds& operator=(const ScopedAckStallSeconds&) = delete;
 
 private:
-    void set(const char* value)
-    {
-#ifdef _WIN32
-        (void)_putenv_s(mName.c_str(), value ? value : "");
-#else
-        if (value)
-        {
-            (void)setenv(mName.c_str(), value, 1);
-        }
-        else
-        {
-            (void)unsetenv(mName.c_str());
-        }
-#endif
-    }
-
-    std::string mName;
-    std::optional<std::string> mOld;
+    long long mOld = 0;
 };
 
 // ---------------------------------------------------------------------------------------------
