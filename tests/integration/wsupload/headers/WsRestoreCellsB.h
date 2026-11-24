@@ -789,6 +789,40 @@ private:
     bool mInstalled = false;
 };
 
+// HEALED_EARLY, ramp-aware: the opens of a silenced URL in (engaged, until) that can refill its
+// silence. A seam's baseline is per WsConn object and arm generation, so a reconnect of the same
+// object refills nothing; only a new object gets a fresh allowance. An open is a heal iff its
+// connection identity already opened since the release (a reconnect, or a re-created object at a
+// recycled address), or `conns` distinct identities of the URL had already opened before it. The
+// first `conns` identities are the pool's admission ramp, never a heal however slow their
+// handshakes (and the cold-start cap may stagger them past the engagement). The ramp-or-heal
+// decision uses no time; only the detection window (engaged, until) does, and `engaged` is the
+// E1 sampler's stamp. `opens`: the URL's opens in the order recorded; the ones before
+// `releasedAt` (session 1) are not counted.
+inline std::vector<ConnOpen> healOpens(const std::vector<ConnOpen>& opens,
+                                       const Clock::time_point releasedAt,
+                                       const Clock::time_point engaged,
+                                       const Clock::time_point until,
+                                       const std::size_t conns)
+{
+    std::vector<ConnOpen> out;
+    std::set<const void*> seen;
+    for (const auto& o: opens)
+    {
+        if (o.t < releasedAt)
+        {
+            continue;
+        }
+        const bool heal = seen.count(o.conn) > 0 || seen.size() >= conns;
+        if (heal && o.t > engaged && o.t < until)
+        {
+            out.push_back(o);
+        }
+        seen.insert(o.conn);
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------------------------
 // URL seams (BH-U / CONN1 / BLOCK-U / SW-U)
 // ---------------------------------------------------------------------------------------------
@@ -4044,8 +4078,8 @@ private:
     }
 
     // E1 sampler thread: SAME_POOL at arm time, HEALED_EARLY for seams (a target connection
-    // opened after the seam engaged and before the first fire, within the detection bound) and
-    // relay credits on armed ports.
+    // opened after the seam engaged and before the first fire, within the detection bound, that
+    // is a reopen or beyond the C-connection ramp: healOpens) and relay credits on armed ports.
     void onSample(const E1Sample& smp)
     {
         std::map<std::string, SilenceSpec> armed;
@@ -4125,12 +4159,18 @@ private:
             const auto engaged = mEngagedAt[id];
             const auto limit = engaged + Ms(ackStallW0Ms() + 3000);
             const auto until = (fires.empty() || limit < fires.front().t) ? limit : fires.front().t;
-            const auto late = mEvents.opensOf(f.urlh, engaged, until);
+            const auto late = healOpens(mEvents.opensOf(f.urlh),
+                                        mReleasedAt,
+                                        engaged,
+                                        until,
+                                        static_cast<std::size_t>(std::max(mSpec.conns, 1)));
             if (!late.empty())
             {
                 mHealedEarly[id] = "a connection of " + id + " opened " +
                                    std::to_string(msBetween(engaged, late.front().t)) +
-                                   "ms after the seam engaged, before the first fire";
+                                   "ms after the seam engaged, before the first fire (a reopen "
+                                   "or beyond the C=" +
+                                   std::to_string(mSpec.conns) + " ramp)";
             }
         }
     }

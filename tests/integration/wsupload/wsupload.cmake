@@ -46,6 +46,7 @@ target_sources_conditional(test_integration
     wsupload/headers/SilentRelayControl.h
     wsupload/SilentRelayControl.cpp
     wsupload/SilentRelaySelfTest_test.cpp
+    wsupload/WsStallHealDetector_test.cpp
     wsupload/headers/WsRestoreCellsB.h
     wsupload/SdkWsUploadPinnedStall_test.cpp
     wsupload/SdkWsUploadPinnedFalseFire_test.cpp
