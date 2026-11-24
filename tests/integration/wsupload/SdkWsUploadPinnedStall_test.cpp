@@ -1489,8 +1489,10 @@ bool waitPoolRateKnown(StallScenario& sc, const RoleFile& a, std::string& state)
 // when the send of frame k + 1 returns, so a credit cannot come between two fires of one block
 // pair), 0 L3, 0 invalidations, 0 L7, MO.
 // Validity (else INVALID_STAGING): the pool rate known within 60 s of the release; on the arms
-// with a pinned watchdog the first block starts at E1 rateSrc=pool with w + 3 s below 10 s (the
-// later blocks are judged on their fires' L2, never on an E1 sample read after their own credit).
+// with a pinned watchdog the first block starts at E1 rateSrc=pool with w + 1.5 s below the 9.5 s
+// block (a fire needs w plus one manager pass, and the engagement gate below checks it landed
+// inside a block; block0WMs and block0MarginMs are printed) (the later blocks are judged on their
+// fires' L2, never on an E1 sample read after their own credit).
 // Engagement (else INVALID_NOT_ENGAGED): >= 3 blocks held for their full length, and on the arms
 // with a pinned watchdog (a2, a2m) >= 1 fire inside a block (recorded as firesInBlock). One fire on
 // a blocked send exercises every gated term below; a second one needs the pool's rate to outlast
@@ -1506,6 +1508,7 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
 {
     constexpr unsigned kChasedBlocks = 2;
     constexpr long long kMaxHoldMs = 9500;
+    constexpr long long kFirePassMs = 1500; // block 0: w + one manager pass below kMaxHoldMs
     const RoleFile a = sc.file("A");
     const auto t0 = Clock::now();
     std::string gate;
@@ -1543,6 +1546,7 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
     std::string blockRates; // E1 rateSrc/Rp of A's pool at each block start
     std::string chasedW; // the L2 w (ms) of the fire of each chased block
     std::string stagingWhy;
+    long long block0WMs = -1;
     SilenceSpec block = blockSilence("A", 0, ArmAt::Manual);
     sc.arm(block);
     while (!sc.finished("A") && msSince(t0) < limitMs)
@@ -1577,16 +1581,18 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
         if (blockSpans.empty())
         {
             const long long wMs = windowMs();
+            block0WMs = wMs;
             if (requirePool && src != "pool")
             {
                 stagingWhy =
                     "block 0 started at E1 rateSrc=" + (src.empty() ? std::string("-") : src);
                 break;
             }
-            if (wMs + 3000 >= 10000)
+            // A fire needs w plus one manager pass inside the block (at most kMaxHoldMs).
+            if (wMs + kFirePassMs >= kMaxHoldMs)
             {
-                stagingWhy =
-                    "block 0 needs w + 3 s = " + std::to_string(wMs + 3000) + " ms, not below 10 s";
+                stagingWhy = "block 0 needs w + 1.5 s = " + std::to_string(wMs + kFirePassMs) +
+                             " ms, not below the " + std::to_string(kMaxHoldMs) + " ms block";
                 break;
             }
         }
@@ -1743,7 +1749,9 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
         " L3=" + std::to_string(l3) + " invalidations=" + std::to_string(inv.size()) +
         " L7=" + std::to_string(l7.size()) + " completed=" + (completedInTime ? "1" : "0") +
         " wallMs=" + std::to_string(msSince(t0)) + " gate{" + gate + "} blockRates=" + blockRates +
-        " chasedFireW=" + (chasedW.empty() ? std::string("-") : chasedW);
+        " chasedFireW=" + (chasedW.empty() ? std::string("-") : chasedW) +
+        " block0WMs=" + std::to_string(block0WMs) + " block0MarginMs=" +
+        (block0WMs < 0 ? std::string("-") : std::to_string(kMaxHoldMs - kFirePassMs - block0WMs));
 
     // Engagement: blocks held for their full length; on the arms with a pinned watchdog, fires
     // that hit a blocked worker. Each generation resets the seam's own counters.
