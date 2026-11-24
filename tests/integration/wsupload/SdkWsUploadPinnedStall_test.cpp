@@ -1504,7 +1504,10 @@ bool waitPoolRateKnown(StallScenario& sc, const RoleFile& a, std::string& state)
 // with a pinned watchdog the first block starts at E1 rateSrc=pool with w + 1.5 s below the 9.5 s
 // block (a fire needs w plus one manager pass, and the engagement gate below checks it landed
 // inside a block; block0WMs and block0MarginMs are printed) (the later blocks are judged on their
-// fires' L2, never on an E1 sample read after their own credit).
+// fires' L2, never on an E1 sample read after their own credit). Before block 0 the cell waits,
+// while A still credits and has more than 10 MiB left, until the published window leaves two
+// manager passes inside the block (best effort; about 1 s with a 16 MiB file, the 10 MiB floor
+// ends it, not the 60 s bound; block0ConvergeMs is printed).
 // Engagement (else INVALID_NOT_ENGAGED): >= 3 blocks held for their full length, and on the arms
 // with a pinned watchdog (a2, a2m) >= 1 fire inside a block (recorded as firesInBlock). One fire on
 // a blocked send exercises every gated term below; a second one needs the pool's rate to outlast
@@ -1532,6 +1535,33 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
                                         "60 s after the release: " +
                                             gate);
         return false;
+    }
+    // While A still credits, wait until the published window leaves two manager passes inside the
+    // block (best effort: the block-0 check below still decides), but keep the >= 10 MiB the cell
+    // needs for its blocks.
+    long long convergeMs = 0;
+    if (armHasPinnedWatchdog(declaredArm()))
+    {
+        constexpr long long kMinLeftB = 10 * static_cast<long long>(kMiB);
+        const auto c0 = Clock::now();
+        (void)sc.waitFor(
+            [&sc, &a]()
+            {
+                const auto last = sc.e1().last();
+                const auto* f = last ? findFileByFileno(last->s, a.fileno) : nullptr;
+                const auto* p = last ? poolOfUrlh(last->s, a.urlh, true) : nullptr;
+                if (!f || !p || sc.finished("A"))
+                {
+                    return true;
+                }
+                const long long left = static_cast<long long>(a.size) -
+                                       static_cast<long long>(f->confirmed) -
+                                       static_cast<long long>(p->boutBytes);
+                const auto w = pinnedWindowMs(last->s, a.urlh);
+                return left <= kMinLeftB || (w && *w + 2 * kFirePassMs < kMaxHoldMs);
+            },
+            kPoolRateGateTimeoutMs);
+        convergeMs = msSince(c0);
     }
     const bool requirePool = armHasPinnedWatchdog(declaredArm());
     const auto armAt = Clock::now();
@@ -1763,7 +1793,8 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
         " wallMs=" + std::to_string(msSince(t0)) + " gate{" + gate + "} blockRates=" + blockRates +
         " chasedFireW=" + (chasedW.empty() ? std::string("-") : chasedW) +
         " block0WMs=" + std::to_string(block0WMs) + " block0MarginMs=" +
-        (block0WMs < 0 ? std::string("-") : std::to_string(kMaxHoldMs - kFirePassMs - block0WMs));
+        (block0WMs < 0 ? std::string("-") : std::to_string(kMaxHoldMs - kFirePassMs - block0WMs)) +
+        " block0ConvergeMs=" + std::to_string(convergeMs);
 
     // Engagement: blocks held for their full length; on the arms with a pinned watchdog, fires
     // that hit a blocked worker. Each generation resets the seam's own counters.
