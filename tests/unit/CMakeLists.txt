@@ -2,6 +2,7 @@ add_executable(test_unit)
 
 target_sources(test_unit
     PRIVATE
+    ChunkMacFoldTestHelpers.h
     constants.h
     DefaultedDbTable.h
     DefaultedDirAccess.h
@@ -20,6 +21,9 @@ target_sources(test_unit
     canceller_test.cpp
     ChildNodeLookup_test.cpp
     ChunkMacMap_test.cpp
+    ChunkMacMapFoldHang_test.cpp
+    MacModelFuzz_test.cpp
+    TransferCacheMacMarker_test.cpp
     integrity/MetaMacIntegrity_test.cpp
     Commands_test.cpp
     Crypto_test.cpp

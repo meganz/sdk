@@ -381,6 +381,28 @@ std::uintptr_t UploadEngine::getFilePoolIdForTesting(Transfer& t) const
     return pImpl->getFilePoolIdForTesting(t);
 }
 
+bool UploadEngine::applyConfirmedChunkMacForTesting(Transfer& t,
+                                                    m_off_t pos,
+                                                    const chunkmac_map& macs)
+{
+    std::lock_guard<std::mutex> g(pImpl->uploadMutex);
+    const auto it = pImpl->files.find(&t);
+    if (it == pImpl->files.end() || !it->second)
+    {
+        return false;
+    }
+    chunkmac_map update = macs;
+    ChunkFingerprintMacUpdate(pos, std::move(update)).apply(pos, *it->second);
+    return true;
+}
+
+m_off_t UploadEngine::headPosForTesting(Transfer& t) const
+{
+    std::lock_guard<std::mutex> g(pImpl->uploadMutex);
+    const auto it = pImpl->files.find(&t);
+    return (it == pImpl->files.end() || !it->second) ? -1 : it->second->headPos();
+}
+
 void UploadEngine::kick()
 {
     pImpl->kick();

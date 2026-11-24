@@ -29,6 +29,7 @@
 #ifdef MEGA_USE_WSUPLOAD
 #include "wsupload/headers/ScopedUploadSpeedLimit.h"
 #endif
+#include "integrity/headers/UploadIntegrityOracle.h"
 #ifdef MEGA_BENCH_FRAMEWORK_ENABLED
 #include "bench_framework/headers/BenchReportWriter.h"
 #endif
@@ -449,6 +450,35 @@ static void recordBenchCell(SdkTest& test,
 }
 #endif
 
+// Upload integrity oracle (opt-in via MEGA_BENCH_INTEGRITY, see UploadIntegrityOracle.h). The
+// oracle is created before the uploads so its MAC-gap watch covers them; this verifies every
+// (node, local file) pair, logs the [INTEGRITY] lines and fails the cell on an integrity failure.
+static void finishBenchIntegrity(SdkTest& test,
+                                 ::mega::test::integrity::UploadIntegrityOracle& oracle,
+                                 const std::vector<std::pair<MegaHandle, fs::path>>& uploads)
+{
+    if (!oracle.enabled())
+    {
+        return;
+    }
+    for (const auto& [handle, path]: uploads)
+    {
+        std::unique_ptr<MegaNode> node{test.megaApi[0]->getNodeByHandle(handle)};
+        if (node)
+        {
+            oracle.verify(*test.megaApi[0], node.get(), path);
+        }
+        else
+        {
+            oracle.recordMissing(path, "no_node");
+        }
+    }
+    oracle.logSummary();
+    EXPECT_TRUE(oracle.runOk()) << "[INTEGRITY] upload integrity failed: failed=" << oracle.failed()
+                                << " gapLines=" << oracle.gapLines()
+                                << " gateEvents=" << oracle.gateEvents();
+}
+
 void runSmallUploadsBenchmark(SdkTest& test,
                                      size_t fileCount,
                                      const char* testName,
@@ -524,6 +554,9 @@ void runSmallUploadsBenchmark(SdkTest& test,
     uploadOptions.mtime = ::mega::MegaApi::INVALID_CUSTOM_MOD_TIME;
     BenchPutnodesTimingRecorder putnodesRecorder;
 
+    ::mega::test::integrity::UploadIntegrityOracle integrityOracle{
+        testName,
+        ::mega::test::integrity::IntegrityConfig::fromEnv()};
     const auto procStatsStart = captureBenchProcessStats();
     const auto apiStart = std::chrono::steady_clock::now();
     for (size_t i = 0; i < fileCount; ++i)
@@ -601,6 +634,14 @@ void runSmallUploadsBenchmark(SdkTest& test,
                     procStatsEnd,
                     /*chunkSamples=*/fileCount);
 #endif
+    {
+        std::vector<std::pair<MegaHandle, fs::path>> uploads;
+        for (size_t i = 0; i < fileCount; ++i)
+        {
+            uploads.emplace_back(trackers[i]->resultNodeHandle, localFiles[i].getPath());
+        }
+        finishBenchIntegrity(test, integrityOracle, uploads);
+    }
     test.deleteFolder(folderName);
 }
 
@@ -612,6 +653,34 @@ static constexpr std::uintmax_t kQaExactFileSize = 4ull * kBenchMiB;
 static constexpr std::uintmax_t kBenchRequiredFreeBytes = 25ull * kBenchGiB;
 static constexpr size_t kBenchSmallFileCount = 500;
 static constexpr size_t kBenchSmallFileSize = 1 * 1024 * 1024;
+
+// Bench-only size overrides (integrity cells run the large cells at e.g. 160 MiB, past the
+// ~100 MiB macsmac fold). Defaults keep the 10 GiB / 500-file cells unchanged.
+static std::uintmax_t benchLargeFileSize()
+{
+    if (const char* e = std::getenv("MEGA_BENCH_LARGE_FILE_SIZE_MIB"))
+    {
+        const long long v = std::strtoll(e, nullptr, 10); // atoll is a macro on Windows
+        if (v > 0)
+        {
+            return static_cast<std::uintmax_t>(v) * kBenchMiB;
+        }
+    }
+    return kBenchLargeFileSize;
+}
+
+static size_t benchLargePlusSmallCount()
+{
+    if (const char* e = std::getenv("MEGA_BENCH_LPMS_SMALL_COUNT"))
+    {
+        const long v = std::atol(e);
+        if (v > 0)
+        {
+            return static_cast<size_t>(v);
+        }
+    }
+    return kBenchSmallFileCount;
+}
 
 static fs::path benchStagingRoot()
 {
@@ -741,6 +810,7 @@ void runSingleLargeUploadBenchmark(SdkTest& test)
     LOG_info << "___TEST___ " << kTestName;
     ASSERT_NO_FATAL_FAILURE(test.getAccountsForTest(1));
     ASSERT_NO_FATAL_FAILURE(requireBenchStagingSpace());
+    const std::uintmax_t largeFileSize = benchLargeFileSize();
 
     // Env-var override of upload connection count. Hoisted so the requested count is
     // recorded into the bench JSONL (the ACTUALLY-USED count is logged separately).
@@ -783,7 +853,7 @@ void runSingleLargeUploadBenchmark(SdkTest& test)
     const fs::path largePath = stagingDir / largeName;
     ASSERT_NO_FATAL_FAILURE(
         createDenseDeterministicFile(largePath,
-                                     kBenchLargeFileSize,
+                                     largeFileSize,
                                      benchUploadContentSeed(suffix, 0x5360f501ull)));
 
     MegaUploadOptions uploadOptions;
@@ -791,6 +861,9 @@ void runSingleLargeUploadBenchmark(SdkTest& test)
     TransferTracker tracker(test.megaApi[0].get());
     BenchPutnodesTimingRecorder putnodesRecorder;
 
+    ::mega::test::integrity::UploadIntegrityOracle integrityOracle{
+        "SingleLargeUpload",
+        ::mega::test::integrity::IntegrityConfig::fromEnv()};
     const auto procStatsStart = captureBenchProcessStats();
     const auto apiStart = std::chrono::steady_clock::now();
     test.megaApi[0]->startUpload(largePath.string(),
@@ -804,7 +877,7 @@ void runSingleLargeUploadBenchmark(SdkTest& test)
     const auto procStatsEnd = captureBenchProcessStats();
     ASSERT_EQ(res, API_OK) << "Large upload failed with code " << res;
     ASSERT_NO_FATAL_FAILURE(
-        verifyUploadedFile(test, tracker.resultNodeHandle, largeName, kBenchLargeFileSize));
+        verifyUploadedFile(test, tracker.resultNodeHandle, largeName, largeFileSize));
 
     const auto startMs = tracker.mStartSteadyMs.load();
     const auto finishMs = tracker.mFinishSteadyMs.load();
@@ -817,13 +890,12 @@ void runSingleLargeUploadBenchmark(SdkTest& test)
     const auto totalMs = finishMs - startMs;
     const auto apiTotalMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(apiEnd - apiStart).count();
-    const double aggregateKBps = aggregateKBpsForBytes(kBenchLargeFileSize, totalMs);
+    const double aggregateKBps = aggregateKBpsForBytes(largeFileSize, totalMs);
 
     std::ostringstream summary;
-    summary << "[BenchSingleLargeUpload] files=1 fileSize=" << kBenchLargeFileSize
-            << " totalBytes=" << kBenchLargeFileSize
-            << " totalMs=" << totalMs << " aggregateKBps=" << aggregateKBps
-            << " apiTotalMs=" << apiTotalMs
+    summary << "[BenchSingleLargeUpload] files=1 fileSize=" << largeFileSize
+            << " totalBytes=" << largeFileSize << " totalMs=" << totalMs
+            << " aggregateKBps=" << aggregateKBps << " apiTotalMs=" << apiTotalMs
             << " avgKBps=" << aggregateKBps << " medianKBps=" << aggregateKBps
             << " minKBps=" << aggregateKBps << " maxKBps=" << aggregateKBps
             << " finishMs=" << tracker.mFinishSteadyMs.load()
@@ -836,7 +908,7 @@ void runSingleLargeUploadBenchmark(SdkTest& test)
 #ifdef MEGA_BENCH_FRAMEWORK_ENABLED
     recordBenchCell(test,
                     "SingleLargeUpload",
-                    /*fileSizeMib=*/static_cast<std::int64_t>(kBenchLargeFileSize / kBenchMiB),
+                    /*fileSizeMib=*/static_cast<std::int64_t>(largeFileSize / kBenchMiB),
                     /*connections=*/(usedConns ? usedConns : static_cast<unsigned>(connOverride)),
                     /*totalMs=*/static_cast<std::int64_t>(totalMs),
                     aggregateKBps,
@@ -845,6 +917,7 @@ void runSingleLargeUploadBenchmark(SdkTest& test)
                     procStatsEnd,
                     /*chunkSamples=*/1);
 #endif
+    finishBenchIntegrity(test, integrityOracle, {{tracker.resultNodeHandle, largePath}});
     test.deleteFolder(folderName);
 }
 
@@ -949,6 +1022,9 @@ void runQaExactSingleFileBenchmark(SdkTest& test)
     TransferTracker tracker(test.megaApi[0].get());
     BenchPutnodesTimingRecorder putnodesRecorder;
 
+    ::mega::test::integrity::UploadIntegrityOracle integrityOracle{
+        "QaExactSingleFile",
+        ::mega::test::integrity::IntegrityConfig::fromEnv()};
     const auto procStatsStart = captureBenchProcessStats();
     const auto apiStart = std::chrono::steady_clock::now();
     test.megaApi[0]->startUpload(qaPath.string(),
@@ -1003,6 +1079,7 @@ void runQaExactSingleFileBenchmark(SdkTest& test)
                     procStatsEnd,
                     /*chunkSamples=*/1);
 #endif
+    finishBenchIntegrity(test, integrityOracle, {{tracker.resultNodeHandle, qaPath}});
     test.deleteFolder(folderName);
 }
 
@@ -1975,6 +2052,8 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     LOG_info << "___TEST___ " << kTestName;
     ASSERT_NO_FATAL_FAILURE(test.getAccountsForTest(1));
     ASSERT_NO_FATAL_FAILURE(requireBenchStagingSpace());
+    const std::uintmax_t largeFileSize = benchLargeFileSize();
+    const size_t smallCount = benchLargePlusSmallCount();
 
     auto accountRestorer = scopedToPro(*test.megaApi[0]);
     ASSERT_EQ(result(accountRestorer), API_OK);
@@ -2003,14 +2082,14 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     const fs::path largePath = stagingDir / largeName;
     ASSERT_NO_FATAL_FAILURE(
         createDenseDeterministicFile(largePath,
-                                     kBenchLargeFileSize,
+                                     largeFileSize,
                                      benchUploadContentSeed(suffix, 0x5360f502ull)));
 
     const fs::path smallDir = stagingDir / "small";
     fs::create_directories(smallDir);
     std::vector<sdk_test::LocalTempFile> smallFiles;
-    smallFiles.reserve(kBenchSmallFileCount);
-    for (size_t i = 0; i < kBenchSmallFileCount; ++i)
+    smallFiles.reserve(smallCount);
+    for (size_t i = 0; i < smallCount; ++i)
     {
         smallFiles.emplace_back(smallDir / ("f" + std::to_string(i) + ".bin"),
                                 kBenchSmallFileSize);
@@ -2021,6 +2100,9 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     TransferTracker largeTracker(test.megaApi[0].get());
     BenchPutnodesTimingRecorder putnodesRecorder;
 
+    ::mega::test::integrity::UploadIntegrityOracle integrityOracle{
+        "LargePlusManySmall",
+        ::mega::test::integrity::IntegrityConfig::fromEnv()};
     const auto procStatsStart = captureBenchProcessStats();
     const auto apiStart = std::chrono::steady_clock::now();
     test.megaApi[0]->startUpload(largePath.string(),
@@ -2044,9 +2126,9 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     const auto largeBytesAtSmallStart = largeTracker.mTransferredBytes.load();
 
     std::vector<std::unique_ptr<TransferTracker>> smallTrackers;
-    smallTrackers.reserve(kBenchSmallFileCount);
+    smallTrackers.reserve(smallCount);
     const auto smallApiStart = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < kBenchSmallFileCount; ++i)
+    for (size_t i = 0; i < smallCount; ++i)
     {
         smallTrackers.emplace_back(std::make_unique<TransferTracker>(test.megaApi[0].get()));
         test.megaApi[0]->startUpload(smallFiles[i].getPath().string(),
@@ -2057,8 +2139,8 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     }
 
     std::vector<double> smallKBps;
-    smallKBps.reserve(kBenchSmallFileCount);
-    for (size_t i = 0; i < kBenchSmallFileCount; ++i)
+    smallKBps.reserve(smallCount);
+    for (size_t i = 0; i < smallCount; ++i)
     {
         const ErrorCodes res = smallTrackers[i]->waitForResult(kSmallTimeoutS);
         ASSERT_EQ(res, API_OK) << "Small upload " << i << " failed with code " << res;
@@ -2070,10 +2152,8 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     const auto apiEnd = std::chrono::steady_clock::now();
     const auto procStatsEnd = captureBenchProcessStats();
     ASSERT_EQ(largeRes, API_OK) << "Large upload failed with code " << largeRes;
-    ASSERT_NO_FATAL_FAILURE(verifyUploadedFile(test,
-                                               largeTracker.resultNodeHandle,
-                                               largeName,
-                                               kBenchLargeFileSize));
+    ASSERT_NO_FATAL_FAILURE(
+        verifyUploadedFile(test, largeTracker.resultNodeHandle, largeName, largeFileSize));
 
     double avgKBps = 0.0;
     double medianKBps = 0.0;
@@ -2085,7 +2165,7 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     std::int64_t lastTransferFinishMs = 0;
     includeTransferWindow(largeTracker, firstTransferStartMs, lastTransferFinishMs);
     std::vector<const TransferTracker*> timingTrackers;
-    timingTrackers.reserve(kBenchSmallFileCount + 1);
+    timingTrackers.reserve(smallCount + 1);
     timingTrackers.push_back(&largeTracker);
 
     std::int64_t firstSmallStartMs = 0;
@@ -2110,12 +2190,10 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
         std::chrono::duration_cast<std::chrono::milliseconds>(smallApiEnd - smallApiStart)
             .count();
     const std::uintmax_t totalBytes =
-        kBenchLargeFileSize +
-        static_cast<std::uintmax_t>(kBenchSmallFileCount) * kBenchSmallFileSize;
+        largeFileSize + static_cast<std::uintmax_t>(smallCount) * kBenchSmallFileSize;
     const double aggregateKBps = aggregateKBpsForBytes(totalBytes, totalMs);
     const double smallAggregateKBps =
-        aggregateKBpsForBytes(static_cast<std::uintmax_t>(kBenchSmallFileCount) *
-                                  kBenchSmallFileSize,
+        aggregateKBpsForBytes(static_cast<std::uintmax_t>(smallCount) * kBenchSmallFileSize,
                               smallTotalMs);
     const auto largeStartMs = largeTracker.mStartSteadyMs.load();
     const auto largeFinishMs = largeTracker.mFinishSteadyMs.load();
@@ -2125,17 +2203,13 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     const auto timingSummary = summarizeBenchTimings(timingTrackers, putnodesRecorder);
 
     std::ostringstream summary;
-    summary << "[BenchLargePlusManySmall] files=" << (kBenchSmallFileCount + 1)
-            << " smallFiles=" << kBenchSmallFileCount
-            << " fileSize=" << kBenchSmallFileSize
-            << " largeFileSize=" << kBenchLargeFileSize
-            << " totalBytes=" << totalBytes
+    summary << "[BenchLargePlusManySmall] files=" << (smallCount + 1)
+            << " smallFiles=" << smallCount << " fileSize=" << kBenchSmallFileSize
+            << " largeFileSize=" << largeFileSize << " totalBytes=" << totalBytes
             << " totalMs=" << totalMs << " aggregateKBps=" << aggregateKBps
-            << " apiTotalMs=" << apiTotalMs
-            << " avgKBps=" << avgKBps << " medianKBps=" << medianKBps
-            << " minKBps=" << minKBps << " maxKBps=" << maxKBps
-            << " smallTotalMs=" << smallTotalMs
-            << " smallApiTotalMs=" << smallApiTotalMs
+            << " apiTotalMs=" << apiTotalMs << " avgKBps=" << avgKBps
+            << " medianKBps=" << medianKBps << " minKBps=" << minKBps << " maxKBps=" << maxKBps
+            << " smallTotalMs=" << smallTotalMs << " smallApiTotalMs=" << smallApiTotalMs
             << " smallAggregateKBps=" << smallAggregateKBps
             << " largeObservedMs=" << largeObservedMs
             << " largeBytesAtSmallStart=" << largeBytesAtSmallStart
@@ -2145,19 +2219,28 @@ void runLargePlusManySmallBenchmark(SdkTest& test)
     LOG_info << summary.str();
 
     logBenchProcessStatsDelta("LargePlusManySmall", procStatsStart, procStatsEnd);
-    [[maybe_unused]] const unsigned usedConns = logBenchWsStats(test, kBenchSmallFileCount + 1);
+    [[maybe_unused]] const unsigned usedConns = logBenchWsStats(test, smallCount + 1);
 #ifdef MEGA_BENCH_FRAMEWORK_ENABLED
     recordBenchCell(test,
                     "LargePlusManySmall",
-                    /*fileSizeMib=*/static_cast<std::int64_t>(kBenchLargeFileSize / kBenchMiB),
+                    /*fileSizeMib=*/static_cast<std::int64_t>(largeFileSize / kBenchMiB),
                     /*connections=*/usedConns,
                     /*totalMs=*/static_cast<std::int64_t>(totalMs),
                     aggregateKBps,
                     timingSummary,
                     procStatsStart,
                     procStatsEnd,
-                    /*chunkSamples=*/kBenchSmallFileCount + 1);
+                    /*chunkSamples=*/smallCount + 1);
 #endif
+    {
+        std::vector<std::pair<MegaHandle, fs::path>> uploads;
+        uploads.emplace_back(largeTracker.resultNodeHandle, largePath);
+        for (size_t i = 0; i < smallCount; ++i)
+        {
+            uploads.emplace_back(smallTrackers[i]->resultNodeHandle, smallFiles[i].getPath());
+        }
+        finishBenchIntegrity(test, integrityOracle, uploads);
+    }
     test.deleteFolder(folderName);
 }
 

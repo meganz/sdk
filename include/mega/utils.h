@@ -655,6 +655,22 @@ class chunkmac_map
 
     m_off_t progresscontiguous{0};
 
+    // Where updateMacsmacProgress last reported a blocked fold, so that each blocked state is
+    // logged once rather than on every merge. -1: none.
+    m_off_t mFoldBlockedAt = -1;
+
+    // Which upload merge entry point runs the shared merge loop.
+    enum class UploadMerge
+    {
+        Http, // finishedUploadChunks: no entry at or below the condensed key (debug-checked)
+        Ws, // finishedWsUploadChunks: entries at or below the condensed key are ignored
+        Testing, // finishedUploadChunksForTesting: no check, no filter, no log
+    };
+
+    // Marks each entry of `macs` finished and stores it in this map, as the given entry point
+    // does. Returns the number of ignored entries (UploadMerge::Ws only).
+    size_t mergeFinishedUploadChunks(chunkmac_map& macs, UploadMerge mode);
+
 public:
     // Chunk-MAC coverage of [0, fileSize): the condensed prefix plus one finished entry per
     // remaining chunk. macsmac() folds whatever entries exist, so a node key must only be built
@@ -692,6 +708,12 @@ public:
         return !coverage(fileSize).missing;
     }
 
+    // True once a prefix of the chunk MACs is folded into the condensed entry.
+    bool hasCondensedPrefix() const
+    {
+        return macsmacSoFarPos >= 0;
+    }
+
     int64_t macsmac(SymmCipher *cipher);
     int64_t macsmac_gaps(SymmCipher *cipher, size_t g1, size_t g2, size_t g3, size_t g4);
     void serialize(string& d) const;
@@ -701,6 +723,13 @@ public:
     m_off_t expandUnprocessedPiece(m_off_t pos, m_off_t npos, m_off_t fileSize, m_off_t maxReqSize);
     m_off_t hasUnfinishedGap(m_off_t fileSize);
     void finishedUploadChunks(chunkmac_map& macs);
+    // WS upload merge. A WS upload can re-send chunks whose MACs this map already folded into the
+    // condensed prefix (resume, gap re-queue, restart from byte 0). Entries with a key at or below
+    // the condensed key are ignored: a re-sent chunk has the same transfer key, CTR IV, offset and
+    // bytes (the unchanged-file checks at restore and completion guarantee the bytes), so its MAC
+    // is the one already folded, and merging it would break the fold. Returns the number of
+    // ignored entries.
+    size_t finishedWsUploadChunks(chunkmac_map& macs);
     bool finishedAt(m_off_t pos);
     m_off_t updateContiguousProgress(m_off_t fileSize);
     void updateMacsmacProgress(SymmCipher *cipher);
@@ -710,6 +739,9 @@ public:
     // SDK-6795 integrity tests only: removes the MAC of the chunk starting at pos, as an incomplete
     // merge would. False for a position inside the condensed prefix or without a MAC.
     bool dropChunkMacForTesting(m_off_t pos);
+    // SDK-6820 tests only: merges `macs` as finished entries like finishedUploadChunks, without
+    // its debug checks, so a test can build the stale below-fold states the fold loop repairs.
+    void finishedUploadChunksForTesting(chunkmac_map& macs);
     void debugLogOuputMacs();
 
     void ctr_encrypt(m_off_t chunkid, SymmCipher *cipher, byte *chunkstart, unsigned chunksize, m_off_t startpos, int64_t ctriv, bool finishesChunk);
@@ -725,6 +757,7 @@ public:
     {
         mMacMap.clear();
         macsmacSoFarPos = -1;
+        mFoldBlockedAt = -1;
         setProgressContiguous(0);
     }
 };
