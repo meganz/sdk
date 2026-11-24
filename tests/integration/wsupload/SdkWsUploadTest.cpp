@@ -8967,8 +8967,15 @@ TEST_F(SdkWsUploadTest, RestartWithNewUploadsFirstNeverRecyclesFilenoOnPersisted
     TransferTracker trackerN(megaApi[0].get());
     megaApi[0]->startUpload(fileN, rootnode.get(), nullptr, &uploadOptions, &trackerN);
     WsUploadTransferSnapshot n1{};
-    ASSERT_TRUE(waitForWsSnapshotOf(*megaApi[0], fileN, hasFileno, kWaitS, n1))
-        << "N1 never got a WS fileno while the sc catch-up was held";
+    // Wait for the effect of the WS onStart bounce, not for its precursor (the fileno is assigned
+    // at dispatch): a fresh upload's session URL is written only by that bounce. A pause that
+    // lands before it is undone by it (the bounce sets ACTIVE), which this flow must not create.
+    const auto hasFilenoAndUrl = [](const WsUploadTransferSnapshot& snapshot)
+    {
+        return snapshot.wsFileno > 0 && !snapshot.serializedWsSessionUrl.empty();
+    };
+    ASSERT_TRUE(waitForWsSnapshotOf(*megaApi[0], fileN, hasFilenoAndUrl, kWaitS, n1))
+        << "N1 never got a WS fileno and session URL while the sc catch-up was held";
     ASSERT_TRUE(WaitFor(
         [&trackerN]()
         {
@@ -9049,6 +9056,12 @@ TEST_F(SdkWsUploadTest, RestartWithNewUploadsFirstNeverRecyclesFilenoOnPersisted
              << urlFate(b2.serializedWsSessionUrl) << "), C fileno " << c1.wsFileno << "->"
              << c2.wsFileno << " (" << urlFate(c2.serializedWsSessionUrl) << ")";
 
+    {
+        const auto n1Paused = wsSnapshotOf(*megaApi[0], fileN);
+        ASSERT_TRUE(n1Paused) << "N1 left the transfer list while paused";
+        ASSERT_EQ(n1Paused->state, TRANSFERSTATE_PAUSED)
+            << "N1 left PAUSED while paused (a WS onStart ran after the pause)";
+    }
     ASSERT_EQ(API_OK, pauseByTag(trackerN.mTag.load(), false)) << "Resuming N1 failed";
     megaApi[0]->setMaxUploadSpeed(-1);
     for (second_timer completionTimer;
