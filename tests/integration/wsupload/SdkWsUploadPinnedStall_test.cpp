@@ -4017,7 +4017,9 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinWait_Seam)
     // the floor regime is the local SPinWaitCold_Seam, here INVALID_STAGING.
     spec.roles = {restoredRole("A", SizeRole::Big, 32 * kMiB),
                   restoredRole("W1", SizeRole::Big, 24 * kMiB)};
-    SilenceSpec w1 = capSilence("W1", kCapNoCredit);
+    // SendCap 0: the first curlSend of a connection is refused too, so no frame leaves on any OS (a
+    // cap > 0 lets it through, and on Windows whole frames credit in it).
+    SilenceSpec w1 = capSilence("W1", 0);
     w1.rateSrc = {"engine", "hist"};
     spec.silences = {w1};
     spec.capBps = kWarmCapBps;
@@ -4102,7 +4104,9 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinT0_Seam)
                   restoredRole("B", SizeRole::Small, 4 * kMiB),
                   freshRole("F1", SizeRole::Big, siblingBytes()),
                   freshRole("F2", SizeRole::Big, siblingBytes())};
-    spec.silences = {capSilence("A", kCapNoCredit)};
+    // SendCap 0: the first curlSend of a connection is refused too, so no frame leaves on any OS (a
+    // cap > 0 lets it through, and on Windows whole frames credit in it).
+    spec.silences = {capSilence("A", 0)};
     spec.expect = {'-', 'R', '-', 'G'};
     StallScenario sc(*this, spec);
     ASSERT_NO_FATAL_FAILURE(sc.setUp());
