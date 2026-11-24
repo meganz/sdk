@@ -5889,6 +5889,13 @@ public:
         mState->holdMs = ms;
     }
 
+    // Ends a hold in progress and refuses later ones.
+    void stop()
+    {
+        std::lock_guard<std::mutex> lk(mState->mutex);
+        mState->stop = true;
+    }
+
 private:
     struct State
     {
@@ -6109,9 +6116,10 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
         }
         return quietSince(sc, "A", newestOpen);
     };
-    // Every fire on A since `start` closed, and as many opens of A's URL since `start`.
+    // Every fire on A since `start` closed, and its connection object opened again after it.
     const auto firesClosedAndReopened = [&sc, &a](const Clock::time_point start)
     {
+        const auto opens = sc.events().opensOf(a.urlh, start);
         unsigned closed = 0;
         for (const auto& f: sc.firesOn("A"))
         {
@@ -6119,18 +6127,25 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
             {
                 continue;
             }
-            if (!sc.events().closeOf(f.conn, f.t))
+            const auto c = sc.events().closeOf(f.conn, f.t);
+            if (!c || std::none_of(opens.begin(),
+                                   opens.end(),
+                                   [&f, &c](const ConnOpen& o)
+                                   {
+                                       return o.conn == f.conn && o.t >= c->t;
+                                   }))
             {
                 return false;
             }
             ++closed;
         }
-        return closed > 0 && sc.events().opensOf(a.urlh, start).size() >= closed;
+        return closed > 0;
     };
     std::vector<std::pair<Clock::time_point, Clock::time_point>> held;
     std::vector<long long> holdW; // the window each hold was sized from
     std::vector<long long> holdLen;
     std::vector<Clock::time_point> holdDue; // the latest due time each hold had to cover
+    std::vector<long long> startBeforeDue; // per hold: due - headroom - its start
     std::vector<Settled> holdSettle;
     // Per hold: A's last server frame or accepted write by its end (quietSince); a frame in a
     // hold restarts A's stall clock, so its fire after the resume is due w after that stamp.
@@ -6211,12 +6226,14 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
         const auto h = holds.holdOnce(len + 15000);
         if (!h)
         {
+            holds.stop();
             break;
         }
         held.push_back(*h);
         holdW.push_back(wNext);
         holdLen.push_back(len);
         holdDue.push_back(due);
+        startBeforeDue.push_back(msBetween(h->first, due) - st.headroomMs);
         holdSettle.push_back(st);
         quietAtEnd.push_back(quietSince(sc, "A", h->first));
         // The next step starts on the resume's first L2 on A (<= w + 5 s).
@@ -6237,18 +6254,20 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     {
         const auto g1 = Clock::now();
         const bool reopened = sc.waitFor(
-            [&firesClosedAndReopened, start = held.back().first]()
+            [&sc, &a, &firesClosedAndReopened, start = held.back().first]()
             {
-                return firesClosedAndReopened(start);
+                return firesClosedAndReopened(start) ||
+                       !sc.events().invalidationsOf(a.urlh).empty();
             },
             kGapStepMs);
+        const bool invalidated = !sc.events().invalidationsOf(a.urlh).empty();
         const long long reopenMs = reopened ? msSince(g1) : -1;
         const auto fires = sc.firesOn("A");
         if (!fires.empty())
         {
             std::this_thread::sleep_until(fires.back().t + Ms(kLastResumeObserveMs));
         }
-        lastResume = std::to_string(reopenMs) + "/" +
+        lastResume = (invalidated ? std::string("inv") : std::to_string(reopenMs)) + "/" +
                      std::to_string(fires.empty() ? -1 : msSince(fires.back().t));
     }
     CELLSB_REQUIRE_VALID(sc, "A");
@@ -6271,8 +6290,10 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     // coverMs: from the latest due time (w + headroom after A's quiet stamp) to the hold's end.
     std::string holdsText;
     std::string settleText;
+    std::string dueText;
     for (std::size_t i = 0; i < held.size(); ++i)
     {
+        dueText += (dueText.empty() ? "" : ",") + std::to_string(startBeforeDue[i]);
         holdsText += (holdsText.empty() ? "" : ",") + std::to_string(holdLen[i]) + "/" +
                      std::to_string(holdW[i]) + "/" +
                      std::to_string(msBetween(holdDue[i], held[i].second));
@@ -6283,7 +6304,8 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     const std::string schedule =
         "holdMs/wMs/coverMs=[" + holdsText + "] settleMs/boutSettledB/headroomMs=[" + settleText +
         "] resumeL2Ms=[" + resumeL2 + "] gapReopen/inFlight/afterFireMs=[" + gaps +
-        "] lastResumeReopen/afterFireMs=[" + lastResume + "]";
+        "] lastResumeReopen/afterFireMs=[" + lastResume + "]" + " startBeforeDueMs=[" + dueText +
+        "]";
     if (firesBeforeHold > 0)
     {
         sc.cleanup();
@@ -6292,6 +6314,48 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
                                             " firesBeforeHold=" + std::to_string(firesBeforeHold) +
                                             " wHold1Ms=" + std::to_string(wHold1) + " " + schedule);
         return false;
+    }
+    // A connection of A that re-opened after hold i - 1 and fired before hold i started, with its
+    // window elapsed since that open (2 ds of stamp granularity): the hold was requested after
+    // A's next due time, so the schedule failed, not the product. A fire earlier than its window
+    // is not excused here; it stays in the verdict.
+    for (std::size_t i = 1; i < held.size(); ++i)
+    {
+        for (const auto& f: sc.firesOn("A"))
+        {
+            if (f.t <= held[i - 1].second || f.t >= held[i].first)
+            {
+                continue;
+            }
+            std::optional<Clock::time_point> reopenedAt;
+            for (const auto& o: sc.events().opensOf(a.urlh, held[i - 1].second, f.t))
+            {
+                if (o.conn == f.conn)
+                {
+                    reopenedAt = o.t;
+                }
+            }
+            std::optional<long long> w; // the window (ds) the product logged for this fire
+            if (const auto l2OfFire = findL2(sc.echo(), f, sc.releasedAt()))
+            {
+                w = lineFieldInt(l2OfFire->text, "w");
+            }
+            if (reopenedAt && w && msBetween(*reopenedAt, f.t) + 200 >= *w * 100)
+            {
+                sc.cleanup();
+                ADD_FAILURE() << invalidMessage(
+                    InvalidCode::Staging,
+                    "hold " + std::to_string(i + 1) + " started after A's next due time: a " +
+                        "connection re-opened " +
+                        std::to_string(msBetween(held[i - 1].second, *reopenedAt)) +
+                        " ms after hold " + std::to_string(i) + " fired " +
+                        std::to_string(msBetween(*reopenedAt, f.t)) +
+                        " ms later (w=" + std::to_string(*w * 100) + " ms), " +
+                        std::to_string(msBetween(f.t, held[i].first)) +
+                        " ms before the hold started " + schedule);
+                return false;
+            }
+        }
     }
     // The freeze backstop, from hold 1's sizing to `until`:
     //  (freezeBreach, WsRestoreCellsB.h; "hold 1's sizing" is its settled sample)
