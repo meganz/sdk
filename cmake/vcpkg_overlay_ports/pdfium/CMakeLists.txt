@@ -13,6 +13,11 @@ if(WIN32)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc /MP /utf-8")
     # _ENABLE_EXTENDED_ALIGNED_STORAGE: required by abseil when built with MSVC's standard library.
     add_definitions(-DHAVE_BOOLEAN -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_ENABLE_EXTENDED_ALIGNED_STORAGE)
+    if(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64")
+        # build/build_config.h requires NEON on AArch64 but only detects it through __ARM_NEON,
+        # which clang defines and cl.exe does not. NEON is mandatory on ARM64 so just declare it.
+        add_definitions(-DCPU_ARM_NEON=1)
+    endif()
 endif()
 
 if(APPLE)
