@@ -42,6 +42,7 @@
 #import "MEGANetworkConnectivityTestResults+init.h"
 #import "MEGANotificationList+init.h"
 #import "MEGAIntegerList+init.h"
+#import "MEGAPinnedItemList+init.h"
 
 using namespace mega;
 
@@ -333,6 +334,15 @@ using namespace mega;
     }
 
     return backupInfoMutableArray;
+}
+
+- (nullable MEGAPinnedItemList *)megaPinnedItemList {
+    if (!self.megaRequest) {
+        return nil;
+    }
+    // Null on other request types and when getPinnedItems failed.
+    MegaPinnedItemList *pinnedItemList = self.megaRequest->getMegaPinnedItemList();
+    return pinnedItemList ? [[MEGAPinnedItemList alloc] initWithMegaPinnedItemList:pinnedItemList->copy() cMemoryOwn:YES] : nil;
 }
 
 - (nullable MEGASet *)set {

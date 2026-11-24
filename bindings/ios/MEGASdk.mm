@@ -3846,6 +3846,37 @@ using namespace mega;
     }
 }
 
+#pragma mark - Pinned items
+
+- (void)pinNode:(uint64_t)handle delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi) {
+        self.megaApi->pinNode(handle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)unpinNode:(uint64_t)handle delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi) {
+        self.megaApi->unpinNode(handle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)resetPinnedItems:(NSArray<NSNumber *> *)orderedHandles delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi) {
+        // An empty array gives an empty list (unpin all); nil stays null, so the SDK answers API_EARGS.
+        std::unique_ptr<MegaHandleList> handleList(orderedHandles ? MegaHandleList::createInstance() : nullptr);
+        for (NSNumber *handle in orderedHandles) {
+            handleList->addMegaHandle([handle isKindOfClass:[NSNumber class]] ? handle.unsignedLongLongValue : ::mega::INVALID_HANDLE);
+        }
+        self.megaApi->resetPinnedItems(handleList.get(), [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)getPinnedItemsWithDelegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi) {
+        self.megaApi->getPinnedItems([self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
 #pragma mark - Banner
 
 - (void)getBanners:(id<MEGARequestDelegate>)delegate {
