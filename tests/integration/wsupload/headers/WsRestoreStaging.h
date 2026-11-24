@@ -839,6 +839,12 @@ public:
     // (records the restored tags and filenos). False (with an INVALID failure) on timeout.
     bool waitValid(const int timeoutSeconds = 60)
     {
+        // PRE is this restore's: recorded at each file's first match below (a relaunch loop
+        // restores the same files again).
+        for (auto& f: mFiles)
+        {
+            f.preRestored = -1;
+        }
         const auto t0 = Clock::now();
         std::size_t matched = 0;
         while (msSince(t0) < timeoutSeconds * 1000LL)
@@ -852,14 +858,16 @@ public:
                 {
                     f.tag = it->second.tag;
                     f.fileno = it->second.wsFileno;
-                    f.preRestored = it->second.progressCompleted;
+                    f.preRestored =
+                        f.preRestored < 0 ? it->second.progressCompleted : f.preRestored;
                     ++matched;
                 }
                 else if (mFinish && mFinish->completedOk(f.name))
                 {
                     // Completed before this poll: it was restored (its tag is in the finish).
                     f.tag = mFinish->finish(f.name)->tag;
-                    f.preRestored = static_cast<m_off_t>(f.spec.size);
+                    f.preRestored =
+                        f.preRestored < 0 ? static_cast<m_off_t>(f.spec.size) : f.preRestored;
                     ++matched;
                 }
             }
