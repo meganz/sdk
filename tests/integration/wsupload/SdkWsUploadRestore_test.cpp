@@ -3626,10 +3626,14 @@ TEST_F(SdkWsUploadRestoreTest, I10)
 // Criteria (every arm): every file completes; MO (strict meta-MAC through the re-send route, RO on
 // a restart); every admitted pinned pool with bytes in flight at the switch fires within MF's
 // window and then advances (MP) before the app's late network-change call
-// (retryPendingConnections(true)). The call comes once every such pool fired and had 20 s to
-// advance (20 s after the switch when there is none), and at the latest R6775_NETSWITCH_NOTIFY_S
-// after the switch (default 90 s; later when a pool's window is longer). Pinned pools without
-// admission have no pinned watchdog to judge: they recover at the late call.
+// (retryPendingConnections(true)). The switch comes once every admitted pinned pool with bytes in
+// flight has published a real gate window (not the floor) for 2 s, re-checked right before it
+// (else INVALID_STAGING after 120 s). The call comes once every such pool fired and had 20 s to
+// advance (20 s after the switch when there is none), and at the latest when the newest window
+// of every pool that has not fired yet + 20 s has passed, at least R6775_NETSWITCH_NOTIFY_S (90 s),
+// at most W_MAX + 20 s, re-read at every poll; a target that publishes the floor before its fire
+// ends the cell INVALID_STAGING. Pinned pools without admission have no pinned watchdog to judge:
+// they recover at the late call.
 // =============================================================================================
 
 #ifndef NDEBUG
@@ -3709,40 +3713,77 @@ void runNetSwitchNetnsC3(::SdkTest& t)
     cb::StallScenario sc(t, spec);
     ASSERT_NO_FATAL_FAILURE(sc.setUp());
 
-    // Mid-upload: a restored file has confirmed bytes and its pinned pool has bytes in flight.
-    std::optional<Clock::time_point> inFlightSince;
-    const bool midUpload = sc.waitFor(
-        [&sc, &inFlightSince]()
+    // The switch point: every admitted pinned pool with bytes in flight (the pools that will be
+    // targets) publishes a real gate window (rateSrc set and not floor, rpBps > 0), one of them for
+    // a file with confirmed bytes, in every sample for 2 s, and again in the snapshot read right
+    // before the switch. Before the engine's credit samples span 2 s every such pool publishes the
+    // floor (1024 B/s, a W_MAX window) or an engine rate of 0: a switch there leaves a target on a
+    // window the cell cannot judge.
+    const auto readyToSwitch = [](const Snapshot& s, std::string& why)
+    {
+        bool anyPool = false;
+        bool anyConfirmed = false;
+        for (const auto& p: s.pools)
         {
-            const auto last = sc.e1().last();
-            if (!last)
+            if (!p.pinned || p.retiring || !p.openConns || !p.admitted || !openInFlightBytes(p))
             {
+                continue;
+            }
+            anyPool = true;
+            if (p.rateSrc.empty() || p.rateSrc == "floor" || !(p.rpBps > 0))
+            {
+                why = p.urlh + " rateSrc=" + (p.rateSrc.empty() ? std::string("-") : p.rateSrc) +
+                      " rpBps=" + std::to_string(static_cast<long long>(p.rpBps));
                 return false;
             }
-            bool busy = false;
-            for (const auto& p: last->s.pools)
+            for (const auto& f: s.files)
             {
-                bool confirmed = false;
-                for (const auto& f: last->s.files)
+                anyConfirmed = anyConfirmed || (f.urlh == p.urlh && f.confirmed > 0);
+            }
+        }
+        if (!anyPool || !anyConfirmed)
+        {
+            why = anyPool ? "no confirmed bytes" : "no admitted pinned pool with bytes in flight";
+            return false;
+        }
+        return true;
+    };
+    const auto triggerFrom = Clock::now();
+    std::string notReady = "-";
+    Snapshot atSwitch;
+    bool ready = false;
+    while (!ready && msSince(triggerFrom) < 120000)
+    {
+        std::optional<Clock::time_point> readySince;
+        const bool held = sc.waitFor(
+            [&sc, &readySince, &readyToSwitch, &notReady]()
+            {
+                const auto last = sc.e1().last();
+                if (!last || !readyToSwitch(last->s, notReady))
                 {
-                    confirmed = confirmed || (f.urlh == p.urlh && f.confirmed > 0);
+                    readySince.reset();
+                    return false;
                 }
-                busy = busy || (p.pinned && !p.retiring && confirmed && openInFlightBytes(p) > 0);
-            }
-            if (busy && !inFlightSince)
-            {
-                inFlightSince = Clock::now();
-            }
-            return inFlightSince && msSince(*inFlightSince) > 2000;
-        },
-        120000);
-    if (!midUpload)
+                readySince = readySince ? readySince : std::optional<Clock::time_point>(last->t);
+                return cb::msBetween(*readySince, last->t) >= 2000;
+            },
+            120000 - msSince(triggerFrom));
+        if (!held)
+        {
+            break;
+        }
+        ASSERT_TRUE(fetchRestoreSnapshot(sc.api(), atSwitch, 10) && atSwitch.found);
+        ready = readyToSwitch(atSwitch, notReady);
+    }
+    if (!ready)
     {
         sc.cleanup();
-        WS_RESTORE_FAIL_INVALID(InvalidCode::Staging, "no restored upload in flight within 120 s");
+        WS_RESTORE_FAIL_INVALID(InvalidCode::Staging,
+                                "no switch point within 120 s: every admitted pinned pool with "
+                                "bytes in flight needs a published rate that is not the floor "
+                                "(last: " +
+                                    notReady + ")");
     }
-    Snapshot atSwitch;
-    ASSERT_TRUE(fetchRestoreSnapshot(sc.api(), atSwitch, 10) && atSwitch.found);
     std::string answer;
     if (!requestNetSwitch(dir, 1, answer))
     {
@@ -3759,10 +3800,12 @@ void runNetSwitchNetnsC3(::SdkTest& t)
         std::string urlh;
         std::uint64_t inFlight = 0;
         long long windowMs = 0; // E1's pool-gate window at the switch (0 = not known)
+        long long latestWindowMs = 0; // the window E1 published last (0 = none)
+        long long windowMaxMs = 0; // the largest window E1 published since the switch (printed)
     };
 
     std::vector<Target> targets;
-    long long notifyAfterMs = envInt("R6775_NETSWITCH_NOTIFY_S", 90) * 1000;
+    const long long notifyBaseMs = envInt("R6775_NETSWITCH_NOTIFY_S", 90) * 1000;
     std::string pinnedAtSwitch;
     for (const auto& p: atSwitch.pools)
     {
@@ -3772,7 +3815,8 @@ void runNetSwitchNetnsC3(::SdkTest& t)
         }
         pinnedAtSwitch += " " + p.urlh + ":admitted=" + (p.admitted ? "1" : "0") +
                           ",open=" + std::to_string(p.openConns) +
-                          ",inflight=" + std::to_string(openInFlightBytes(p));
+                          ",inflight=" + std::to_string(openInFlightBytes(p)) +
+                          ",rateSrc=" + (p.rateSrc.empty() ? std::string("-") : p.rateSrc);
         if (!p.admitted || !openInFlightBytes(p))
         {
             continue;
@@ -3785,29 +3829,80 @@ void runNetSwitchNetnsC3(::SdkTest& t)
                 x.id = f.role.id;
                 x.urlh = p.urlh;
                 x.inFlight = openInFlightBytes(p);
-                if (p.rpBps > 0)
-                {
-                    x.windowMs = std::clamp<long long>(
-                        static_cast<long long>(2000.0 * static_cast<double>(p.boutBytes) / p.rpBps),
-                        cb::ackStallW0Ms(),
-                        cb::kWMaxMs);
-                }
-                // The late call comes after the pool's window has had its chance.
-                notifyAfterMs = std::max(notifyAfterMs, x.windowMs + 20000);
+                x.windowMs = cb::pinnedWindowMs(atSwitch, p.urlh).value_or(0);
+                x.latestWindowMs = x.windowMs;
+                x.windowMaxMs = x.windowMs;
                 targets.push_back(x);
             }
         }
     }
-    notifyAfterMs = std::min(notifyAfterMs, cb::kWMaxMs + 20000);
+    // The late call comes after every target had its chance: a target that has fired keeps the
+    // call until 20 s after its first fire (its progress window, MP); an unfired one until its
+    // latest published window + 20 s (the product fires when the age passes its current window;
+    // 20 s for the send progress still draining into the socket buffers); at least the default, at
+    // most W_MAX + 20 s. Re-evaluated at every poll.
+    constexpr long long notifyCapMs = cb::kWMaxMs + 20000;
+    const auto firstFireAfterSwitchMs = [&sc, tSwitch](const std::string& urlh)
+    {
+        long long first = -1;
+        for (const auto& f: sc.events().firesOf(urlh))
+        {
+            if (f.t >= tSwitch)
+            {
+                const long long ms = static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(f.t - tSwitch).count());
+                first = first < 0 || ms < first ? ms : first;
+            }
+        }
+        return first;
+    };
+    const auto lateCallMs = [&targets, &firstFireAfterSwitchMs, notifyBaseMs]()
+    {
+        long long ms = notifyBaseMs;
+        for (const auto& x: targets)
+        {
+            const long long fireMs = firstFireAfterSwitchMs(x.urlh);
+            const long long due = fireMs >= 0 ? fireMs + 20000 : x.latestWindowMs + 20000;
+            ms = due > ms ? due : ms;
+        }
+        return ms < notifyCapMs ? ms : notifyCapMs;
+    };
+    long long notifyAfterMs = lateCallMs();
     printLine("[R6775_NETSWITCH] cell=" + cell +
               " pinnedAtSwitch=" + (pinnedAtSwitch.empty() ? std::string(" -") : pinnedAtSwitch) +
               " targets=" + std::to_string(targets.size()) +
               " notifyAfterMs=" + std::to_string(notifyAfterMs));
 
-    // Silent phase: wait for every target's fire plus its progress window, or the late call.
+    // Silent phase: wait for every target's fire plus its progress window, or the late call. A
+    // target that has not fired and publishes the floor (a W_MAX window, beyond the cell's 600 s)
+    // cannot be judged: INVALID_STAGING, as the stall cells treat an unregistered floor.
+    std::string floorTarget;
     (void)sc.waitFor(
         [&]()
         {
+            if (const auto last = sc.e1().last(); last && last->t >= tSwitch)
+            {
+                for (auto& x: targets)
+                {
+                    const auto* p = cb::poolOfUrlh(last->s, x.urlh, true);
+                    if (p && p->rateSrc == "floor" && firstFireAfterSwitchMs(x.urlh) < 0)
+                    {
+                        floorTarget = x.id + "[" + x.urlh + "] " +
+                                      std::to_string(msSince(tSwitch)) + " ms after the switch";
+                        return true;
+                    }
+                    if (const auto w = cb::pinnedWindowMs(last->s, x.urlh))
+                    {
+                        x.latestWindowMs = *w;
+                        x.windowMaxMs = *w > x.windowMaxMs ? *w : x.windowMaxMs;
+                    }
+                }
+                notifyAfterMs = lateCallMs();
+            }
+            if (msSince(tSwitch) >= notifyAfterMs)
+            {
+                return true;
+            }
             for (const auto& x: targets)
             {
                 bool fired = false;
@@ -3823,12 +3918,27 @@ void runNetSwitchNetnsC3(::SdkTest& t)
             }
             return msSince(tSwitch) > 20000;
         },
-        notifyAfterMs - msSince(tSwitch));
+        notifyCapMs - msSince(tSwitch));
+    if (!floorTarget.empty())
+    {
+        sc.cleanup();
+        WS_RESTORE_FAIL_INVALID(InvalidCode::Staging,
+                                "target " + floorTarget +
+                                    " published the floor window before its fire: the switch "
+                                    "came before the engine had a rate history");
+    }
     const auto tNotify = Clock::now();
     sc.api().retryPendingConnections(true);
-    printLine(
-        "[R6775_NETSWITCH] cell=" + cell +
-        " notify=retryPendingConnections(true) afterSwitchMs=" + std::to_string(msSince(tSwitch)));
+    std::string windows;
+    for (const auto& x: targets)
+    {
+        windows += (windows.empty() ? "" : ",") + x.id + ":" + std::to_string(x.latestWindowMs) +
+                   "/" + std::to_string(x.windowMaxMs);
+    }
+    printLine("[R6775_NETSWITCH] cell=" + cell +
+              " notify=retryPendingConnections(true) afterSwitchMs=" +
+              std::to_string(msSince(tSwitch)) + " notifyAfterMs=" + std::to_string(notifyAfterMs) +
+              " windowLatest/MaxMs=[" + windows + "]");
 
     const bool allFinished = sc.waitFor(
         [&sc]()
