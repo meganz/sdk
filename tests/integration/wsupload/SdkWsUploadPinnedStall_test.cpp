@@ -6493,13 +6493,7 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
                 return lc && *lc > healAt;
             },
             15000);
-        const bool done = sc.waitFor(
-                              [&sc]()
-                              {
-                                  return sc.finished("A");
-                              },
-                              180000) &&
-                          sc.completed("A");
+        const bool done = waitAllFinished(sc, 120000) && sc.completed("A");
         const auto mo = sc.verify({}, /*requireAll=*/done);
         detail += std::string(" MP=") + (mp ? "ok" : "FAIL") + " completed=" + (done ? "1" : "0") +
                   " MO=" + mo.str() + " wallMs=" + std::to_string(msSince(t0));
@@ -6567,13 +6561,7 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
         episodes = std::max<long long>(episodes, lineFieldInt(l.text, "episode").value_or(0));
         afterFreeze1 += lineFieldInt(l.text, "afterFreeze").value_or(0) == 1 ? 1u : 0u;
     }
-    const bool done = sc.waitFor(
-                          [&sc]()
-                          {
-                              return sc.finished("A");
-                          },
-                          180000) &&
-                      sc.completed("A");
+    const bool done = waitAllFinished(sc, 120000) && sc.completed("A");
     const auto afterAt = sc.recordRestart("A");
     std::map<std::string, Clock::time_point> restartAt;
     if (!inv.empty())
