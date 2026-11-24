@@ -5875,6 +5875,13 @@ public:
         return mState->done.back();
     }
 
+    // The length of the holds requested from now on.
+    void setHoldMs(const long long ms)
+    {
+        std::lock_guard<std::mutex> lk(mState->mutex);
+        mState->holdMs = ms;
+    }
+
 private:
     struct State
     {
@@ -5888,6 +5895,7 @@ private:
 
     static void hold(State& st)
     {
+        long long lengthMs = 0;
         {
             std::lock_guard<std::mutex> lk(st.mutex);
             if (!st.pending || st.stop)
@@ -5895,9 +5903,10 @@ private:
                 return;
             }
             st.pending = false;
+            lengthMs = st.holdMs;
         }
         const auto t0 = Clock::now();
-        while (msSince(t0) < st.holdMs)
+        while (msSince(t0) < lengthMs)
         {
             {
                 std::lock_guard<std::mutex> lk(st.mutex);
@@ -5944,9 +5953,27 @@ std::size_t urlhLines(StallScenario& sc,
     return countLines(sc.echo(), marker, since, "urlh=" + urlh);
 }
 
-// SPinFreeze_Seam, SPinFreeze_ManagerHeld_Seam: A (C = 3) is silenced at its pool-rate gate with
-// SendCap 0 (no byte, so no credit, after the arm), W = 10 s; three manager holds of 15 s, 4 s
-// apart (< W, so every fire after a resume is within W of it).
+// SPinFreeze_Seam, SPinFreeze_ManagerHeld_Seam: A (C = 3) is frozen at its pool-rate gate: SendCap
+// 0 and RecvSwallow on its URL (SilenceSpec::swallowRecv), so after the arm A sends no byte and
+// reads no frame (no credit, no inbound stamp, no distress handling): its rate is constant, its
+// bytes in flight change only by the chunks its worker still stages (waited out below) and when the
+// cell's own fires requeue them, and its stall clock runs from its last stamp before the arm or
+// from a reconnect's open. W0 = 10 s; three manager holds.
+// Each hold is sized right before it (setHoldMs). A's worker still stages chunks after the arm and
+// staged bytes count in Bout, so the cell first waits until A's bytes in flight (E1 Bout) are
+// unchanged for >= 1 s (<= 10 s, else INVALID_STAGING), then takes the window E1 publishes in that
+// settled sample, adds a headroom of one maximum chunk more per open connection
+// (2 x C x 1 MiB / Rp) and the due time (quietSince from A's newest open + w + headroom): it lasts
+// max(15 s, due - now + 3 s), so every fire due in a hold falls inside it. The next hold starts on
+// the product's events, not after a sleep: an L2 on A after the hold's end (<= w + 5 s), every
+// fire closed and its connection re-opened (<= 10 s), then an E1 sample with bytes in flight on
+// A's pool (<= 10 s), and >= 2 s after A's last fire (a fire <= 1 s before a hold start stays
+// INVALID_STAGING); the next due time is then >= W0 after the reconnect, after the hold's start.
+// After the last hold the cell waits the same way (fires closed and re-opened, then >= 4 s after
+// A's last fire, the observation time every resume had with the fixed 4 s gap) before it reads
+// the L2 lines, L3, the invalidations and L7; with an episode-3 L2 and no L3 yet it waits <= 2 s
+// for the L3 line (queued one manager pass after the fire). The waits are printed (resumeL2Ms,
+// gapReopen/inFlight/afterFireMs, lastResumeReopen/afterFireMs, l3WaitMs; -1: timed out).
 // Poll holds (SPinFreeze_Seam, a process freeze as the manager sees it): three freeze lines
 // (gapDs >= 150);
 // after each resume >= 1 L2 on A with afterFreeze=1 and episode=0; 0 L3, 0 invalidations, 0 L7;
@@ -5955,20 +5982,24 @@ std::size_t urlhLines(StallScenario& sc,
 // CheckPools holds (SPinFreeze_ManagerHeld_Seam, a starved manager with uploadMutex held, never
 // healed): 0 freeze lines; every L2 on A afterFreeze=0; 0 L7; the episodes reach 3; one L3 and one
 // invalidation; A restarts on another URL and completes; MO+RO. No RED arm (the same on a2 and
-// a2-R6-5). The hold stays at 15 s although the release grace floor is 10 s: below kPollFreezeDs
+// a2-R6-5). The hold stays >= 15 s although the release grace floor is 10 s: below kPollFreezeDs
 // (10 s) "0 freeze lines" would hold for any detector. 0 L7 holds by the schedule: each hold starts
-// 4 s after the previous resume, when the reconnected connections are younger than W, and the held
-// pass ages them on its pre-hold clock, so no fire is pending across a hold and the release never
-// sees one older than its grace (validity: a fire on A <= 1 s before a hold start is
-// INVALID_STAGING).
+// once the fires of the previous resume were closed and their connections re-opened, so no fire is
+// pending across a hold and the release never sees one older than its grace (validity: a fire on
+// A <= 1 s before a hold start is INVALID_STAGING). Printed, not gated: l2WithinWOfHoldEnd (the L2
+// lines on A within w of each hold's end).
 // Validity: the gate armed A and the seam engaged (CELLSB_REQUIRE_VALID); the three holds ran (else
-// NOT_ENGAGED); the window E1 published for A was shorter than 14 s at the arm or within 20 s of
-// it (a gate rate depressed by load), the first hold started <= 5 s after that with no fire on A
-// before it (else INVALID_STAGING).
+// NOT_ENGAGED); no fire on A before the first hold, and every hold at most 150 s (a longer one
+// needs a pool rate below about 85 kB/s with 6 MiB in flight, no CI link) (else INVALID_STAGING);
+// the freeze held: no credit of A from 300 ms after the arm, and no inbound stamp on a connection
+// of A not opened since the arm that moved > 1 s from its own first sample after the arm, up to
+// the heal (Poll) or to the end of the holds (CheckPools) (else INVALID_STAGING, the backstop:
+// unreachable while the freeze holds). armToHoldMs and wHold1Ms are printed.
 // Poll holds: a frame inside hold i restarts A's stall clock; when its fire then falls due after
 // hold i + 1 starts, resume i is not judged (deferred, D@ in neutralFiresPerResume) and that fire
-// is judged at resume i + 1. Green needs every resume neutral or deferred, >= 2 neutral, and no
-// L2 on A with episode > 0 (maxEpisode == 0).
+// is judged at resume i + 1 (with the freeze this counts 0). Each resume is judged with the window
+// its L2 lines logged (w=), else the hold's window. Green needs every resume neutral or deferred,
+// >= 2 neutral, and no L2 on A with episode > 0 (maxEpisode == 0).
 bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const bool checkPoolsHolds)
 {
     const RoleFile a = sc.file("A");
@@ -5987,36 +6018,224 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
         return false;
     }
     const auto armAt = *sc.armedAt("A");
-    // The window must be shorter than a hold; under load the gate can arm on a depressed rate, so
-    // wait (<= 20 s) for the window to fall below the bound, and measure the staging from then.
-    constexpr long long kWindowMaxMs = 14000;
-    auto holdsFrom = armAt;
-    if (const auto w = publishedWindowMs(sc, a.urlh); w && *w >= kWindowMaxMs)
+    constexpr long long kHoldMinMs = 15000;
+    constexpr long long kHoldOverDueMs = 3000;
+    constexpr long long kHoldMaxMs = 150000;
+    constexpr long long kGapStepMs = 10000;
+    constexpr long long kAfterFireMs = 2000;
+    constexpr long long kLastResumeObserveMs = 4000;
+    constexpr long long kSettleMs = 1000;
+    constexpr long long kSettleMaxMs = 10000;
+
+    // A's worker still stages chunks after the SendCap-0 arm (no seam stops staging without a
+    // product change; a paused file would stop it but changes what the watchdog sees), and staged
+    // bytes count in Bout, so w = 2 Bout / Rp can still grow. Before each hold: wait until A's
+    // bytes in flight (E1 boutBytes of its pinned pool) are unchanged for >= 1 s (<= 10 s, else
+    // INVALID_STAGING), take the window of that settled sample, and add a headroom of one maximum
+    // chunk (1 MiB) more per open connection of A: 2 x C x maxChunk / Rp.
+    // The settle is a heuristic (two staging steps >= 1 s apart pass it). What bounds the drift is
+    // that no ack is processed after the arm, so only the buffers free at the arm can still be
+    // staged (at most two chunks per connection); the headroom covers one per connection. In
+    // every run so far the fires' w equalled the settled w within 1 ds (r67k2 fail-fast rows).
+    struct Settled
     {
-        (void)sc.waitFor(
-            [&sc, &a, maxMs = kWindowMaxMs]()
+        bool ok = false;
+        long long ms = -1;
+        std::uint64_t boutB = 0;
+        long long wMs = 0;
+        long long headroomMs = 0;
+        std::string trail; // the Bout values seen while waiting
+    };
+
+    const auto settle = [&sc, &a]()
+    {
+        Settled r;
+        const auto from = Clock::now();
+        std::optional<std::uint64_t> bout;
+        Clock::time_point since = from;
+        while (msSince(from) <= kSettleMaxMs)
+        {
+            const auto smp = sc.e1().last();
+            const auto* p = smp && smp->t > from ? poolOfUrlh(smp->s, a.urlh, true) : nullptr;
+            if (p)
             {
-                const auto now = publishedWindowMs(sc, a.urlh);
-                return !now || *now < maxMs;
-            },
-            20000);
-        holdsFrom = Clock::now();
-    }
-    const auto wAtArm = publishedWindowMs(sc, a.urlh);
+                if (!bout || *bout != p->boutBytes)
+                {
+                    bout = p->boutBytes;
+                    since = smp->t;
+                    r.trail += (r.trail.empty() ? "" : ",") + std::to_string(p->boutBytes);
+                }
+                else if (msBetween(since, smp->t) >= kSettleMs)
+                {
+                    r.ok = true;
+                    r.ms = msSince(from);
+                    r.boutB = p->boutBytes;
+                    r.wMs = pinnedWindowMs(smp->s, a.urlh).value_or(ackStallW0Ms());
+                    const auto conns = std::max<std::size_t>(p->openConns, p->conns.size());
+                    r.headroomMs =
+                        p->rpBps > 0 ?
+                            std::llround(2000.0 * static_cast<double>(conns) *
+                                         static_cast<double>(kWsFrameMaxBytes) / p->rpBps) :
+                            0;
+                    return r;
+                }
+            }
+            std::this_thread::sleep_for(Ms(100));
+        }
+        return r;
+    };
+    // A's stall clock: its newest stamp, at least its newest open (a reconnect's clock runs from
+    // the open).
+    const auto quietFrom = [&sc, &a]()
+    {
+        Clock::time_point newestOpen = sc.releasedAt();
+        for (const auto& o: sc.events().opensOf(a.urlh, sc.releasedAt()))
+        {
+            newestOpen = std::max(newestOpen, o.t);
+        }
+        return quietSince(sc, "A", newestOpen);
+    };
+    // Every fire on A since `start` closed, and as many opens of A's URL since `start`.
+    const auto firesClosedAndReopened = [&sc, &a](const Clock::time_point start)
+    {
+        unsigned closed = 0;
+        for (const auto& f: sc.firesOn("A"))
+        {
+            if (f.t < start)
+            {
+                continue;
+            }
+            if (!sc.events().closeOf(f.conn, f.t))
+            {
+                return false;
+            }
+            ++closed;
+        }
+        return closed > 0 && sc.events().opensOf(a.urlh, start).size() >= closed;
+    };
     std::vector<std::pair<Clock::time_point, Clock::time_point>> held;
+    std::vector<long long> holdW; // the window each hold was sized from
+    std::vector<long long> holdLen;
+    std::vector<Clock::time_point> holdDue; // the latest due time each hold had to cover
+    std::vector<Settled> holdSettle;
     // Per hold: A's last server frame or accepted write by its end (quietSince); a frame in a
     // hold restarts A's stall clock, so its fire after the resume is due w after that stamp.
     std::vector<Clock::time_point> quietAtEnd;
+    std::string gaps; // per gap: reopenMs/inFlightMs/afterFireMs
+    std::string resumeL2; // per hold: the wait for its resume's first L2 on A
+    long long wNext = 0;
+    long long wHold1 = -1; // the settled window of hold 1
     for (int i = 0; i < 3; ++i)
     {
-        const auto h = holds.holdOnce(30000);
+        if (i > 0)
+        {
+            // Event-driven gap (after the resume's L2 on A, waited for below): every fire of the
+            // resume closed and its connection re-opened, then a sample with A's bytes in flight
+            // again; and the hold starts >= 2 s after A's last fire (the honoured fires of the
+            // resume are not pending; a fire <= 1 s before a hold start is INVALID_STAGING).
+            const auto start = held.back().first;
+            const auto g1 = Clock::now();
+            const bool reopened = sc.waitFor(
+                [&firesClosedAndReopened, start]()
+                {
+                    return firesClosedAndReopened(start);
+                },
+                kGapStepMs);
+            const long long reopenMs = reopened ? msSince(g1) : -1;
+            const auto g2 = Clock::now();
+            const bool inFlight = sc.waitFor(
+                [&sc, &a, g2]()
+                {
+                    const auto last = sc.e1().last();
+                    const auto* p =
+                        last && last->t > g2 ? poolOfUrlh(last->s, a.urlh, true) : nullptr;
+                    return p && p->boutBytes > 0;
+                },
+                kGapStepMs);
+            const long long inFlightMs = inFlight ? msSince(g2) : -1;
+            const auto fires = sc.firesOn("A");
+            if (!fires.empty())
+            {
+                std::this_thread::sleep_until(fires.back().t + Ms(kAfterFireMs));
+            }
+            gaps += (gaps.empty() ? "" : ",") + std::to_string(reopenMs) + "/" +
+                    std::to_string(inFlightMs) + "/" +
+                    std::to_string(fires.empty() ? -1 : msSince(fires.back().t));
+        }
+        // Sized right before the hold, from the settled window: it covers the due time of A's
+        // next fire + one chunk per connection more (headroom) + 3 s.
+        const Settled st = settle();
+        if (!st.ok)
+        {
+            CELLSB_REQUIRE_VALID(sc, "A");
+            sc.cleanup();
+            ADD_FAILURE() << invalidMessage(
+                InvalidCode::Staging,
+                "A's bytes in flight did not settle before hold " + std::to_string(i + 1) +
+                    " within " + std::to_string(kSettleMaxMs) + " ms: boutB=[" + st.trail + "]");
+            return false;
+        }
+        wNext = st.wMs;
+        wHold1 = wHold1 < 0 ? st.wMs : wHold1;
+        const auto now = Clock::now();
+        const auto due = quietFrom() + Ms(wNext + st.headroomMs);
+        const long long len = std::max(kHoldMinMs, msBetween(now, due) + kHoldOverDueMs);
+        if (len > kHoldMaxMs)
+        {
+            CELLSB_REQUIRE_VALID(sc, "A");
+            sc.cleanup();
+            ADD_FAILURE() << invalidMessage(InvalidCode::Staging,
+                                            "window too long: hold " + std::to_string(i + 1) +
+                                                " needs holdMs=" + std::to_string(len) + " > " +
+                                                std::to_string(kHoldMaxMs) +
+                                                " (wMs=" + std::to_string(wNext) +
+                                                " headroomMs=" + std::to_string(st.headroomMs) +
+                                                " wHold1Ms=" + std::to_string(wHold1) + ")");
+            return false;
+        }
+        holds.setHoldMs(len);
+        const auto h = holds.holdOnce(len + 15000);
         if (!h)
         {
             break;
         }
         held.push_back(*h);
+        holdW.push_back(wNext);
+        holdLen.push_back(len);
+        holdDue.push_back(due);
+        holdSettle.push_back(st);
         quietAtEnd.push_back(quietSince(sc, "A", h->first));
-        std::this_thread::sleep_for(Ms(4000));
+        // The next step starts on the resume's first L2 on A (<= w + 5 s).
+        const auto g0 = Clock::now();
+        const bool l2 = sc.waitFor(
+            [&sc, &a, end = h->second]()
+            {
+                return !l2LinesOf(sc, a.urlh, end).empty();
+            },
+            wNext + 5000);
+        resumeL2 += (resumeL2.empty() ? "" : ",") + std::to_string(l2 ? msSince(g0) : -1);
+    }
+    // The last resume is observed as long as every resume was at 8572b075d4 (4 s after its hold):
+    // its fires closed and re-opened (<= 10 s), then >= 4 s after A's last fire, before the L2
+    // lines, L3, the invalidations and L7 are read.
+    std::string lastResume = "-";
+    if (held.size() == 3)
+    {
+        const auto g1 = Clock::now();
+        const bool reopened = sc.waitFor(
+            [&firesClosedAndReopened, start = held.back().first]()
+            {
+                return firesClosedAndReopened(start);
+            },
+            kGapStepMs);
+        const long long reopenMs = reopened ? msSince(g1) : -1;
+        const auto fires = sc.firesOn("A");
+        if (!fires.empty())
+        {
+            std::this_thread::sleep_until(fires.back().t + Ms(kLastResumeObserveMs));
+        }
+        lastResume = std::to_string(reopenMs) + "/" +
+                     std::to_string(fires.empty() ? -1 : msSince(fires.back().t));
     }
     CELLSB_REQUIRE_VALID(sc, "A");
     CELLSB_REQUIRE_ADMISSION_VARIANT(sc);
@@ -6033,20 +6252,120 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     {
         firesBeforeHold += f.t < held.front().first ? 1u : 0u;
     }
-    const long long armToHoldMs = msBetween(holdsFrom, held.front().first);
-    // The rule's bound is "no fire before the first hold" (firesBeforeHold); the wall-time gate
-    // only keeps the first hold well inside W (10 s) and leaves a late pass under load.
-    constexpr long long kArmToHoldMaxMs = 5000;
-    if (armToHoldMs > kArmToHoldMaxMs || firesBeforeHold > 0 || (wAtArm && *wAtArm >= kWindowMaxMs))
+    // Printed only: the rule is "no fire before the first hold" (firesBeforeHold).
+    const long long armToHoldMs = msBetween(armAt, held.front().first);
+    // coverMs: from the latest due time (w + headroom after A's quiet stamp) to the hold's end.
+    std::string holdsText;
+    std::string settleText;
+    for (std::size_t i = 0; i < held.size(); ++i)
+    {
+        holdsText += (holdsText.empty() ? "" : ",") + std::to_string(holdLen[i]) + "/" +
+                     std::to_string(holdW[i]) + "/" +
+                     std::to_string(msBetween(holdDue[i], held[i].second));
+        settleText += (settleText.empty() ? "" : ",") + std::to_string(holdSettle[i].ms) + "/" +
+                      std::to_string(holdSettle[i].boutB) + "/" +
+                      std::to_string(holdSettle[i].headroomMs);
+    }
+    const std::string schedule =
+        "holdMs/wMs/coverMs=[" + holdsText + "] settleMs/boutSettledB/headroomMs=[" + settleText +
+        "] resumeL2Ms=[" + resumeL2 + "] gapReopen/inFlight/afterFireMs=[" + gaps +
+        "] lastResumeReopen/afterFireMs=[" + lastResume + "]";
+    if (firesBeforeHold > 0)
     {
         sc.cleanup();
-        ADD_FAILURE() << invalidMessage(
-            InvalidCode::Staging,
-            "armToHoldMs=" + std::to_string(armToHoldMs) +
-                " firesBeforeHold=" + std::to_string(firesBeforeHold) +
-                " wAtArmMs=" + (wAtArm ? std::to_string(*wAtArm) : "-"));
+        ADD_FAILURE() << invalidMessage(InvalidCode::Staging,
+                                        "armToHoldMs=" + std::to_string(armToHoldMs) +
+                                            " firesBeforeHold=" + std::to_string(firesBeforeHold) +
+                                            " wHold1Ms=" + std::to_string(wHold1) + " " + schedule);
         return false;
     }
+    // The freeze backstop, from the arm to `until`:
+    //  - no credit of A from armAt + 300 ms (a frame that passed the swallow check just before the
+    //    RecvSwallow rule was armed still waits for uploadMutex before it credits; any such credit
+    //    is before the first settled sample, which the holds are sized from);
+    //  - no inbound stamp on a connection of A not opened since the arm that moved by > 1 s from
+    //    the same connection's stamp in the first E1 sample after the arm (a stamp compared with
+    //    its own earlier sample, not with armAt: the sampler's latency and the ds floor shift both
+    //    alike). The credit term alone would miss a non-ack frame (a server event), which stamps
+    //    without crediting.
+    // The window also ends where A's frozen URL is abandoned: A's first L3 line (logged under
+    // uploadMutex when the invalidation is queued, before the drain runs it and before A can be
+    // restarted anywhere: same thread, program order) or A's first invalidation event, whichever
+    // is first. A credit carries only the fileno (onWsConfirmedMacsQueuedForTesting), so credits of
+    // A restarted on another URL cannot be told apart by URL; they all come after that point. On
+    // a2 the Poll cell has no invalidation (the window is unchanged) and the CheckPools cell's
+    // comes after its holds (unchanged too); on a2-R6-5 the Poll cell's freeze counts as episodes
+    // and A restarts on a fresh URL after its L3.
+    const auto freezeBroken =
+        [&sc, &a, armAt](Clock::time_point until) -> std::optional<std::string>
+    {
+        std::string end = "until";
+        for (const auto& l: sc.echo().lines(kL3Marker, armAt))
+        {
+            if (lineField(l.text, "urlh") == a.urlh && l.when < until)
+            {
+                until = l.when;
+                end = "L3";
+            }
+        }
+        for (const auto& e: sc.events().invalidationsOf(a.urlh))
+        {
+            if (e.t >= armAt && e.t < until)
+            {
+                until = e.t;
+                end = "invalidation";
+            }
+        }
+        const std::size_t credits = sc.events().creditCountIn(a.fileno, armAt + Ms(300), until);
+        unsigned stamps = 0;
+        const auto opens = sc.events().opensOf(a.urlh, armAt);
+        std::map<std::uint16_t, Clock::time_point> firstStamp; // per port, first sample after arm
+        for (const auto& smp: sc.e1().samples())
+        {
+            if (smp.t <= armAt || smp.t > until)
+            {
+                continue;
+            }
+            const auto* p = poolOfUrlh(smp.s, a.urlh, true);
+            if (!p)
+            {
+                continue;
+            }
+            for (const auto& c: p->conns)
+            {
+                const auto in = stampOf(smp.t, c.lastInboundAgeDs);
+                const bool reopened = std::any_of(opens.begin(),
+                                                  opens.end(),
+                                                  [&c](const ConnOpen& o)
+                                                  {
+                                                      return o.port == c.localPort;
+                                                  });
+                if (!in || reopened)
+                {
+                    continue;
+                }
+                const auto first = firstStamp.emplace(c.localPort, *in).first->second;
+                stamps += *in > first + std::chrono::seconds(1) ? 1u : 0u;
+            }
+        }
+        if (credits == 0 && stamps == 0)
+        {
+            return std::nullopt;
+        }
+        return "A credited or stamped an inbound frame after its arm: credits=" +
+               std::to_string(credits) + " inboundStamps=" + std::to_string(stamps) +
+               " windowEnd=" + end + "@" + std::to_string(msBetween(armAt, until)) + "ms";
+    };
+    const auto frozenOrInvalid = [&sc, &freezeBroken, &schedule](const Clock::time_point until)
+    {
+        if (const auto why = freezeBroken(until))
+        {
+            sc.cleanup();
+            ADD_FAILURE() << invalidMessage(InvalidCode::Staging, *why + " " + schedule);
+            return false;
+        }
+        return true;
+    };
     // Freeze lines and the L2 lines of A after each resume.
     const auto freezes = sc.echo().lines(kFreezeMarker, armAt);
     long long minGapDs = -1;
@@ -6066,12 +6385,37 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
         afterFreezeFires += lineFieldInt(l.text, "afterFreeze").value_or(0) == 1 ? 1u : 0u;
         maxEpisode = std::max<long long>(maxEpisode, lineFieldInt(l.text, "episode").value_or(0));
     }
-    const long long wHoldMs = wAtArm.value_or(ackStallW0Ms());
+    std::string wL2;
     for (std::size_t i = 0; i < held.size(); ++i)
     {
         const auto& [start, end] = held[i];
-        const auto due = std::max(end, quietAtEnd[i] + Ms(wHoldMs)) + Ms(5000);
-        if (i + 1 < held.size() && quietAtEnd[i] + Ms(wHoldMs) >= held[i + 1].first)
+        // The window of this resume: the w its L2 lines logged, else the hold's.
+        long long wResume = holdW[i];
+        const auto nextStart = i + 1 < held.size() ? held[i + 1].first : Clock::now();
+        for (const auto& l: l2)
+        {
+            if (l.when >= end && l.when < nextStart)
+            {
+                if (const auto w = lineFieldInt(l.text, "w"))
+                {
+                    wResume = *w * 100;
+                    break;
+                }
+            }
+        }
+        std::string wFires;
+        for (const auto& l: l2)
+        {
+            if (l.when >= end && l.when < nextStart)
+            {
+                const auto w = lineFieldInt(l.text, "w");
+                wFires += (wFires.empty() ? "" : "|") + (w ? std::to_string(*w * 100) : "-");
+            }
+        }
+        wL2 += (wL2.empty() ? "" : ",") + std::to_string(wResume) + ":" +
+               (wFires.empty() ? std::string("-") : wFires);
+        const auto due = std::max(end, quietAtEnd[i] + Ms(wResume)) + Ms(5000);
+        if (i + 1 < held.size() && quietAtEnd[i] + Ms(wResume) >= held[i + 1].first)
         {
             // A frame inside hold i put the fire after the next hold's start: judged there.
             ++deferredResumes;
@@ -6095,18 +6439,39 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     }
     std::string detail =
         "holds=" + std::to_string(held.size()) + " armToHoldMs=" + std::to_string(armToHoldMs) +
-        " wAtArmMs=" + (wAtArm ? std::to_string(*wAtArm) : std::string("-")) +
-        " freezeLines=" + std::to_string(freezes.size()) + " minGapDs=" + std::to_string(minGapDs) +
-        " L2=" + std::to_string(l2.size()) + " afterFreeze1=" + std::to_string(afterFreezeFires) +
-        " neutralFiresPerResume=[" + perResume + "] maxEpisode=" + std::to_string(maxEpisode) +
-        " " + serverFramesText(sc, "A", armAt);
+        " wHold1Ms=" + std::to_string(wHold1) + " freezeLines=" + std::to_string(freezes.size()) +
+        " minGapDs=" + std::to_string(minGapDs) + " L2=" + std::to_string(l2.size()) +
+        " afterFreeze1=" + std::to_string(afterFreezeFires) + " neutralFiresPerResume=[" +
+        perResume + "] maxEpisode=" + std::to_string(maxEpisode) + " " +
+        serverFramesText(sc, "A", armAt);
+    detail += " " + schedule + " wResumeMs=[" + wL2 +
+              "] deferredResumes=" + std::to_string(deferredResumes);
     if (!checkPoolsHolds)
     {
+        // Until the heal.
+        if (!frozenOrInvalid(Clock::now()))
+        {
+            return false;
+        }
+        // An episode-3 fire queues its L3 one manager pass later: wait for it (<= 2 s) so the
+        // signature is named.
+        long long l3WaitMs = -1;
+        if (maxEpisode >= 3 && urlhLines(sc, kL3Marker, a.urlh, sc.releasedAt()) == 0)
+        {
+            const auto w0 = Clock::now();
+            (void)sc.waitFor(
+                [&sc, &a]()
+                {
+                    return urlhLines(sc, kL3Marker, a.urlh, sc.releasedAt()) > 0;
+                },
+                2000);
+            l3WaitMs = msSince(w0);
+        }
         const std::size_t l3 = urlhLines(sc, kL3Marker, a.urlh, sc.releasedAt());
         const auto inv = sc.events().invalidationsOf(a.urlh);
         const auto l7 = l7Lines(sc, a.urlh, sc.releasedAt(), Clock::now());
         detail += " L3=" + std::to_string(l3) + " invalidations=" + std::to_string(inv.size()) +
-                  " L7=" + std::to_string(l7.size());
+                  " L7=" + std::to_string(l7.size()) + " l3WaitMs=" + std::to_string(l3WaitMs);
         if (l3 > 0)
         {
             sc.heal("A");
@@ -6139,6 +6504,23 @@ bool runManagerFreezeCell(StallScenario& sc, ScopedManagerHold& holds, const boo
     }
     // CheckPools holds: no fire pending when a hold started (see above), never healed; the
     // episodes run to the invalidation and the restart.
+    // Until the end of the holds (after the third resume A is invalidated and restarts elsewhere).
+    if (!frozenOrInvalid(held.back().second))
+    {
+        return false;
+    }
+    std::string l2NearEnd;
+    for (std::size_t i = 0; i < held.size(); ++i)
+    {
+        const auto end = held[i].second;
+        unsigned n = 0;
+        for (const auto& l: l2)
+        {
+            n += l.when >= end && l.when <= end + Ms(holdW[i]) ? 1u : 0u;
+        }
+        l2NearEnd += (l2NearEnd.empty() ? "" : ",") + std::to_string(n);
+    }
+    detail += " l2WithinWOfHoldEnd=[" + l2NearEnd + "]";
     unsigned firesIntoHold = 0;
     for (const auto& f: sc.firesOn("A"))
     {
@@ -6210,7 +6592,10 @@ ScenarioSpec freezeSpec(const std::string& cell)
     spec.cell = cell;
     spec.conns = 3;
     spec.roles = {restoredRole("A", SizeRole::Big, 96 * kMiB)};
-    spec.silences = {poolRateGated(capSilence("A", 0, /*healOnFire=*/false))};
+    // Frozen at the gate: no byte out (SendCap 0) and no frame in (RecvSwallow).
+    SilenceSpec freeze = capSilence("A", 0, /*healOnFire=*/false);
+    freeze.swallowRecv = true;
+    spec.silences = {poolRateGated(freeze)};
     spec.gateCapBps = kGateCapBps;
     spec.expect = {'-', '-', '-', 'G'};
     return spec;

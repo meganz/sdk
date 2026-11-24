@@ -738,6 +738,25 @@ public:
             it->second.end() - std::lower_bound(it->second.begin(), it->second.end(), since));
     }
 
+    // The credits of `fileno` in (from, to].
+    std::size_t creditCountIn(const std::uint32_t fileno,
+                              const Clock::time_point from,
+                              const Clock::time_point to) const
+    {
+        std::lock_guard<std::mutex> lk(mState->mutex);
+        const auto it = mState->credits.find(fileno);
+        if (it == mState->credits.end())
+        {
+            return 0;
+        }
+        return static_cast<std::size_t>(std::count_if(it->second.begin(),
+                                                      it->second.end(),
+                                                      [from, to](const Clock::time_point t)
+                                                      {
+                                                          return t > from && t <= to;
+                                                      }));
+    }
+
     // The first close of `conn` at or after `from`.
     std::optional<ConnClose> closeOf(const void* conn, const Clock::time_point from) const
     {
@@ -2825,6 +2844,9 @@ struct SilenceSpec
     // Seams (SendCap, SendBlock, RecvSwallow) with healOnFire only; relay silences heal at the
     // fire.
     HealAt healAt = HealAt::Fire;
+    // SendCap only: also arm RecvSwallow on the URL (same heal), so the target reads no frame
+    // after the arm either (no credit, no inbound stamp, no distress): frozen in both directions.
+    bool swallowRecv = false;
     // r67d, with healOnFire: a relay target arms the connections opened after the first fire with
     // relayAfterHeal (else it stops arming them).
     std::optional<::sdk_test::RelayArm> relayAfterHeal;
@@ -3265,6 +3287,14 @@ public:
                            s.param,
                            s.connLimit,
                            seamHealOnFire);
+                if (s.swallowRecv)
+                {
+                    armUrlSeam(url,
+                               ::mega::WsUrlSeamHook::Mode::RecvSwallow,
+                               0,
+                               s.connLimit,
+                               seamHealOnFire);
+                }
                 break;
             case Silence::SendBlock:
                 armUrlSeam(url, ::mega::WsUrlSeamHook::Mode::SendBlock, s.param, 0, seamHealOnFire);
@@ -3310,7 +3340,8 @@ public:
         printLine("[R6775_ARM] cell=" + mSpec.cell + " target=" + s.target + " urlh=" + f.urlh +
                   " kind=" + std::to_string(static_cast<int>(s.kind)) + " param=" +
                   std::to_string(s.param) + " healOnFire=" + (s.healOnFire ? "1" : "0") +
-                  " healAt=" + (s.healAt == HealAt::Close ? "close" : "fire") +
+                  " healAt=" + (!s.healOnFire ? "-" : (closeHeal ? "close" : "fire")) +
+                  (s.swallowRecv ? " swallowRecv=1" : "") +
                   (ledger.empty() ? std::string{} : " " + ledger));
     }
 
