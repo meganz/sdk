@@ -313,6 +313,11 @@ public:
     bool getWsUploadStatsForTesting(WsUploadStatsForTesting& out) const;
     bool isTrackedForTesting(const Transfer& t) const;
     std::uintptr_t getFilePoolIdForTesting(Transfer& t) const;
+    // Unit-test seams on the engine's own WsUploadFile for t; both take uploadMutex. The first
+    // applies a confirmed chunk's MAC update the way an ack does (false if t is not tracked), the
+    // second returns the file's send head (-1 if t is not tracked).
+    bool applyConfirmedChunkMacForTesting(Transfer& t, m_off_t pos, const chunkmac_map& macs);
+    m_off_t headPosForTesting(Transfer& t) const;
 
     // Release-safe per-iter throttle snapshot consumed by the bench framework
     // (`tests/integration/bench_framework/`). Atomically swaps the underlying

@@ -92,6 +92,31 @@ Env knobs:
 | `MEGA_NET_MAXUPLOAD_KBPS` | Upload cap in **kilobits/s** (iOS Network Link Conditioner units), scoped to the transfer | uncapped |
 | `MEGA_BENCH_TIMEOUT_S` | Wall-clock budget; on expiry the cancel token fires and the cell FAILs | `2400` |
 
+### Upload integrity oracle (`MEGA_BENCH_INTEGRITY*`)
+
+`SdkBenchmarkTest.SingleLargeUpload`, `QaExactSingleFile`, `LargePlusManySmall`,
+`ManySmallUploads` and `1kSmallUploads` can check every uploaded file with
+`integrity/headers/UploadIntegrityOracle.h` before the remote folder is deleted. The oracle is
+off by default: without these variables every cell behaves as before.
+
+| Env var | Meaning | Default |
+| --- | --- | --- |
+| `MEGA_BENCH_INTEGRITY` | `0`/`off`; `1`/`mac`: node-key checks (CTR IV and AES key not zero, both unique in the run) and the strict meta-MAC against the local file (no network); `2`/`download`: also downloads files with the SDK's MAC check and compares the hash | `off` |
+| `MEGA_BENCH_INTEGRITY_DL_CAP` | Most files downloaded per run at level 2 | `1` |
+| `MEGA_BENCH_INTEGRITY_MAX_FILES` | Most files MAC-checked per run; the rest are counted as sampled out, not failed | `0` (all) |
+| `MEGA_BENCH_LARGE_FILE_SIZE_MIB` | Large-file size of `SingleLargeUpload` and `LargePlusManySmall`, e.g. `160` (past the ~100 MiB macsmac fold) | 10 GiB |
+| `MEGA_BENCH_LPMS_SMALL_COUNT` | Small-file count of `LargePlusManySmall` | `500` |
+
+With the oracle on, the cell fails (`EXPECT_TRUE(oracle.runOk())`) on any per-file failure, on
+any download MAC-gap match ("Found mac gaps", event 800043) and on any upload-gate event (800042,
+counted once per event) during the run. Each file logs one
+`[INTEGRITY] cell=… file=f<i> … ok=0|1 reason=…` line, and the run one
+`[INTEGRITY_SUMMARY] … runOk=0|1` line. A file that never produced a node is counted as
+`missing`, not as an integrity failure. `ci_tier1_gate.sh` scrubs every `MEGA_BENCH_*` variable,
+so CI runs with the oracle off. A run with the oracle on is not a bench-proof measurement: its
+MAC-gap log watch filters every SDK log line during the measured window. Take throughput, RSS and
+CPU numbers from runs with the oracle off.
+
 ## Broader sweeps
 
 Use when investigating side effects beyond the immediate fix.

@@ -7,6 +7,7 @@
 #ifdef ENABLE_SYNC
 
 #include "integration_test_utils.h"
+#include "integrity/headers/MetaMacCheck.h"
 #include "mega/testhooks.h"
 #include "mega/utils.h"
 #include "megautils.h"
@@ -2076,10 +2077,28 @@ TEST_F(SdkTestSyncUploadsOperations, MacComputationObsolescenceOnTruncateToEmpty
     };
 
     LOG_debug << logPre << "1. Creating small and large test files";
+    ::mega::test::integrity::ScopedUploadTokenFoldWatch foldWatch(*megaApi[0]);
     ASSERT_NO_FATAL_FAILURE(createFileAndWaitForSync(smallFilePath, SMALL_FILE_SIZE, "Small file"));
     ASSERT_NO_FATAL_FAILURE(createFileAndWaitForSync(largeFilePath, LARGE_FILE_SIZE, "Large file"));
 
     ASSERT_NO_FATAL_FAILURE(waitForSyncToMatchCloudAndLocalExhaustive());
+
+    // SDK-6820: the large file is far over the ~98.5 MiB point where an upload folds its chunk
+    // MACs into a condensed prefix. Its sync upload built the node key from a folded map, and that
+    // key holds the file's meta-MAC (strict: no gap tolerated).
+    {
+        const auto backupNode = getBackupNode();
+        ASSERT_TRUE(backupNode) << logPre << "Cannot get backup node";
+        const std::unique_ptr<MegaNode> largeNode(
+            megaApi[0]->getChildNodeOfType(backupNode.get(),
+                                           path_u8string(largeFilePath.filename()).c_str(),
+                                           FILENODE));
+        ASSERT_TRUE(largeNode) << logPre << "Large file not found in the cloud";
+        EXPECT_TRUE(::mega::test::integrity::strictMetaMacMatches(largeNode.get(), largeFilePath));
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        EXPECT_TRUE(foldWatch.foldedKeyFor(static_cast<m_off_t>(LARGE_FILE_SIZE)));
+#endif
+    }
 
     auto stSmall = addSyncListenerTracker(smallFilePath.string());
     auto stLarge = addSyncListenerTracker(largeFilePath.string());

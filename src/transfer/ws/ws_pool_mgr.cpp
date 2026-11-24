@@ -739,11 +739,12 @@ void WsPoolMgr::checkPools(UploadEngine::Impl& impl)
     // resend nonzero for the file, or still has bytes/EOF to send). So over-firing is safe here in
     // a way the F11 burst-churn concern (which was about firing on LIVE state) never was.
     // Recovery re-queues EXACTLY the un-acked gap chunks (collectUnackedGapChunks) — "rewind to
-    // the lowest unconfirmed position and re-send", re-reading + re-encrypting so MAC state
-    // rebuilds correctly on the fresh in-flight entry; the server AlreadyOnServer-credits the
-    // missing bytes (no over-credit), the file reaches bytes-complete, and if the completion is
-    // still absent the PROVEN tail-completion watchdog above takes over (so the cell's
-    // recoveries>=1 is met naturally). Keyed on the SAME tail-completion window + override
+    // the lowest unconfirmed position and re-send", re-reading + re-encrypting. A chunk the server
+    // ingests is credited and the file reaches bytes-complete (if the completion is still absent
+    // the tail-completion watchdog above takes over). A chunk the server answers AlreadyOnServer
+    // (opcode 2) is NOT credited (ws_conn.cpp: cancel only), so a shortfall made of opcode-2
+    // chunks re-arms every window; its MAC re-ack is ignored by the merge if already folded.
+    // Keyed on the SAME tail-completion window + override
     // (sibling class; the repro cell self-configures it per HR58) and gated identically
     // (mAckStallWatchdog — already && mLossRecovery — AND mTailCompletionWatchdog) so watchdog-off
     // A/B arms stay byte-identical. Per-file clock survives pool retirement. Two-phase (scan, then

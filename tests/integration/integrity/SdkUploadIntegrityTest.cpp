@@ -19,6 +19,9 @@
  *   more than 101 entries, and random shapes.
  * - Background media upload: the app encrypts the file in portions; completing with a saved state
  *   that misses portions must be refused.
+ * - Re-acks below the folded MAC prefix (SDK-6820): a 160 MiB upload is resumed after its chunk
+ *   MACs were folded, and its re-sent chunks are acked again below the condensed entry. The SDK
+ *   thread must never stall and the node's meta-MAC must be the file's.
  * - Storage red mid-upload (S4's open case): the account goes red while the upload is early, half
  *   way and near its end, then recovers. The file must end with a full key. Disabled until a
  *   separate fix: today such an upload never ends (see the test).
@@ -33,6 +36,7 @@
 
 #include "api_request_hook.h"
 #include "integrity/headers/MetaMacCheck.h"
+#include "integrity/headers/UploadIntegrityOracle.h"
 #include "mega/scoped_helpers.h"
 #include "mega/testhooks.h"
 #include "mega/utils.h"
@@ -54,6 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -61,6 +66,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -543,6 +549,561 @@ TEST_F(SdkUploadIntegrityTest, ResumeWithPendingAcks)
     summary << "cell=ResumeWithPendingAcks size=" << kFieldFileSize << " swallowed=" << swallowed;
     expectFullMetaMac(*megaApi[0], node.get(), file.path(), file.hash(), watch, summary.str());
     removeNode(*megaApi[0], node.get());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Re-acks below the folded macsmac prefix (SDK-6820)
+// ---------------------------------------------------------------------------------------------
+
+namespace
+{
+
+// Watches the SDK thread. MegaApiImpl::loop runs MegaClient::exec under sdkMutex, and
+// getTransfers takes sdkMutex, so a probe call that does not return means the client thread is
+// stuck inside exec (the fold-loop spin holds sdkMutex forever). A stalled probe never returns and
+// the process cannot tear down, so a monitor thread, which never takes sdkMutex, exits the process
+// (code 86) once the probe call has been blocked for longer than the limit.
+class ClientThreadStallProbe
+{
+public:
+    ClientThreadStallProbe(MegaApi& api, const long long limitMs):
+        mApi(api),
+        mLimitMs(limitMs),
+        mThread(
+            [this]()
+            {
+                run();
+            }),
+        mMonitor(
+            [this]()
+            {
+                monitor();
+            })
+    {}
+
+    ~ClientThreadStallProbe()
+    {
+        mStop = true;
+        if (mMonitor.joinable())
+        {
+            mMonitor.join();
+        }
+        if (mThread.joinable())
+        {
+            mThread.join();
+        }
+    }
+
+    ClientThreadStallProbe(const ClientThreadStallProbe&) = delete;
+    ClientThreadStallProbe& operator=(const ClientThreadStallProbe&) = delete;
+
+    // Milliseconds the probe call in progress has been waiting; 0 when none is.
+    long long waitingMs() const
+    {
+        const long long since = mCallStartMs.load();
+        return since ? nowMs() - since : 0;
+    }
+
+    long long maxLatencyMs() const
+    {
+        return mMaxLatencyMs.load();
+    }
+
+    long long calls() const
+    {
+        return mCalls.load();
+    }
+
+private:
+    static long long nowMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    void run()
+    {
+        while (!mStop)
+        {
+            const long long start = nowMs();
+            mCallStartMs = start;
+            std::unique_ptr<MegaTransferList> list(mApi.getTransfers(MegaTransfer::TYPE_UPLOAD));
+            const long long latency = nowMs() - start;
+            mCallStartMs = 0;
+            ++mCalls;
+            long long current = mMaxLatencyMs.load();
+            while (latency > current && !mMaxLatencyMs.compare_exchange_weak(current, latency))
+            {}
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    }
+
+    // The SDK thread is stuck and no teardown can complete: report it and exit the process.
+    void monitor()
+    {
+        while (!mStop)
+        {
+            if (const auto waiting = waitingMs(); waiting > mLimitMs)
+            {
+                std::cout << "[FoldReack] CLIENT THREAD STALL: sdkMutex probe blocked for "
+                          << waiting << " ms (calls=" << calls() << ")" << std::endl;
+                std::_Exit(86);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+
+    MegaApi& mApi;
+    const long long mLimitMs;
+    std::atomic<bool> mStop{false};
+    std::atomic<long long> mCallStartMs{0};
+    std::atomic<long long> mMaxLatencyMs{0};
+    std::atomic<long long> mCalls{0};
+    std::thread mThread;
+    std::thread mMonitor;
+};
+
+// Records how the upload of one file ended, from the SDK thread. The test thread only reads
+// atomics, so it never waits on sdkMutex while the client thread may be stuck.
+class UploadFinishListener: public MegaTransferListener
+{
+public:
+    explicit UploadFinishListener(std::string name):
+        mName(std::move(name))
+    {}
+
+    void onTransferFinish(MegaApi*, MegaTransfer* transfer, MegaError* error) override
+    {
+        if (transfer->getType() != MegaTransfer::TYPE_UPLOAD || !transfer->getFileName() ||
+            mName != transfer->getFileName())
+        {
+            return;
+        }
+        mNodeHandle = transfer->getNodeHandle();
+        mError = error->getErrorCode();
+        mFinished = true;
+    }
+
+    bool finished() const
+    {
+        return mFinished;
+    }
+
+    int error() const
+    {
+        return mError;
+    }
+
+    MegaHandle nodeHandle() const
+    {
+        return mNodeHandle;
+    }
+
+private:
+    const std::string mName;
+    std::atomic<bool> mFinished{false};
+    std::atomic<int> mError{API_OK};
+    std::atomic<MegaHandle> mNodeHandle{INVALID_HANDLE};
+};
+
+constexpr int kWsEventChunkIngested = 1; // ws_conn.cpp WsApiServerEvent::ChunkIngested
+constexpr int kWsEventAlreadyOnServer = 2; // ws_conn.cpp WsApiServerEvent::AlreadyOnServer
+constexpr long long kStallLimitMs = 60000;
+
+// The AES key and CTR IV of an upload, laid out as in the node key (splitNodeKey).
+struct UploadKeyIv
+{
+    bool found = false;
+    std::string aesKey; // 16 bytes
+    std::string ctrIv; // 8 bytes
+};
+
+// Transfer::transferkey and Transfer::ctriv of the unfinished upload of `size` bytes, read on the
+// client thread. found == false if there is none or the client thread did not answer.
+UploadKeyIv liveUploadKeyIv(MegaApi& api, const long long size)
+{
+    UploadKeyIv out;
+    const bool ran = ::mega::test::wsupload::runOnClientThreadWithResult<UploadKeyIv>(
+        api,
+        out,
+        30,
+        [size](MegaClient* client, std::shared_ptr<std::promise<UploadKeyIv>> promise)
+        {
+            UploadKeyIv k;
+            if (client)
+            {
+                for (const auto& entry: client->multi_transfers[PUT])
+                {
+                    const Transfer* const t = entry.second;
+                    if (t && !t->finished && t->size == size)
+                    {
+                        k.found = true;
+                        k.aesKey.assign(reinterpret_cast<const char*>(t->transferkey.data()),
+                                        t->transferkey.size());
+                        const int64_t iv = t->ctriv;
+                        k.ctrIv.assign(reinterpret_cast<const char*>(&iv), sizeof(iv));
+                        break;
+                    }
+                }
+            }
+            promise->set_value(k);
+        });
+    if (!ran)
+    {
+        out.found = false;
+    }
+    return out;
+}
+
+// The chunk-MAC map of one upload token as it reached the SDK-6795 gate (onUploadTokenChunkMacs,
+// client thread), with the transfer that owns it.
+struct TokenMap
+{
+    size_t missing = 0; // chunks without a MAC: the gate refuses the token if > 0
+    bool folded = false; // the map holds a condensed (folded) prefix
+    bool owner = false; // the Transfer whose chunkmacs this is was found
+    std::uint32_t restarts = 0; // Transfer::uploadRestarts: from-zero retries of this object
+    bool restored = false; // Transfer::restoredFromCache
+    size_t ignoredBefore = 0; // below-fold re-acks the WS merge had ignored before this token
+};
+
+// Records every upload token that reaches the gate. The owning Transfer is looked up by the
+// address of its chunkmacs, on the client thread, where the hook runs.
+class TokenMapRecorder
+{
+public:
+    TokenMapRecorder(MegaClient* client, std::shared_ptr<std::atomic<size_t>> ignoredFolded):
+        mClient(client),
+        mIgnoredFolded(std::move(ignoredFolded))
+    {}
+
+    void record(const m_off_t fileSize, const chunkmac_map& macs)
+    {
+        TokenMap m;
+        m.missing = macs.coverage(fileSize).missing;
+        m.folded = macs.hasCondensedPrefix();
+        m.ignoredBefore = mIgnoredFolded->load();
+        for (const auto& entry: mClient->multi_transfers[PUT])
+        {
+            const Transfer* const t = entry.second;
+            if (t && &t->chunkmacs == &macs)
+            {
+                m.owner = true;
+                m.restarts = t->uploadRestarts;
+                m.restored = t->restoredFromCache;
+                break;
+            }
+        }
+        std::lock_guard<std::mutex> g(mMutex);
+        mTokens.push_back(m);
+    }
+
+    std::vector<TokenMap> tokens() const
+    {
+        std::lock_guard<std::mutex> g(mMutex);
+        return mTokens;
+    }
+
+private:
+    MegaClient* const mClient;
+    const std::shared_ptr<std::atomic<size_t>> mIgnoredFolded;
+    mutable std::mutex mMutex;
+    std::vector<TokenMap> mTokens;
+};
+
+} // namespace
+
+// A 160 MiB WS upload (fold engaged: > ~98.5 MiB contiguous) is quit at ~140 MiB and resumed.
+// Phase 1: the first two chunk acks are rewritten to AlreadyOnServer (opcode 2): MAC applied, no
+// byte credit, range not acked, and the fold then passes them. Phase 2 (resumed): the first chunk
+// ack is rewritten to opcode 2 as well, so the confirmed byte count stays one chunk short while
+// every chunk MAC is in the map, and the first completion frame is dropped. The
+// silent-byte-shortfall watchdog then re-queues the un-acked gaps; after a resume they include
+// the whole restored prefix [0, head), and the re-sent chunks are acked below the condensed
+// entry.
+//
+// Merged as plain entries, the first re-acks below the condensed entry spin the client thread
+// forever (or, for chunk 0, fold a wrong condensed MAC); a debug build aborts on the chunkmac_map
+// asserts. Gates: the SDK thread never stalls (sdkMutex probe), the file completes, the node's
+// meta-MAC equals the local file's (strict, plus download and hash), and the node key holds the
+// transfer key and CTR IV the upload had before the quit, both non-zero and different from those
+// of another upload.
+//
+// The cell also proves which chunk-MAC map built the node key. No chunk MAC is ever missing, so
+// the SDK-6795 gate has no reason to refuse the token: the map that reaches the gate is the
+// restored one plus the phase-2 merges, after the WS merge ignored at least one re-ack below the
+// condensed entry (onWsMergeIgnoredFoldedChunkMacs). The cell checks this at the gate
+// (onUploadTokenChunkMacs): every token's map is complete and folded, its transfer is the
+// restored one and was never restarted from byte 0 (Transfer::uploadRestarts == 0), and no
+// "Upload token with missing chunk MACs" event (800042) was logged. A run in which the gate
+// refused a token, so that the key came from a from-zero retry, fails and says so.
+TEST_F(SdkUploadIntegrityTest, ResumedLargeUploadReacksBelowFoldNeitherStallNorCorrupt)
+{
+    INTEGRITY_TEST_PROLOGUE("ResumedLargeUploadReacksBelowFoldNeitherStallNorCorrupt");
+    ScopedMacGapLogWatch watch;
+    constexpr size_t kSize = 160 * 1024 * 1024;
+    constexpr long long kQuitAt = 140LL * 1024 * 1024;
+    LocalUploadFile file("integrity_foldreack_", kSize);
+    MegaApi& api = *megaApi[0];
+
+    auto cleanupTransfers = makeScopedDestructor(
+        [this]()
+        {
+            (void)synchronousCancelTransfers(0, MegaTransfer::TYPE_UPLOAD);
+        });
+    const auto resetHooks = []()
+    {
+        globalMegaTestHooks.wsUploadServerEventHook.reset();
+        std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsUploadTailCompletionTimeoutDs = nullptr;
+        globalMegaTestHooks.onWsUploadAckStallTimeoutDs = nullptr;
+        globalMegaTestHooks.onWsChunkSent = nullptr;
+        globalMegaTestHooks.onWsUploadDropCompletion = nullptr;
+        globalMegaTestHooks.onWsSilentByteShortfallRecovery = nullptr;
+        globalMegaTestHooks.onWsTailCompletionRecovery = nullptr;
+        globalMegaTestHooks.onWsMergeIgnoredFoldedChunkMacs = nullptr;
+        globalMegaTestHooks.onUploadTokenChunkMacs = nullptr;
+    };
+    auto clearHooks = makeScopedDestructor(resetHooks);
+
+    // ---- Phase 1: fresh upload up to kQuitAt; two early acks become opcode 2. ----
+    auto sentEnd = std::make_shared<std::atomic<long long>>(0);
+    {
+        std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsUploadTailCompletionTimeoutDs = [](dstime& window)
+        {
+            window = 6000; // 600 s: no tail/shortfall watchdog before the quit
+        };
+        globalMegaTestHooks.onWsUploadAckStallTimeoutDs = [](dstime& window)
+        {
+            window = 6000;
+        };
+        globalMegaTestHooks.onWsChunkSent =
+            [sentEnd](const std::string&, std::uint32_t, m_off_t pos, int len, const std::string&)
+        {
+            const long long end = static_cast<long long>(pos) + len;
+            long long current = sentEnd->load();
+            while (end > current && !sentEnd->compare_exchange_weak(current, end))
+            {}
+        };
+    }
+    globalMegaTestHooks.wsUploadServerEventHook.configure(WsUploadServerEventAction::Modify,
+                                                          kWsEventChunkIngested,
+                                                          kWsEventAlreadyOnServer,
+                                                          std::nullopt,
+                                                          std::nullopt,
+                                                          2);
+
+    std::unique_ptr<MegaNode> rootnode{api.getRootNode()};
+    ASSERT_TRUE(rootnode);
+    TransferTracker ut(&api);
+    auto uploadOptions = integrityUploadOptions();
+    // Phase 1 is capped at 2 MB/s so that ~10 s of upload remain after kQuitAt: unthrottled on a
+    // fast link, the last 20 MiB go out during the 3 s merge wait below and the upload completes
+    // before the quit. The cap is lifted once the quit is confirmed.
+    api.setMaxUploadSpeed(2 * 1024 * 1024);
+    auto unthrottle = makeScopedDestructor(
+        [&api]()
+        {
+            api.setMaxUploadSpeed(-1);
+        });
+    api.startUpload(file.name(), rootnode.get(), nullptr, &uploadOptions, &ut);
+    // The transfer key and CTR IV are set before the first chunk is encrypted and never change:
+    // read them as soon as a chunk is sent, well before the quit window.
+    ASSERT_TRUE(WaitFor(
+        [&sentEnd, &ut]()
+        {
+            return sentEnd->load() > 0 || ut.finished;
+        },
+        300000))
+        << "phase 1 sent no chunk";
+    const UploadKeyIv beforeQuit = liveUploadKeyIv(api, static_cast<long long>(kSize));
+    ASSERT_TRUE(beforeQuit.found) << "no live upload to read the transfer key and CTR IV from";
+    ASSERT_TRUE(WaitFor(
+        [&sentEnd, &ut]()
+        {
+            return sentEnd->load() >= kQuitAt || ut.finished;
+        },
+        900000))
+        << "phase 1 did not put " << kQuitAt << " bytes on the wire";
+    WaitMillisec(3000); // let the acks of the sent chunks merge (and the fold run)
+    const int phase1Opcode2 = globalMegaTestHooks.wsUploadServerEventHook.getHitCount();
+    ASSERT_FALSE(ut.finished) << "upload finished before the quit: repro did not engage";
+    ASSERT_EQ(phase1Opcode2, 2) << "phase 1 opcode-2 rewrite did not engage";
+    globalMegaTestHooks.wsUploadServerEventHook.reset();
+
+    std::unique_ptr<char[]> session(dumpSession());
+    ASSERT_NO_FATAL_FAILURE(locallogout());
+    const int interrupted = ut.waitForResult();
+    ASSERT_TRUE(interrupted == API_EACCESS || interrupted == API_EINCOMPLETE)
+        << "Upload interrupted with unexpected code: " << interrupted;
+    api.setMaxUploadSpeed(-1); // phase 2 runs unthrottled
+
+    // ---- Phase 2: resume; opcode 2 on the first ack, drop the first completion. ----
+    auto wedgeOpcode2 = std::make_shared<std::atomic<int>>(-1);
+    auto dropped = std::make_shared<std::atomic<int>>(0);
+    auto shortfallRecoveries = std::make_shared<std::atomic<int>>(0);
+    auto tailRecoveries = std::make_shared<std::atomic<int>>(0);
+    auto ignoredFolded = std::make_shared<std::atomic<size_t>>(0);
+    MegaApiImpl* const impl = MegaApiImpl::ImplOf(&api);
+    ASSERT_TRUE(impl && impl->getClientForTesting());
+    auto tokenMaps = std::make_shared<TokenMapRecorder>(impl->getClientForTesting(), ignoredFolded);
+    {
+        std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsMergeIgnoredFoldedChunkMacs = [ignoredFolded](size_t ignored)
+        {
+            *ignoredFolded += ignored;
+        };
+        globalMegaTestHooks.onUploadTokenChunkMacs =
+            [tokenMaps](m_off_t fileSize, chunkmac_map& macs)
+        {
+            tokenMaps->record(fileSize, macs);
+        };
+        globalMegaTestHooks.onWsUploadTailCompletionTimeoutDs = [](dstime& window)
+        {
+            window = 50; // 5 s: the shortfall watchdog shares this window
+        };
+        globalMegaTestHooks.onWsUploadAckStallTimeoutDs = nullptr;
+        globalMegaTestHooks.onWsUploadDropCompletion = [dropped](std::uint32_t)
+        {
+            int expected = 0;
+            return dropped->compare_exchange_strong(expected, 1);
+        };
+        globalMegaTestHooks.onWsSilentByteShortfallRecovery =
+            [shortfallRecoveries, wedgeOpcode2](std::uint32_t, ::mega::ws::WsPool*)
+        {
+            // The re-queue just ran: record whether the phase-2 rewrite made the shortfall.
+            if (shortfallRecoveries->fetch_add(1) == 0)
+            {
+                *wedgeOpcode2 = globalMegaTestHooks.wsUploadServerEventHook.getHitCount();
+            }
+        };
+        globalMegaTestHooks.onWsTailCompletionRecovery =
+            [tailRecoveries](std::uint32_t, ::mega::ws::WsPool*)
+        {
+            tailRecoveries->fetch_add(1);
+        };
+    }
+    // The first phase-2 chunk ack: MAC applied, no byte credit. Unlike an orphaned ack, it leaves
+    // no chunk MAC missing, so the gate never refuses the token (see the comment above the test).
+    globalMegaTestHooks.wsUploadServerEventHook.configure(WsUploadServerEventAction::Modify,
+                                                          kWsEventChunkIngested,
+                                                          kWsEventAlreadyOnServer,
+                                                          std::nullopt,
+                                                          std::nullopt,
+                                                          1);
+
+    UploadFinishListener finish(file.name());
+    api.addTransferListener(&finish);
+    auto removeListener = makeScopedDestructor(
+        [&api, &finish]()
+        {
+            api.removeTransferListener(&finish);
+        });
+    ClientThreadStallProbe probe(api, kStallLimitMs);
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get()));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+
+    // Wait for the resumed upload to finish without taking sdkMutex here: if the client thread
+    // stalls, the probe's monitor ends the process.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(900);
+    while (!finish.finished() && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    std::unique_ptr<MegaNode> node;
+    if (finish.finished() && finish.error() == API_OK)
+    {
+        node.reset(api.getNodeByHandle(finish.nodeHandle()));
+    }
+
+    // Which map reached the gate: FILTERED (every token complete, folded, on the restored transfer
+    // never restarted, after an ignored below-fold re-ack) or GATE_RETRY (a token refused).
+    const auto tokens = tokenMaps->tokens();
+    const size_t gateEvents = MacGapLogWatch::instance().uploadGateEvents();
+    const bool tokenRefused = std::any_of(tokens.begin(),
+                                          tokens.end(),
+                                          [](const TokenMap& m)
+                                          {
+                                              return m.missing > 0;
+                                          });
+    const bool filteredMap = !tokens.empty() && !tokenRefused && gateEvents == 0 &&
+                             std::all_of(tokens.begin(),
+                                         tokens.end(),
+                                         [](const TokenMap& m)
+                                         {
+                                             return m.folded && m.owner && m.restored &&
+                                                    m.restarts == 0 && m.ignoredBefore > 0;
+                                         });
+    std::string mapPath = "UNPROVEN";
+    if (filteredMap)
+    {
+        mapPath = "FILTERED";
+    }
+    else if (tokenRefused || gateEvents)
+    {
+        mapPath = "GATE_RETRY";
+    }
+    std::ostringstream tokenText;
+    for (const auto& m: tokens)
+    {
+        tokenText << " [missing=" << m.missing << " folded=" << m.folded << " owner=" << m.owner
+                  << " restored=" << m.restored << " restarts=" << m.restarts
+                  << " ignoredBefore=" << m.ignoredBefore << "]";
+    }
+
+    const NodeKeyParts nodeKey = splitNodeKey(node ? node->getNodeKey() : nullptr);
+    std::ostringstream summary;
+    summary << "cell=FoldReack size=" << kSize << " quitAt=" << kQuitAt
+            << " phase1Opcode2=" << phase1Opcode2 << " wedgeOpcode2=" << wedgeOpcode2->load()
+            << " droppedCompletion=" << dropped->load()
+            << " shortfallRecoveries=" << shortfallRecoveries->load()
+            << " tailRecoveries=" << tailRecoveries->load()
+            << " ignoredFoldedReacks=" << ignoredFolded->load() << " tokens=" << tokens.size()
+            << " gateEvents=" << gateEvents << " mapPath=" << mapPath
+            << " keyKept=" << (nodeKey.valid && nodeKey.aesKey == beforeQuit.aesKey)
+            << " ivKept=" << (nodeKey.valid && nodeKey.ctrIv == beforeQuit.ctrIv)
+            << " probeCalls=" << probe.calls() << " probeMaxLatencyMs=" << probe.maxLatencyMs();
+    std::cout << "[FoldReack] " << summary.str() << " tokenMaps:" << tokenText.str() << std::endl;
+    LOG_warn << "[FoldReack] " << summary.str() << " tokenMaps:" << tokenText.str();
+
+    ASSERT_TRUE(finish.finished()) << "the resumed upload did not finish";
+    ASSERT_EQ(finish.error(), API_OK) << "the resumed upload failed";
+    ASSERT_TRUE(node) << "no node for the finished upload";
+    ASSERT_EQ(node->getSize(), static_cast<long long>(kSize));
+    EXPECT_EQ(wedgeOpcode2->load(), 1) << "the phase-2 opcode-2 rewrite did not engage";
+    EXPECT_EQ(dropped->load(), 1) << "the completion drop did not engage";
+    EXPECT_GE(shortfallRecoveries->load(), 1)
+        << "the silent-byte-shortfall re-queue never fired: the below-fold re-send did not engage";
+    EXPECT_GE(ignoredFolded->load(), 1u)
+        << "no re-ack at or below the condensed entry reached the WS merge";
+    EXPECT_FALSE(tokenRefused || gateEvents)
+        << "GATE_RETRY: the SDK-6795 gate refused a token (" << gateEvents
+        << " events), so the node key came from a from-zero retry, not from the filtered map:"
+        << tokenText.str();
+    EXPECT_TRUE(filteredMap) << "the node key was not shown to come from the filtered map ("
+                             << mapPath << "):" << tokenText.str();
+
+    // The node key is the transfer key and CTR IV the upload had before the quit, both non-zero.
+    ASSERT_TRUE(nodeKey.valid) << "the node has no file key";
+    EXPECT_FALSE(allZero(nodeKey.aesKey)) << "zero AES key";
+    EXPECT_FALSE(allZero(nodeKey.ctrIv)) << "zero CTR IV";
+    EXPECT_EQ(nodeKey.aesKey, beforeQuit.aesKey) << "the AES key changed across the resume";
+    EXPECT_EQ(nodeKey.ctrIv, beforeQuit.ctrIv) << "the CTR IV changed across the resume";
+    expectFullMetaMac(api, node.get(), file.path(), file.hash(), watch, summary.str());
+
+    // Unique: another upload gets another key and IV. It runs without this cell's hooks.
+    resetHooks();
+    LocalUploadFile other("integrity_foldreack_other_", 1024 * 1024);
+    std::unique_ptr<MegaNode> otherNode = uploadToRoot(api, other);
+    ASSERT_TRUE(otherNode);
+    const NodeKeyParts otherKey = splitNodeKey(otherNode->getNodeKey());
+    ASSERT_TRUE(otherKey.valid) << "the other node has no file key";
+    EXPECT_NE(otherKey.aesKey, nodeKey.aesKey) << "two uploads share an AES key";
+    EXPECT_NE(otherKey.ctrIv, nodeKey.ctrIv) << "two uploads share a CTR IV";
+    removeNode(api, otherNode.get());
+    removeNode(api, node.get());
 }
 #endif // MEGA_USE_WSUPLOAD
 

@@ -275,7 +275,11 @@ bool Transfer::serialize(string *d) const
     // version. Originally, 0.
     // Version 1 adds expansion flags, which then work in the usual way
     // Version 2 adds extra optional fields for WS resume states
-    cw.serializeu8(2);
+    // Version 3 has the same fields as version 2. It is written only by builds that never merge WS
+    // re-acks at or below the folded chunk-MAC prefix (SDK-6820), so unserialize can tell their
+    // folded MACs from those of older builds. Older builds read version 3 as version 2. The next
+    // format change must use version 4 and keep reading version 3.
+    cw.serializeu8(3);
 
     // 8 expansion flags, in the normal manner. 
     // First flag is for whether downloadFileHandle is present.
@@ -429,6 +433,24 @@ Transfer *Transfer::unserialize(MegaClient *client, string *d, transfer_multimap
     {
         LOG_debug << "Unserializing paused transfer";
         t->state = TRANSFERSTATE_PAUSED;
+    }
+
+    // A PUT cached by a build older than record version 3 may hold a folded chunk-MAC prefix with
+    // a wrong condensed MAC (SDK-6820) that no later check can see. Restart it from byte 0 as WS
+    // resume expiry does, keeping the transfer key and CTR IV: the re-sent ciphertext is the same.
+    // The fileno stays, so the cache load still reserves it (SDK-6600); without a session URL the
+    // WS engine uploads from byte 0 on a fresh URL. Transfer::failed also drops the fileno, because
+    // a pool of the running engine could take the file again under it; here the process restarted,
+    // so no pool survives, a fresh URL is a fresh server slot, and the completeness gate covers
+    // the rest.
+    if (type == PUT && version < 3 && t->chunkmacs.hasCondensedPrefix())
+    {
+        LOG_warn << "Cached upload restarts from byte 0: folded chunk MACs from an older version";
+        t->chunkmacs.clear();
+        t->ultoken.reset();
+        t->tempurls.clear();
+        t->discardedTempUrlsSize = 0;
+        t->ws_session_url.clear();
     }
 
     m_off_t pCompleted{0};

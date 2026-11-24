@@ -504,8 +504,15 @@ bool chunkmac_map::unserialize(const char*& ptr, const char* end)
 
         if (mMacMap[pos].isMacsmacSoFar())
         {
+            if (i != 0)
+            {
+                // Entries below the condensed entry are already folded into it: a cache written
+                // after a below-fold merge. Drop them so the condensed entry is first again.
+                LOG_warn << "chunkmac_map::unserialize: dropping " << i
+                         << " entries below the condensed prefix at " << pos;
+                mMacMap.erase(mMacMap.begin(), mMacMap.find(pos));
+            }
             macsmacSoFarPos = pos;
-            assert(i == 0);
         }
         else
         {
@@ -686,20 +693,44 @@ void chunkmac_map::swap(chunkmac_map& other)
     mMacMap.swap(other.mMacMap);
     std::swap(macsmacSoFarPos, other.macsmacSoFarPos);
     std::swap(progresscontiguous, other.progresscontiguous);
+    std::swap(mFoldBlockedAt, other.mFoldBlockedAt);
     DEBUG_TEST_HOOK_ON_PROGRESS_CONTIGUOUS_UPDATE(progresscontiguous);
+}
+
+size_t chunkmac_map::mergeFinishedUploadChunks(chunkmac_map& macs, UploadMerge mode)
+{
+    size_t ignored = 0;
+    for (auto& m: macs.mMacMap)
+    {
+        // `<=`: the condensed entry's key is macsmacSoFarPos itself, and overwriting it with a
+        // single chunk MAC would drop the whole folded prefix from the meta-MAC.
+        if (mode == UploadMerge::Ws && m.first <= macsmacSoFarPos)
+        {
+            ++ignored;
+            continue;
+        }
+        assert(mode != UploadMerge::Http || m.first > macsmacSoFarPos);
+        assert(mode != UploadMerge::Http || mMacMap.find(m.first) == mMacMap.end() ||
+               !mMacMap[m.first].isMacsmacSoFar());
+
+        m.second.finished = true;
+        mMacMap[m.first] = m.second;
+        if (mode != UploadMerge::Testing)
+        {
+            LOG_verbose << "Upload chunk completed: " << m.first;
+        }
+    }
+    return ignored;
+}
+
+size_t chunkmac_map::finishedWsUploadChunks(chunkmac_map& macs)
+{
+    return mergeFinishedUploadChunks(macs, UploadMerge::Ws);
 }
 
 void chunkmac_map::finishedUploadChunks(chunkmac_map& macs)
 {
-    for (auto& m : macs.mMacMap)
-    {
-        assert(m.first > macsmacSoFarPos);
-        assert(mMacMap.find(m.first) == mMacMap.end() || !mMacMap[m.first].isMacsmacSoFar());
-
-        m.second.finished = true;
-        mMacMap[m.first] = m.second;
-        LOG_verbose << "Upload chunk completed: " << m.first;
-    }
+    mergeFinishedUploadChunks(macs, UploadMerge::Http);
 }
 
 bool chunkmac_map::finishedAt(m_off_t pos)
@@ -813,16 +844,56 @@ m_off_t chunkmac_map::updateContiguousProgress(m_off_t fileSize)
 
 void chunkmac_map::updateMacsmacProgress(SymmCipher *cipher)
 {
+    // Once folding started, every other entry must sit above the condensed entry. Repair a map
+    // where that no longer holds, whatever the loop guard below says (a below-fold entry does not
+    // always arm it). Legacy uploads and downloads never hold such entries, and the WS merge
+    // ignores their keys.
+    size_t healed = 0;
+    while (macsmacSoFarPos >= 0 && !mMacMap.empty() && !mMacMap.begin()->second.isMacsmacSoFar())
+    {
+        const auto first = mMacMap.begin();
+        if (first->first < macsmacSoFarPos)
+        {
+            // Its MAC is already part of the condensed MAC: drop the entry.
+            mMacMap.erase(first);
+            ++healed;
+            continue;
+        }
+        // The condensed entry itself was overwritten by a chunk MAC (key == macsmacSoFarPos), or
+        // is gone: the folded prefix is lost. Report it as missing, so coverage() refuses the
+        // node key, instead of building a meta-MAC without it.
+        LOG_err << "Macsmac condensed prefix lost at " << macsmacSoFarPos << " (first entry "
+                << first->first << "); prefix reported as missing";
+        macsmacSoFarPos = -1;
+    }
+    if (healed)
+    {
+        LOG_warn << "Macsmac calculation dropped " << healed
+                 << " entries already folded into the condensed prefix";
+    }
+
     bool updated = false;
     while (macsmacSoFarPos + 1024 * 1024 * 5 < progresscontiguous  // never go past contiguous-from-start section
            && size() > 32 * 3 + 5)   // leave enough room for the mac-with-late-gaps corrective calculation to occur
     {
-        if (mMacMap.begin()->second.isMacsmacSoFar())
+        const auto first = mMacMap.begin();
+        if (first->second.isMacsmacSoFar())
         {
-            auto it = mMacMap.begin();
+            auto it = first;
             auto& calcSoFar = it->second;
             auto& next = (++it)->second;
 
+            // Only fold the chunk that directly follows the condensed prefix.
+            if (it->first != ChunkedHash::chunkceil(first->first) || !next.finished)
+            {
+                if (mFoldBlockedAt != first->first)
+                {
+                    mFoldBlockedAt = first->first;
+                    LOG_err << "Macsmac calculation cannot advance past " << first->first
+                            << ": next entry " << it->first << " finished " << next.finished;
+                }
+                break;
+            }
             assert(it->first == ChunkedHash::chunkfloor(it->first));
             SymmCipher::xorblock(next.mac, calcSoFar.mac);
             cipher->ecb_encrypt(calcSoFar.mac);
@@ -833,18 +904,30 @@ void chunkmac_map::updateMacsmacProgress(SymmCipher *cipher)
             assert(next.isMacsmacSoFar());
             mMacMap.erase(mMacMap.begin());
         }
-        else if (mMacMap.begin()->first == 0 && finishedAt(0))
+        else if (macsmacSoFarPos < 0 && first->first == 0 && first->second.finished)
         {
-            auto& first = mMacMap.begin()->second;
+            auto& chunk0 = first->second;
 
             byte mac[SymmCipher::BLOCKSIZE] = { 0 };
-            SymmCipher::xorblock(first.mac, mac);
+            SymmCipher::xorblock(chunk0.mac, mac);
             cipher->ecb_encrypt(mac);
-            memcpy(first.mac, mac, sizeof(mac));
+            memcpy(chunk0.mac, mac, sizeof(mac));
 
-            first.offset = unsigned(-1);
-            assert(first.isMacsmacSoFar());
+            chunk0.offset = unsigned(-1);
+            assert(chunk0.isMacsmacSoFar());
             macsmacSoFarPos = 0;
+        }
+        else
+        {
+            // Neither the condensed entry nor a finished chunk 0 first: nothing can be folded.
+            // Without this break the loop would never end.
+            if (mFoldBlockedAt != first->first)
+            {
+                mFoldBlockedAt = first->first;
+                LOG_err << "Macsmac calculation cannot advance: first entry " << first->first
+                        << " folded to " << macsmacSoFarPos;
+            }
+            break;
         }
         updated = true;
     }
@@ -917,6 +1000,11 @@ void chunkmac_map::copyEntryTo(m_off_t pos, chunkmac_map& other)
 bool chunkmac_map::dropChunkMacForTesting(m_off_t pos)
 {
     return pos > macsmacSoFarPos && mMacMap.erase(pos) > 0;
+}
+
+void chunkmac_map::finishedUploadChunksForTesting(chunkmac_map& macs)
+{
+    mergeFinishedUploadChunks(macs, UploadMerge::Testing);
 }
 
 void chunkmac_map::debugLogOuputMacs()
