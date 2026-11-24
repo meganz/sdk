@@ -295,6 +295,9 @@ struct StagedFile
     bool keyZero1 = false;
     bool ivZero1 = false;
     m_off_t progressAtQuit = -1;
+    // PRE: the restored transfer's progress when waitValid() matched it (its size if it completed
+    // first). progressAtQuit is recorded earlier (recordQuitPoint, fill) and can be lower.
+    m_off_t preRestored = -1;
     int tag = 0; // tag in the restored session
     std::uint32_t fileno = 0; // fileno in the restored session (E1)
 };
@@ -849,12 +852,14 @@ public:
                 {
                     f.tag = it->second.tag;
                     f.fileno = it->second.wsFileno;
+                    f.preRestored = it->second.progressCompleted;
                     ++matched;
                 }
                 else if (mFinish && mFinish->completedOk(f.name))
                 {
                     // Completed before this poll: it was restored (its tag is in the finish).
                     f.tag = mFinish->finish(f.name)->tag;
+                    f.preRestored = static_cast<m_off_t>(f.spec.size);
                     ++matched;
                 }
             }
@@ -862,6 +867,16 @@ public:
             {
                 printLine("[R6775_STAGE] cell=" + mCell +
                           " VALID tMs=" + std::to_string(msSince(t0)));
+                // PRE (the confirmed bytes the restored session starts from) per file, for the
+                // margin report, with the quit-point record of the staging session. Staging leaves
+                // PRE to the staging duration unless the cell fills it (Role::pre).
+                for (std::size_t i = 0; i < mFiles.size(); ++i)
+                {
+                    printLine("[R6775_PRE] cell=" + mCell + " i=" + std::to_string(i) + " urlh=" +
+                              mFiles[i].urlh + " preB=" + std::to_string(mFiles[i].preRestored) +
+                              " quitRecordB=" + std::to_string(mFiles[i].progressAtQuit) +
+                              " sizeB=" + std::to_string(mFiles[i].spec.size));
+                }
                 return true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));

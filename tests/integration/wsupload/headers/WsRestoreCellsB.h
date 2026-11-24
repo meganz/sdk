@@ -3082,6 +3082,7 @@ public:
                     onSample(smp);
                 });
             ASSERT_TRUE(mStage->waitValid());
+            printStaticBudgets();
             std::lock_guard<std::mutex> g(mFilesMutex);
             for (auto& f: mFiles)
             {
@@ -3873,6 +3874,33 @@ private:
                      ".bin";
             f.path = fs::absolute(u8path_compat(f.name));
             sdk_test::createRandomFile(f.path, f.size);
+        }
+    }
+
+    // The static runway budget of each gated SendCap target once restored, from its PRE (the
+    // restored progress, RestoreDriver::waitValid): what its gate and its silence may spend
+    // (budgetB = size - PRE - needB; needB as runwayLedger). Printed for the margin report.
+    void printStaticBudgets()
+    {
+        for (const auto& s: mSpec.silences)
+        {
+            if (s.at != ArmAt::PoolRate || s.kind != Silence::SendCap)
+            {
+                continue;
+            }
+            const RoleFile f = file(s.target);
+            long long pre = -1;
+            for (const auto& sf: mStage->files())
+            {
+                pre = sf.name == f.name ? static_cast<long long>(sf.preRestored) : pre;
+            }
+            const long long conns = std::max(mSpec.conns, 1);
+            const long long needB =
+                s.param == 0 ? 1 : conns * (static_cast<long long>(s.param) + 2 * kWsFrameMaxBytes);
+            printLine("[R6775_BUDGET] cell=" + mSpec.cell + " target=" + s.target +
+                      " sizeB=" + std::to_string(f.size) + " preB=" + std::to_string(pre) +
+                      " needB=" + std::to_string(needB) +
+                      " budgetB=" + std::to_string(static_cast<long long>(f.size) - pre - needB));
         }
     }
 
