@@ -2882,6 +2882,53 @@ struct RoleFile
     std::string keyFp1; // session-1 pick (restored)
 };
 
+// The runway ledger of a gated SendCap arm (M2b): the bytes the target has not yet handed to curl
+// (runwayB = size - confirmed - in flight on its URL's pools) against what the silence lets
+// through (needB = C x (param + 2 frames): the cap is checked once before curl_ws_send, which then
+// writes the current frame and may go on to the other buffer's frame in the same call; 1 for
+// param = 0, a hard cut). A frame is one chunk, at most 1 MiB. gateToArmMs: from the gate met to
+// the arm (0 when both happen in the same pass of the arming thread; -1: unknown). Printed only (no
+// INVALID): needB counts two frames of overshoot per connection, which SPinForever_Seam_C8
+// (8 x 6 MiB of 64 MiB) can miss on a slow gate or a large session-1 PRE while it still fires;
+// to be gated once the CI margins per OS are known.
+struct RunwayLedger
+{
+    long long runwayB = 0;
+    long long needB = 0;
+    long long gateToArmMs = -1;
+
+    std::string text() const
+    {
+        return "runwayB=" + std::to_string(runwayB) + " needB=" + std::to_string(needB) +
+               " runwayMarginB=" + std::to_string(runwayB - needB) +
+               " gateToArmMs=" + std::to_string(gateToArmMs);
+    }
+};
+
+inline constexpr long long kWsFrameMaxBytes = kMiB;
+
+inline RunwayLedger runwayLedger(const Snapshot& s,
+                                 const RoleFile& f,
+                                 const Snapshot::File& e,
+                                 const std::uint64_t param,
+                                 const unsigned conns,
+                                 const long long gateToArmMs)
+{
+    std::uint64_t inFlight = 0;
+    for (const auto& p: s.pools)
+    {
+        inFlight += p.urlh == f.urlh ? p.boutBytes : 0;
+    }
+    RunwayLedger r;
+    r.runwayB = static_cast<long long>(f.size) - static_cast<long long>(e.confirmed) -
+                static_cast<long long>(inFlight);
+    r.needB = param == 0 ? 1 :
+                           static_cast<long long>(conns) *
+                               (static_cast<long long>(param) + 2 * kWsFrameMaxBytes);
+    r.gateToArmMs = gateToArmMs;
+    return r;
+}
+
 class StallScenario
 {
 public:
@@ -3202,7 +3249,8 @@ public:
         return pred();
     }
 
-    void arm(const SilenceSpec& s)
+    // `ledger`: the runway ledger of a gated SendCap arm (runwayLedger), printed on the arm line.
+    void arm(const SilenceSpec& s, const std::string& ledger = {})
     {
         const RoleFile f = file(s.target);
         const std::string url = f.url;
@@ -3262,7 +3310,8 @@ public:
         printLine("[R6775_ARM] cell=" + mSpec.cell + " target=" + s.target + " urlh=" + f.urlh +
                   " kind=" + std::to_string(static_cast<int>(s.kind)) + " param=" +
                   std::to_string(s.param) + " healOnFire=" + (s.healOnFire ? "1" : "0") +
-                  " healAt=" + (s.healAt == HealAt::Close ? "close" : "fire"));
+                  " healAt=" + (s.healAt == HealAt::Close ? "close" : "fire") +
+                  (ledger.empty() ? std::string{} : " " + ledger));
     }
 
     void heal(const std::string& id)
@@ -3968,6 +4017,7 @@ private:
         std::map<std::string, m_off_t> baseline;
         std::map<std::string, std::string> gateState; // the latest pool-rate gate values per target
         std::set<std::string> gateMet; // pool-rate gates met (an allConnsInFlight arm may wait on)
+        std::map<std::string, Clock::time_point> gateMetAt;
         std::map<std::string, Clock::time_point> inFlightWaitFrom; // allConnsInFlight waits
         std::map<std::string, std::string> inFlightState; // their latest "k/C"
         while (!mArmStop)
@@ -4098,6 +4148,7 @@ private:
                                                       gateState[p.target]));
                     if (fire && gateMet.insert(p.target).second)
                     {
+                        gateMetAt[p.target] = Clock::now();
                         printLine("[R6775_GATE] cell=" + mSpec.cell + " target=" + p.target +
                                   " met sinceReleaseMs=" + std::to_string(msSince(*gateFrom)) +
                                   " " + gateState[p.target]);
@@ -4134,7 +4185,20 @@ private:
                         std::lock_guard<std::mutex> g(mValidityMutex);
                         mSamePool.insert(p.target);
                     }
-                    arm(p);
+                    std::string ledger;
+                    if (p.at == ArmAt::PoolRate && p.kind == Silence::SendCap)
+                    {
+                        const auto it = gateMetAt.find(p.target);
+                        const RunwayLedger r =
+                            runwayLedger(s,
+                                         f,
+                                         *e,
+                                         p.param,
+                                         static_cast<unsigned>(std::max(mSpec.conns, 1)),
+                                         it == gateMetAt.end() ? -1 : msSince(it->second));
+                        ledger = r.text();
+                    }
+                    arm(p, ledger);
                     done.push_back(p.target);
                 }
             }

@@ -1002,10 +1002,11 @@ std::size_t siblingBytes()
 }
 
 constexpr std::uint64_t kCap4M = 4 * kMiB;
-// Below the first chunk: the target never gets a credit (silent from the first byte).
+// Below the first chunk. The cap counts from each connection's baseline, so the first curlSend of a
+// connection still passes: on Linux and macOS it takes less than a chunk and the target gets no
+// credit; on Windows whole small frames can leave in it and credit (Jenkins #10906). Only param = 0
+// refuses the first call too.
 constexpr std::uint64_t kCapNoCredit = 64 * kKiB;
-// Per-connection cap for a small-class target (its file is < 5 MiB).
-constexpr std::uint64_t kCapSmall = 256 * kKiB;
 
 // A silence armed once the target's own pool rate is known (ArmAt::PoolRate): its window then
 // describes the link, and its fires are registered at rateSrc=pool (any other source:
@@ -3968,10 +3969,19 @@ TEST_F(SdkWsUploadPinnedStallTest, SPin2_Seam)
                   restoredRole("W1", SizeRole::Big, 24 * kMiB),
                   restoredRole("W2", SizeRole::Small, 3 * kMiB),
                   freshRole("F1", SizeRole::Big, 24 * kMiB)};
-    // B is a small-class file (< 5 MiB): the gate cap is lower so the credits of its gate leave
-    // it more than its 2 x 256 KiB and the bytes in flight.
-    spec.silences = {poolRateGated(capSilence("A", kCap4M)),
-                     poolRateGated(capSilence("B", kCapSmall))};
+    // B is a small-class file (< 5 MiB): silenced from its first byte, armed before the release
+    // with SendCap 0 (a hard cut: the first curlSend of a connection is refused too, so no frame
+    // of B leaves on any OS; a cap > 0 lets the first call through, and on Windows whole small
+    // frames leave and credit in it). B never credits and never finishes before its fire,
+    // whatever the staging, the gate time or the ack cadence (a gate needing 3 credits cannot
+    // leave a file of 3-9 chunks any runway). Its window comes from the engine while A and F1
+    // credit, then from the history (a floor window is INVALID_STAGING). (zw2SeamSpec silences
+    // the same B from before the release with SendBlock instead.) A is armed at its pool-rate
+    // gate under the gate cap, kept at kGateCapBps / 2 as registered before (it was sized for B's
+    // gate; A's runway is printed on its arm line).
+    SilenceSpec b = capSilence("B", 0);
+    b.rateSrc = {"engine", "hist"};
+    spec.silences = {poolRateGated(capSilence("A", kCap4M)), b};
     spec.gateCapBps = kGateCapBps / 2;
     spec.expect = {'R', 'R', '-', 'G'};
     StallScenario sc(*this, spec);
