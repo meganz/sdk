@@ -3213,6 +3213,7 @@ public:
                 sf.size = f.size;
                 sf.group = r.group;
                 sf.pauseBeforeQuit = r.pauseBeforeQuit;
+                sf.filledLater = r.pre > 0;
                 stage.push_back(sf);
             }
         }
@@ -3225,6 +3226,7 @@ public:
             // pool's current URL when the fresh roles start.
             StageOptions stageOpt;
             stageOpt.rotateAfterLastGroup = true;
+            stageOpt.boundSession1 = true;
             ASSERT_NO_FATAL_FAILURE(mStage->stage(stageOpt));
             ASSERT_NO_FATAL_FAILURE(mStage->pauseFlagged());
             ASSERT_NO_FATAL_FAILURE(mStage->recordQuitPoint());

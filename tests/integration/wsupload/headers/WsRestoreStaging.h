@@ -280,6 +280,9 @@ struct FileSpec
     std::size_t size = 0;
     int group = -1; // files of one group (>= 0, contiguous) share one pool URL; -1 = own URL
     bool pauseBeforeQuit = false;
+    // The cell fills this file before the quit (a registered PRE): its session-1 bytes are not
+    // bounded by the stage cap, so it does not take part in deriving it (boundSession1).
+    bool filledLater = false;
 };
 
 struct StagedFile
@@ -298,6 +301,7 @@ struct StagedFile
     // PRE: the restored transfer's progress when waitValid() matched it (its size if it completed
     // first). progressAtQuit is recorded earlier (recordQuitPoint, fill) and can be lower.
     m_off_t preRestored = -1;
+    bool filled = false; // fill() raised its confirmed bytes before the quit
     int tag = 0; // tag in the restored session
     std::uint32_t fileno = 0; // fileno in the restored session (E1)
 };
@@ -308,6 +312,11 @@ struct StageOptions
     // Also rotate the pool of the last group, so no restored URL is a class pool's current URL
     // when the cell starts fresh uploads after the restore.
     bool rotateAfterLastGroup = false;
+    // Derive the cap from the smallest staged file (files filled later excepted) so that session 1
+    // grants at most cap x T bytes in all (the upload budget starts at 0 and grants a chunk only
+    // once it has accrued it): within the harness's nominal worst-case session 1 (248 s per file +
+    // 60 s) that is at most a quarter of that file, so no staged file can finish before the quit.
+    bool boundSession1 = false;
 };
 
 struct RelaunchOptions
@@ -334,6 +343,10 @@ class RestoreDriver
 {
 public:
     static constexpr long long kStageCapBps = 100000;
+    // stage() per file: 60 + 90 s for a pool URL, 30 s for the key record, 4 x (15 + 2) s for the
+    // rotation; then the quit point and the quit.
+    static constexpr long long kStageStepWorstMs = 248000;
+    static constexpr long long kStageTailWorstMs = 60000;
 
     RestoreDriver(::SdkTest& t, std::string cell, const std::vector<FileSpec>& specs):
         mT(t),
@@ -422,8 +435,38 @@ public:
     void stage(const StageOptions& opt = {})
     {
         ASSERT_TRUE(setMaxConnections(api(), 1)) << "setMaxConnections(1) failed";
-        api().setMaxUploadSpeed(opt.capBps);
-        mStageCapBps = opt.capBps;
+        long long capBps = opt.capBps;
+        mStageStartedAt = Clock::now();
+        mBoundSession1 = opt.boundSession1 && !mFiles.empty();
+        if (mBoundSession1)
+        {
+            // The smallest file the cap bounds: files filled later (a registered PRE) are not.
+            mStageMinSize = 0;
+            bool fillLater = false;
+            for (const auto& sf: mFiles)
+            {
+                fillLater = fillLater || sf.spec.filledLater;
+                if (!sf.spec.filledLater && (mStageMinSize == 0 || sf.spec.size < mStageMinSize))
+                {
+                    mStageMinSize = sf.spec.size;
+                }
+            }
+            const long long worstMs =
+                static_cast<long long>(mFiles.size()) * kStageStepWorstMs + kStageTailWorstMs;
+            if (mStageMinSize > 0)
+            {
+                const long long derived =
+                    static_cast<long long>(mStageMinSize / 4) * 1000 / worstMs;
+                capBps = derived < capBps ? derived : capBps;
+                capBps = capBps < 1 ? 1 : capBps;
+            }
+            printLine("[R6775_STAGE] cell=" + mCell + " stageCapBps=" + std::to_string(capBps) +
+                      " minSizeB=" + std::to_string(mStageMinSize) +
+                      " worstMs=" + std::to_string(worstMs) + (fillLater ? " fill=1" : "") +
+                      (mStageMinSize > 0 ? "" : " derived=none"));
+        }
+        api().setMaxUploadSpeed(capBps);
+        mStageCapBps = capBps;
         std::unique_ptr<::mega::MegaNode> folderNode{api().getNodeByHandle(mFolder)};
         ASSERT_TRUE(folderNode);
         auto options = makeDefaultUploadOptions();
@@ -532,6 +575,10 @@ public:
         {
             return;
         }
+        for (const auto& want: minBytes)
+        {
+            mFiles[want.first].filled = true;
+        }
         api().setMaxUploadSpeed(fillBps);
         const auto t0 = Clock::now();
         bool filled = false;
@@ -602,6 +649,10 @@ public:
         using ::mega::test::rrbench::kQuitCapBps;
         using ::mega::test::rrbench::kQuitFillBps;
         using ::mega::test::rrbench::kQuitSlowZone;
+        for (auto& f: mFiles)
+        {
+            f.filled = true; // every file is filled to its quit point (the [R6775_PRE] marker)
+        }
         for (const auto& f: mFiles)
         {
             ASSERT_TRUE(pauseByTag(api(), f.tag1, true))
@@ -753,6 +804,22 @@ public:
         ASSERT_TRUE(session) << "dumpSession failed";
         ASSERT_TRUE(clientBarrier(api())) << "client thread did not answer before the quit";
         std::this_thread::sleep_for(std::chrono::seconds(2));
+        if (mBoundSession1)
+        {
+            const long long ms = msSince(mStageStartedAt);
+            printLine("[R6775_STAGE] cell=" + mCell + " session1Ms=" + std::to_string(ms) +
+                      " stageCapBps=" + std::to_string(mStageCapBps) +
+                      " grantCeilB=" + std::to_string(mStageCapBps * ms / 1000) +
+                      " minSizeB=" + std::to_string(mStageMinSize) +
+                      (std::any_of(mFiles.begin(),
+                                   mFiles.end(),
+                                   [](const StagedFile& f)
+                                   {
+                                       return f.filled;
+                                   }) ?
+                           " fill=1" :
+                           ""));
+        }
         hardQuit();
         ASSERT_NO_FATAL_FAILURE(relaunch(session.get(), opt));
     }
@@ -883,7 +950,8 @@ public:
                     printLine("[R6775_PRE] cell=" + mCell + " i=" + std::to_string(i) + " urlh=" +
                               mFiles[i].urlh + " preB=" + std::to_string(mFiles[i].preRestored) +
                               " quitRecordB=" + std::to_string(mFiles[i].progressAtQuit) +
-                              " sizeB=" + std::to_string(mFiles[i].spec.size));
+                              " sizeB=" + std::to_string(mFiles[i].spec.size) +
+                              (mFiles[i].filled ? " filled=1" : ""));
                 }
                 return true;
             }
@@ -1129,6 +1197,9 @@ private:
     std::unique_ptr<TransferRecorder> mFinish;
     std::unique_ptr<ScCatchupHold> mHold;
     long long mStageCapBps = kStageCapBps;
+    Clock::time_point mStageStartedAt{};
+    std::size_t mStageMinSize = 0;
+    bool mBoundSession1 = false;
     bool mLocalCreated = false;
     bool mKeepState = false;
     bool mExternalState = false;
