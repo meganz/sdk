@@ -11,6 +11,7 @@ vcpkg_from_github(
     PATCHES
         dependencies.diff
         features.diff
+        header-fill-code-level-guard.diff
 )
 file(REMOVE_RECURSE "${SOURCE_PATH}/Source/ThirdParty/tinyxml2")
 

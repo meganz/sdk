@@ -1,0 +1,39 @@
+diff --git a/Source/MediaInfo/File__Analyze.cpp b/Source/MediaInfo/File__Analyze.cpp
+index 84b37c4..b7d39ef 100644
+--- a/Source/MediaInfo/File__Analyze.cpp
++++ b/Source/MediaInfo/File__Analyze.cpp
+@@ -2816,6 +2816,8 @@ void File__Analyze::Header_Parse()
+ void File__Analyze::Header_Fill_Code(int64u Code, const Ztring &Name)
+ {
+     //Filling
++    if (Element_Level==0)
++        return; //Hardening: a malformed file must not reach Header_Fill_Code with no element pushed; avoid the Element[Element_Level-1] heap underflow write
+     Element[Element_Level-1].Code=Code;
+ 
+     //TraceNode
+@@ -2829,6 +2831,8 @@ void File__Analyze::Header_Fill_Code(int64u Code, const Ztring &Name)
+ void File__Analyze::Header_Fill_Code(int64u Code, const char* Name)
+ {
+     //Filling
++    if (Element_Level==0)
++        return; //Hardening: a malformed file must not reach Header_Fill_Code with no element pushed; avoid the Element[Element_Level-1] heap underflow write
+     Element[Element_Level-1].Code=Code;
+ 
+     //TraceNode
+@@ -2844,12 +2848,16 @@ void File__Analyze::Header_Fill_Code(int64u Code, const char* Name)
+ void File__Analyze::Header_Fill_Code(int64u Code)
+ {
+     //Filling
++    if (Element_Level==0)
++        return; //Hardening: a malformed file must not reach Header_Fill_Code with no element pushed; avoid the Element[Element_Level-1] heap underflow write
+     Element[Element_Level-1].Code=Code;
+ }
+ 
+ //---------------------------------------------------------------------------
+ void File__Analyze::Header_Fill_Size(int64u Size)
+ {
++    if (Element_Level==0)
++        return; //Hardening: same guard as Header_Fill_Code, this function also indexes Element[Element_Level-1]
+     auto& Elem = Element[Element_Level];
+     auto& Elem1 = Element[Element_Level - 1];
+     if (Size==0)
