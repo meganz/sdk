@@ -76,11 +76,38 @@ std::string fromWideString(const std::wstring& value)
     return fromWideString(value.c_str(), value.size());
 }
 
-std::wstring normalize(const std::wstring& value)
+// Returns the error NormalizeString(...) failed with.
+//
+// Only called once NormalizeString(...) has returned a value <= 0, which is
+// how it signals failure. The last error is documented to be one of
+// ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+// ERROR_NO_UNICODE_TRANSLATION or ERROR_SUCCESS, the last meaning "completed
+// successfully but yielded no results."
+//
+// That last case is only meaningful for an empty input, which normalize(...)
+// answers for itself without calling NormalizeString(...). For the non-empty
+// input we're always called with, no result can't be a true answer: NFC never
+// maps a non-empty string to an empty one. So rather than report success and
+// leave the output untouched, which would have the caller proceed with an
+// empty path, report a failure whose cause is unknown.
+static DWORD normalizeError()
+{
+    auto error = GetLastError();
+
+    if (error == ERROR_SUCCESS)
+        return ERROR_GEN_FAILURE;
+
+    return error;
+}
+
+DWORD normalize(const std::wstring& value, std::wstring& normalized, std::size_t& position)
 {
     // String's empty.
     if (value.empty())
-        return std::wstring();
+    {
+        normalized.clear();
+        return ERROR_SUCCESS;
+    }
 
     // How much space does our buffer need?
     auto required =
@@ -88,25 +115,63 @@ std::wstring normalize(const std::wstring& value)
 
     // Couldn't determine length of buffer.
     if (required <= 0)
-        throw FUSEErrorF("Couldn't compute length of normalized wide-string: %u", GetLastError());
+        return normalizeError();
 
-    std::wstring buffer(required, L'\x0');
+    std::wstring buffer(static_cast<std::size_t>(required), L'\x0');
 
     // Try and normalize the string.
-    required = NormalizeString(NormalizationC,
-                               value.c_str(),
-                               static_cast<int>(value.size()),
-                               &buffer[0],
-                               static_cast<int>(buffer.size()));
+    //
+    // The sizing call above only returns an estimate. If it's too small, the
+    // call below fails with ERROR_INSUFFICIENT_BUFFER and returns the negative
+    // of the size that's actually required, so we grow the buffer to that and
+    // try again. The number of attempts is bounded, as in the loop that the
+    // NormalizeString documentation gives for this.
+    //
+    // Note that the sizing call succeeds for malformed input: it's this call
+    // that fails, with ERROR_NO_UNICODE_TRANSLATION, when value contains an
+    // unpaired surrogate or a noncharacter.
+    constexpr auto maxAttempts = 10;
 
-    if (required <= 0)
-        throw FUSEErrorF("Couldn't normalize wide-string: %u", GetLastError());
+    for (auto attempt = 0; attempt < maxAttempts; ++attempt)
+    {
+        required = NormalizeString(NormalizationC,
+                                   value.c_str(),
+                                   static_cast<int>(value.size()),
+                                   &buffer[0],
+                                   static_cast<int>(buffer.size()));
 
-    // Trim the buffer down to size.
-    buffer.resize(required);
+        // String's been normalized.
+        if (required > 0)
+        {
+            // Trim the buffer down to size.
+            buffer.resize(static_cast<std::size_t>(required));
 
-    // Return normalized string to caller.
-    return buffer;
+            // Return normalized string to caller.
+            normalized = std::move(buffer);
+
+            return ERROR_SUCCESS;
+        }
+
+        auto error = normalizeError();
+
+        // The string contains invalid Unicode. NormalizeString(...) returns
+        // the negative of the index at which it found it, so let the caller
+        // know where that was.
+        if (error == ERROR_NO_UNICODE_TRANSLATION)
+            position = static_cast<std::size_t>(-required);
+
+        // Couldn't normalize the string, and not because the buffer's too
+        // small. A zero return with ERROR_INSUFFICIENT_BUFFER would leave us
+        // with no size to retry with, so treat that as a failure too.
+        if (error != ERROR_INSUFFICIENT_BUFFER || required == 0)
+            return error;
+
+        // Buffer's too small: grow it to the size we've been told we need.
+        buffer.resize(static_cast<std::size_t>(-required), L'\x0');
+    }
+
+    // Ran out of attempts without the buffer ever being large enough.
+    return ERROR_INSUFFICIENT_BUFFER;
 }
 
 std::wstring toWideString(const std::string& value)

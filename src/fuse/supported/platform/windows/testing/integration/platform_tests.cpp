@@ -36,7 +36,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <ios>
+#include <iterator>
 #include <malloc.h>
 #include <memory>
 #include <set>
@@ -78,6 +80,20 @@ constexpr ACCESS_MASK READ_ONLY_RIGHTS = FILE_GENERIC_READ | FILE_GENERIC_EXECUT
 // about the object under test, leaving only the "nobody but the user" property
 // to check.
 constexpr ACCESS_MASK ANY_RIGHTS = 0;
+
+// Names that aren't valid UTF-16 and so can't be normalized.
+//
+// NTFS names are WTF-16 so a caller can hand the mount any of these. Each
+// must be rejected as invalid rather than left to raise an exception that
+// would unwind out of WinFSP's dispatch loop and take the mount down with it.
+constexpr const wchar_t* MALFORMED_NAMES[] = {
+    L"\xD800", // Lone high surrogate.
+    L"\xDC00", // Lone low surrogate.
+    L"\xDC00\xD800", // Reversed surrogate pair.
+    L"sf0\xD800", // Lone high surrogate at the end.
+    L"\xD800\xD800", // Two lone high surrogates.
+    L"\xFFFE", // Noncharacter.
+}; // MALFORMED_NAMES
 
 // Describes descriptor in a form that's useful when an expectation below fails.
 static std::string describe(const SecurityDescriptor& descriptor,
@@ -804,6 +820,27 @@ TEST_P(FUSEPlatformTests, get_file_security_succeeds)
 
     checkFileSecurity(MountPathW() / "sd0", expected, user, FILE_ALL_ACCESS);
     checkFileSecurity(MountPathW() / "sf0", expected, user, FILE_ALL_ACCESS);
+}
+
+TEST_P(FUSEPlatformTests, get_file_security_fails_when_name_malformed)
+{
+    // Querying a name's security is answered by Dispatcher::getSecurityByName,
+    // which WinFSP calls before it performs any access check: this is
+    // reachable by any local account, not just the mount's owner, and so must
+    // never throw.
+    for (std::size_t i = 0; i < std::size(MALFORMED_NAMES); ++i)
+    {
+        SCOPED_TRACE("name " + std::to_string(i));
+
+        auto path = MountPathW() / common::testing::Path(std::filesystem::path(MALFORMED_NAMES[i]));
+
+        EXPECT_FALSE(GetFileSecurityP(path));
+        EXPECT_EQ(GetLastError(), ERROR_INVALID_NAME);
+    }
+
+    // And the mount's still serving requests.
+    EXPECT_TRUE(GetFileSecurityP(MountPathW() / "sf0"));
+    EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
 }
 
 TEST_P(FUSEPlatformTests, get_mount_point_security_grants_access_only_to_user)
@@ -1711,6 +1748,31 @@ TEST_P(FUSEPlatformTests, move_rename_succeeds)
     EXPECT_TRUE(fs::exists(MountPathO() / "sfx", error));
 }
 
+TEST_P(FUSEPlatformTests, move_fails_when_name_malformed)
+{
+    // The target of a move is a name the caller supplies that no earlier
+    // callback has seen: Dispatcher::rename normalizes it for itself.
+    for (std::size_t i = 0; i < std::size(MALFORMED_NAMES); ++i)
+    {
+        SCOPED_TRACE("name " + std::to_string(i));
+
+        auto target =
+            MountPathW() / common::testing::Path(std::filesystem::path(MALFORMED_NAMES[i]));
+
+        EXPECT_FALSE(MoveFileExP(MountPathW() / "sf0", target, 0));
+        EXPECT_EQ(GetLastError(), ERROR_INVALID_NAME);
+    }
+
+    // The source is untouched and the mount's still serving requests.
+    //
+    // GetFileAttributesW(...) doesn't reset the last error on success so it
+    // must be cleared here, or we'd read the error left by the last move.
+    SetLastError(ERROR_SUCCESS);
+
+    EXPECT_NE(GetFileAttributesP(MountPathW() / "sf0"), INVALID_FILE_ATTRIBUTES);
+    EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
+}
+
 TEST_P(FUSEPlatformTests, move_replace_directory_fails)
 {
     EXPECT_FALSE(MoveFileExP(MountPathW() / "sd0",
@@ -2002,6 +2064,31 @@ TEST_P(FUSEPlatformTests, open_file_succeeds)
                             0,
                             Handle<>()));
 
+    EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
+}
+
+TEST_P(FUSEPlatformTests, open_file_fails_when_name_malformed)
+{
+    // Opening and creating both pass through Dispatcher::getSecurityByName
+    // and then Dispatcher::open or Dispatcher::create, each of which
+    // normalizes the name for itself.
+    for (std::size_t i = 0; i < std::size(MALFORMED_NAMES); ++i)
+    {
+        SCOPED_TRACE("name " + std::to_string(i));
+
+        auto path = MountPathW() / common::testing::Path(std::filesystem::path(MALFORMED_NAMES[i]));
+
+        EXPECT_FALSE(CreateFileP(path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, Handle<>()));
+        EXPECT_EQ(GetLastError(), ERROR_INVALID_NAME);
+
+        // Nor can a file with such a name be created.
+        EXPECT_FALSE(CreateFileP(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, Handle<>()));
+        EXPECT_EQ(GetLastError(), ERROR_INVALID_NAME);
+    }
+
+    // And the mount's still serving requests.
+    EXPECT_TRUE(
+        CreateFileP(MountPathW() / "sf0", GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, Handle<>()));
     EXPECT_EQ(GetLastError(), ERROR_SUCCESS);
 }
 
