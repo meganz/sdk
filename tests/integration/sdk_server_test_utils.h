@@ -337,3 +337,15 @@ private:
 };
 
 std::optional<ScopedDestructor> scopedHttpServer(MegaApi* api);
+std::optional<ScopedDestructor> scopedFtpServer(MegaApi* api);
+
+// Strip the per-link token segment from a local streaming URL (http, https or ftp), turning
+// scheme://host/<token>/<rest> into scheme://host/<rest>.
+std::string linkWithoutToken(const std::string& link);
+
+// Replace the per-link token segment in a local streaming URL (http, https or ftp) with the given
+// token, keeping the rest of the path unchanged.
+std::string linkWithToken(const std::string& link, const std::string& token);
+
+// Extracts the per-link token, the first path segment after the host, from a local streaming URL.
+std::string linkToken(const std::string& link);

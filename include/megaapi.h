@@ -23317,16 +23317,31 @@ class MegaApi
         };
 
         /**
+         * Values with a meaning of their own for MegaApi::httpServerSetLinkTtl and
+         * MegaApi::ftpServerSetLinkTtl. Every other value is a lifetime in seconds.
+         */
+        enum
+        {
+            // Local links never expire. The caller keeps them alive until it revokes them or
+            // stops the server.
+            LOCAL_LINK_TTL_NEVER = -1,
+            // Local links expire after the lifetime the SDK picks, which is four hours.
+            LOCAL_LINK_TTL_DEFAULT = 0
+        };
+
+        /**
          * @brief Start an HTTP proxy server in specified port
          *
          * If this function returns true, that means that the server is
          * ready to accept connections. The initialization is synchronous.
          *
          * The server will serve files using this URL format:
-         * http://127.0.0.1/<NodeHandle>/<NodeName>
+         * http://127.0.0.1/<unique-path>/<NodeName>
          *
-         * The node name must be URL encoded and must match with the node handle.
-         * You can generate a correct link for a MegaNode using MegaApi::httpServerGetLocalLink
+         * The <unique-path> prefix is not specified by the API and may change between SDK
+         * versions, including opaque segments used for security. The node name must be URL
+         * encoded. You can generate a correct link for a MegaNode using
+         * MegaApi::httpServerGetLocalLink.
          *
          * If the node handle belongs to a folder node, a web with the list of files
          * inside the folder is returned.
@@ -23344,6 +23359,10 @@ class MegaApi
          * - Subtitles support is disabled (see MegaApi::httpServerEnableSubtitlesSupport)
          *
          * The HTTP server will only stream a node if it's allowed by all configuration options.
+         *
+         * Authorised local links are cleared on each call to this function. While the server keeps
+         * running, each link also expires after four hours without a request with a valid token,
+         * unless MegaApi::httpServerSetLinkTtl set a different lifetime.
          *
          * @param localOnly true to listen on 127.0.0.1 only, false to listen on all network
          * interfaces
@@ -23458,7 +23477,8 @@ class MegaApi
          * All nodes are forbidden
          *
          * - HTTP_SERVER_ALLOW_ALL = 0
-         * All nodes are allowed to be served
+         * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+         * Nodes can be served without a token from MegaApi::httpServerGetLocalLink.
          *
          * - HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1 (default)
          * Only links created with MegaApi::httpServerGetLocalLink are allowed to be served
@@ -23466,14 +23486,20 @@ class MegaApi
          * - HTTP_SERVER_ALLOW_LAST_LOCAL_LINK = 2
          * Only the last link created with MegaApi::httpServerGetLocalLink is allowed to be served
          *
-         * If a different value from the list above is passed to this function, it won't have any effect and the previous
-         * state of this option will be preserved.
+         * If a different value from the list above is passed to this function, it won't have any
+         * effect and the previous state of this option will be preserved.
          *
          * The default value of this property is MegaApi::HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS
          *
          * The state of this option is preserved even if the HTTP server is restarted, but
-         * the HTTP proxy server only remembers the generated links since the last call to
-         * MegaApi::httpServerStart
+         * the list of authorised local links is cleared on each call to MegaApi::httpServerStart.
+         * While the server keeps running, each local link also expires after the lifetime
+         * MegaApi::httpServerSetLinkTtl sets, four hours by default, without a request with a
+         * valid token. Each request with a valid token refreshes that idle deadline, so an active
+         * streaming session does not expire.
+         *
+         * When the restricted mode is not HTTP_SERVER_ALLOW_ALL, per-link token validation is also
+         * enforced. Setting HTTP_SERVER_ALLOW_ALL is the only way to serve nodes without a token.
          *
          * Even if nodes are allowed to be served by this function, restrictions related to
          * other configuration options (MegaApi::httpServerEnableFileServer,
@@ -23491,7 +23517,8 @@ class MegaApi
          * All nodes are forbidden
          *
          * - HTTP_SERVER_ALLOW_ALL = 0
-         * All nodes are allowed to be served
+         * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+         * Nodes can be served without a token from MegaApi::httpServerGetLocalLink.
          *
          * - HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1
          * Only links created with MegaApi::httpServerGetLocalLink are allowed to be served
@@ -23502,6 +23529,11 @@ class MegaApi
          * The default value of this property is MegaApi::HTTP_SERVER_ALLOW_CREATED_LOCAL_LINKS
          *
          * See MegaApi::httpServerEnableRestrictedMode and MegaApi::httpServerStart
+         *
+         * Authorised local links are cleared on each call to MegaApi::httpServerStart. While the
+         * server keeps running, each link also expires after the lifetime
+         * MegaApi::httpServerSetLinkTtl sets, four hours by default, without a request with a
+         * valid token. Each request with a valid token refreshes that idle deadline.
          *
          * Even if nodes are allowed to be served by this function, restrictions related to
          * other configuration options (MegaApi::httpServerEnableFileServer,
@@ -23516,21 +23548,26 @@ class MegaApi
          *
          * Subtitles support allows to stream some special links that otherwise wouldn't be valid.
          * For example, let's suppose that the server is streaming this video:
-         * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.avi
+         * http://127.0.0.1:4443/<unique-path>/MyHolidays.avi
          *
-         * Some media players scan HTTP servers looking for subtitle files and request links like these ones:
-         * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.txt
-         * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.srt
+         * Some media players scan HTTP servers looking for subtitle files and request links like
+         * these ones: http://127.0.0.1:4443/<unique-path>/MyHolidays.txt
+         * http://127.0.0.1:4443/<unique-path>/MyHolidays.srt
          *
-         * Even if a file with that name is in the same folder of the MEGA account, the node wouldn't be served because
-         * the node handle wouldn't match.
+         * Even if a file with that name is in the same folder of the MEGA account, the node
+         * wouldn't be served because the node handle wouldn't match.
          *
-         * When this feature is enabled, the HTTP proxy server will check if there are files with that name
-         * in the same folder as the node corresponding to the handle in the link.
+         * When this feature is enabled, the HTTP proxy server will check if there are files with
+         * that name in the same folder as the node corresponding to the handle in the link.
          *
-         * If a matching file is found, the name is exactly the same as the node with the specified handle
-         * (except the extension), the node with that handle is allowed to be streamed and this feature is enabled
-         * the HTTP proxy server will serve that file.
+         * If a matching file is found, the name is exactly the same as the node with the specified
+         * handle (except the extension), the node with that handle is allowed to be streamed and
+         * this feature is enabled the HTTP proxy server will serve that file.
+         *
+         * Only a file is served this way, in place of a served file, and only for GET and HEAD
+         * requests. Both names must have a base name and an extension, so a name like .bashrc is
+         * never matched. Any other name that differs from the served node is answered with a 404
+         * error.
          *
          * This feature is disabled by default.
          *
@@ -23557,14 +23594,15 @@ class MegaApi
          * - MegaTransfer::getPath - URL requested to the HTTP proxy server
          * - MegaTransfer::getFileName - Name of the requested file (if any, otherwise NULL)
          * - MegaTransfer::getNodeHandle - Handle of the requested file (if any, otherwise NULL)
-         * - MegaTransfer::getTotalBytes - Total bytes of the response (response headers + file, if required)
+         * - MegaTransfer::getTotalBytes - Total bytes of the response (response headers + file, if
+         * required)
          * - MegaTransfer::getStartPos - Start position (for range requests only, otherwise -1)
          * - MegaTransfer::getEndPos - End position (for range requests only, otherwise -1)
          *
          * On the onTransferFinish error, the error code associated to the MegaError can be:
          * - MegaError::API_EINCOMPLETE - If the whole response wasn't sent
-         * (it's normal to get this error code sometimes because media players close connections when they have
-         * the data that they need)
+         * (it's normal to get this error code sometimes because media players close connections
+         * when they have the data that they need)
          *
          * - MegaError::API_EREAD - If the connection with MEGA storage servers failed
          * - MegaError::API_EAGAIN - If the download speed is too slow for streaming
@@ -23585,6 +23623,34 @@ class MegaApi
         /**
          * @brief Returns a URL to a node in the local HTTP proxy server
          *
+         * Returns an opaque URL that points to the given node on the local HTTP proxy server,
+         * in the form http://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the
+         * local address configured when the server was started. The <unique-path> prefix is not
+         * specified by the API and may include opaque identifiers required for access control.
+         * Use the returned URL as-is. Do not parse it or build local links manually.
+         *
+         * The trailing <NodeName> segment is not a security control. When the restricted mode is
+         * not HTTP_SERVER_ALLOW_ALL, access is enforced by the opaque <unique-path> prefix, which
+         * includes the per-link token. The node name is included for player compatibility and
+         * readability. Knowing or guessing a node name grants no access on its own, and a request
+         * is not authorised on the basis of the name matching the served node.
+         *
+         * The returned link expires after the lifetime MegaApi::httpServerSetLinkTtl sets, four
+         * hours by default, without a request with a valid token. Each request with a valid token
+         * refreshes that idle deadline. Calling MegaApi::httpServerStart clears every authorised
+         * link. Call MegaApi::httpServerGetLocalLink again when a link has expired.
+         *
+         * Calling this function again for a node whose link is still valid returns the same URL
+         * and refreshes its idle deadline too. A new URL is issued only once the previous one has
+         * expired or has been revoked.
+         *
+         * A link to a folder authorises every node below it with the same token. The children are
+         * reached through subpaths of the link, and the URLs in the folder listing and in WEBDAV
+         * responses reuse its token, they get no token of their own. Revoking the link of the
+         * folder, or letting it expire, cuts off the whole subtree, and any request below the
+         * folder keeps the link alive. With subtitles support enabled, a link to a file also serves
+         * a subtitles file next to it, see MegaApi::httpServerEnableSubtitlesSupport.
+         *
          * The HTTP proxy server must be running before using this function, otherwise
          * it will return NULL.
          *
@@ -23597,6 +23663,29 @@ class MegaApi
 
         /**
          * @brief Returns a WEBDAV valid URL to a node in the local HTTP proxy server
+         *
+         * Returns an opaque URL that points to the given node on the local HTTP proxy server,
+         * suitable for WebDAV clients, in the form
+         * http://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the local address
+         * configured when the server was started. The <unique-path> prefix is not specified by the
+         * API and may include opaque identifiers required for access control. Use the returned URL
+         * as-is. Do not parse it or build local links manually.
+         *
+         * The returned link expires after the lifetime MegaApi::httpServerSetLinkTtl sets, four
+         * hours by default, without a request with a valid token. Each request with a valid token
+         * refreshes that idle deadline. Calling MegaApi::httpServerStart clears every authorised
+         * link. Call MegaApi::httpServerGetLocalWebDavLink again when a link has expired.
+         *
+         * Calling this function again for a node whose link is still valid returns the same URL
+         * and refreshes its idle deadline too. A new URL is issued only once the previous one has
+         * expired or has been revoked.
+         *
+         * A link to a folder authorises every node below it with the same token. The children are
+         * reached through subpaths of the link, and the URLs in the folder listing and in WEBDAV
+         * responses reuse its token, they get no token of their own. Revoking the link of the
+         * folder, or letting it expire, cuts off the whole subtree, and any request below the
+         * folder keeps the link alive. With subtitles support enabled, a link to a file also serves
+         * a subtitles file next to it, see MegaApi::httpServerEnableSubtitlesSupport.
          *
          * The HTTP proxy server must be running before using this function, otherwise
          * it will return NULL.
@@ -23614,6 +23703,10 @@ class MegaApi
          * The HTTP server must be running before using this function, otherwise
          * it will return NULL.
          *
+         * Getting the links counts as using them. It refreshes the idle deadline of each link, see
+         * MegaApi::httpServerSetLinkTtl. A link that has expired is not in the list. Read
+         * MegaApi::httpServerGetLocalLinkToken instead to look at a link without refreshing it.
+         *
          * You take the ownership of the returned value
          *
          * @return URL to the node in the local HTTP server, otherwise NULL
@@ -23626,6 +23719,9 @@ class MegaApi
          * The HTTP server must be running before using this function, otherwise
          * it will return NULL.
          *
+         * A node leaves this list when it is revoked, or when its local link is released after
+         * the lifetime MegaApi::httpServerSetLinkTtl sets.
+         *
          * You take the ownership of the returned value
          *
          * @return URL to the node in the local HTTP server, otherwise NULL
@@ -23636,16 +23732,94 @@ class MegaApi
          * @brief Stops serving a node via webdav.
          * The webdav link will no longer be valid.
          *
+         * The WEBDAV link and any other local link of the node share the same URL, so the node is
+         * revoked completely, the same way MegaApi::httpServerRemoveAllowedNode does. Requests for
+         * that node are answered with a 403 error from this point on, whatever the method.
+         *
          * @param handle Handle of the node to stop serving
          */
         void httpServerRemoveWebDavAllowedNode(MegaHandle handle);
 
         /**
-         * @brief Stops serving all nodes served via webdav.
-         * The webdav links will no longer be valid.
+         * @brief Stops serving every node of the local HTTP server
          *
+         * All the local links generated so far stop working, and the tokens they carry are
+         * revoked. This covers both the WEBDAV nodes and the ones served for plain streaming.
          */
         void httpServerRemoveWebDavAllowedNodes();
+
+        /**
+         * @brief Stops serving a node through the local HTTP server
+         *
+         * Any local link previously generated for this node with MegaApi::httpServerGetLocalLink
+         * or MegaApi::httpServerGetLocalWebDavLink stops working, and the token it carries is
+         * revoked. Requests for that node are answered with a 403 error from this point on.
+         * Links generated for other nodes keep working.
+         *
+         * This is the per node counterpart of MegaApi::httpServerRemoveWebDavAllowedNodes, and it
+         * does the same as MegaApi::httpServerRemoveWebDavAllowedNode.
+         *
+         * @param handle Handle of the node to stop serving
+         */
+        void httpServerRemoveAllowedNode(MegaHandle handle);
+
+        /**
+         * @brief Returns the per-link token of the local link of a node
+         *
+         * The token is the secret part of the URL that MegaApi::httpServerGetLocalLink or
+         * MegaApi::httpServerGetLocalWebDavLink returns. An application that keeps a node served
+         * for a long time, for example as a mount, stores the token and gives it back to
+         * MegaApi::httpServerRestoreLocalLink after the server was started again, so the URL it
+         * handed out stays the same.
+         *
+         * The value is opaque. Store it as-is, as securely as the session, and do not build URLs
+         * from it. Reading it does not count as use of the link, so it does not refresh the idle
+         * deadline that MegaApi::httpServerSetLinkTtl sets.
+         *
+         * You take ownership of the returned value. Use delete[] to release the memory.
+         *
+         * @param handle Handle of the node
+         * @return The token of the live local link of the node, or NULL when the server is not
+         * running or the node has no live local link
+         */
+        char* httpServerGetLocalLinkToken(MegaHandle handle);
+
+        /**
+         * @brief Authorises a node again with a token from an earlier server
+         *
+         * The local HTTP server forgets every local link when it is stopped or restarted, on every
+         * login and logout of this MegaApi instance, and when a link expires. A login to a folder
+         * link with MegaApi::loginToFolder counts too, because it also ends the previous session.
+         * This function gives a node back the token that MegaApi::httpServerGetLocalLinkToken
+         * returned before, so the next call to MegaApi::httpServerGetLocalLink or
+         * MegaApi::httpServerGetLocalWebDavLink for the node returns the same URL as before.
+         *
+         * Call it after MegaApi::httpServerStart, once the login of the account has completed, and
+         * before generating the link of the node. A login started later, MegaApi::loginToFolder
+         * included, clears the restored link again. Only restore tokens that were stored for the
+         * same account. The restored link follows the same rules as any other: it expires after the
+         * lifetime MegaApi::httpServerSetLinkTtl sets and it is revoked by
+         * MegaApi::httpServerRemoveAllowedNode.
+         *
+         * Only the form of the token is checked, not how it was made. Restore only tokens that
+         * MegaApi::httpServerGetLocalLinkToken returned, never a value made up by the application.
+         *
+         * Possible return values for this function are:
+         * - MegaError::API_OK if the node is authorised with the token
+         * - MegaError::API_EARGS if the token is NULL or not in the form the server issues. The
+         * stored token is unusable: drop it, get a new link for the node and store its token.
+         * - MegaError::API_EEXIST if the token is bound to another node, or the node already has
+         * another live local link. Nothing was changed: get the link of the node, which may have a
+         * different URL, and store its token.
+         * - MegaError::API_EACCESS if the server is not running
+         *
+         * The token is only checked when the restricted mode is not HTTP_SERVER_ALLOW_ALL.
+         *
+         * @param handle Handle of the node
+         * @param token Token that MegaApi::httpServerGetLocalLinkToken returned for this node
+         * @return MegaError::API_OK if the node is authorised with the token, otherwise an error
+         */
+        int httpServerRestoreLocalLink(MegaHandle handle, const char* token);
 
         /**
          * @brief Set the maximum buffer size for the internal buffer and the size of packets
@@ -23750,16 +23924,61 @@ class MegaApi
         unsigned long long httpServerGetThrottleBitrate();
 
         /**
+         * @brief Set how long a local link of the HTTP server stays valid while it is not used
+         *
+         * A local link is released once it has gone this long without a request with a valid
+         * token, so the authorisations the server holds do not grow without bound. Every request
+         * with a valid token refreshes that deadline, so a link in use never expires. In
+         * MegaApi::TCP_SERVER_ALLOW_ALL, where the token is not checked, a request refreshes the
+         * link whose live token it carries, and a request without one refreshes the links of the
+         * node it names.
+         *
+         * Releasing a link stops serving its node completely. A node served through
+         * MegaApi::httpServerGetLocalWebDavLink loses its WEBDAV permission too, and
+         * MegaApi::httpServerGetWebDavAllowedNodes no longer returns it.
+         *
+         * An application that mounts the server for a long time, a WEBDAV or a media mount that
+         * stays idle between uses, needs its links to outlive the idle period. Such an
+         * application sets MegaApi::LOCAL_LINK_TTL_NEVER here and revokes the links itself with
+         * MegaApi::httpServerRemoveAllowedNode when it is done with them.
+         *
+         * Links already issued follow the new lifetime too, measured from when they were last
+         * used.
+         *
+         * It is possible and effective to call this function before the server has been started,
+         * and the value stays active even if the server is stopped and started again. It does not
+         * survive the destruction of the MegaApi object.
+         *
+         * @param ttlSeconds Seconds a link may stay idle, MegaApi::LOCAL_LINK_TTL_NEVER for links
+         * that never expire, or MegaApi::LOCAL_LINK_TTL_DEFAULT for the lifetime the SDK picks.
+         * Any other negative value is taken as MegaApi::LOCAL_LINK_TTL_NEVER.
+         */
+        void httpServerSetLinkTtl(int ttlSeconds);
+
+        /**
+         * @brief Get how long a local link of the HTTP server stays valid while it is not used
+         *
+         * See MegaApi::httpServerSetLinkTtl
+         *
+         * @return Seconds a link may stay idle, or MegaApi::LOCAL_LINK_TTL_NEVER when links never
+         * expire. The lifetime the SDK picks is returned as the number of seconds it stands for,
+         * never as MegaApi::LOCAL_LINK_TTL_DEFAULT.
+         */
+        int httpServerGetLinkTtl();
+
+        /**
          * @brief Start an FTP server in specified port
          *
          * If this function returns true, that means that the server is
          * ready to accept connections. The initialization is synchronous.
          *
          * The server will serve files using this URL format:
-         * ftp://127.0.0.1:PORT/<NodeHandle>/<NodeName>
+         * ftp://127.0.0.1:PORT/<unique-path>/<NodeName>
          *
-         * The node name must be URL encoded and must match with the node handle.
-         * You can generate a correct link for a MegaNode using MegaApi::ftpServerGetLocalLink
+         * The <unique-path> prefix is not specified by the API and may change between SDK
+         * versions, including opaque segments used for security. The node name must be URL
+         * encoded. You can generate a correct link for a MegaNode using
+         * MegaApi::ftpServerGetLocalLink.
          *
          * It's important to know that the FTP server has several configuration options
          * that can restrict the nodes that will be served and the connections that will be
@@ -23770,6 +23989,10 @@ class MegaApi
          * MegaApi::FTP_SERVER_ALLOW_CREATED_LOCAL_LINKS (see MegaApi::ftpServerSetRestrictedMode)
          *
          * The FTP server will only stream a node if it's allowed by all configuration options.
+         *
+         * Authorised local links are cleared on each call to this function. While the server keeps
+         * running, each link also expires after four hours without a request with a valid token,
+         * unless MegaApi::ftpServerSetLinkTtl set a different lifetime.
          *
          * @param localOnly true to listen on 127.0.0.1 only, false to listen on all network
          * interfaces
@@ -23816,7 +24039,8 @@ class MegaApi
          * All nodes are forbidden
          *
          * - TCP_SERVER_ALLOW_ALL = 0
-         * All nodes are allowed to be served
+         * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+         * Nodes can be served without a token from MegaApi::ftpServerGetLocalLink.
          *
          * - TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1 (default)
          * Only links created with MegaApi::ftpServerGetLocalLink are allowed to be served
@@ -23824,14 +24048,20 @@ class MegaApi
          * - TCP_SERVER_ALLOW_LAST_LOCAL_LINK = 2
          * Only the last link created with MegaApi::ftpServerGetLocalLink is allowed to be served
          *
-         * If a different value from the list above is passed to this function, it won't have any effect and the previous
-         * state of this option will be preserved.
+         * If a different value from the list above is passed to this function, it won't have any
+         * effect and the previous state of this option will be preserved.
          *
          * The default value of this property is MegaApi::FTP_SERVER_ALLOW_CREATED_LOCAL_LINKS
          *
          * The state of this option is preserved even if the FTP server is restarted, but the
-         * the FTP server only remembers the generated links since the last call to
-         * MegaApi::ftpServerStart
+         * list of authorised local links is cleared on each call to MegaApi::ftpServerStart.
+         * While the server keeps running, each local link also expires after the lifetime
+         * MegaApi::ftpServerSetLinkTtl sets, four hours by default, without a request with a valid
+         * token. Each request with a valid token refreshes that idle deadline, so an active
+         * streaming session does not expire.
+         *
+         * When the restricted mode is not TCP_SERVER_ALLOW_ALL, per-link token validation is also
+         * enforced. Setting TCP_SERVER_ALLOW_ALL is the only way to serve nodes without a token.
          *
          * @param mode State for the restricted mode of the FTP server
          */
@@ -23845,7 +24075,8 @@ class MegaApi
          * All nodes are forbidden
          *
          * - TCP_SERVER_ALLOW_ALL = 0
-         * All nodes are allowed to be served
+         * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+         * Nodes can be served without a token from MegaApi::ftpServerGetLocalLink.
          *
          * - TCP_SERVER_ALLOW_CREATED_LOCAL_LINKS = 1
          * Only links created with MegaApi::ftpServerGetLocalLink are allowed to be served
@@ -23857,6 +24088,11 @@ class MegaApi
          *
          * See MegaApi::ftpServerEnableRestrictedMode and MegaApi::ftpServerStart
          *
+         * Authorised local links are cleared on each call to MegaApi::ftpServerStart. While the
+         * server keeps running, each link also expires after the lifetime
+         * MegaApi::ftpServerSetLinkTtl sets, four hours by default, without a request with a valid
+         * token. Each request with a valid token refreshes that idle deadline.
+         *
          * @return State of the restricted mode of the FTP server
          */
         int ftpServerGetRestrictedMode();
@@ -23866,17 +24102,20 @@ class MegaApi
          *
          * This is the valid data that will be provided on callbacks:
          * - MegaTransfer::getType - It will be MegaTransfer::TYPE_LOCAL_TCP_DOWNLOAD
-         * - MegaTransfer::getPath - URL requested to the FTP server
+         * - MegaTransfer::getPath - FTP path requested for the transfer, without the per-link
+         *   token when the request carried one. Use getNodeHandle() and getFileName() to
+         *   identify the node.
          * - MegaTransfer::getFileName - Name of the requested file (if any, otherwise NULL)
          * - MegaTransfer::getNodeHandle - Handle of the requested file (if any, otherwise NULL)
-         * - MegaTransfer::getTotalBytes - Total bytes of the response (response headers + file, if required)
+         * - MegaTransfer::getTotalBytes - Total bytes of the response (response headers + file, if
+         * required)
          * - MegaTransfer::getStartPos - Start position (for range requests only, otherwise -1)
          * - MegaTransfer::getEndPos - End position (for range requests only, otherwise -1)
          *
          * On the onTransferFinish error, the error code associated to the MegaError can be:
          * - MegaError::API_EINCOMPLETE - If the whole response wasn't sent
-         * (it's normal to get this error code sometimes because media players close connections when they have
-         * the data that they need)
+         * (it's normal to get this error code sometimes because media players close connections
+         * when they have the data that they need)
          *
          * - MegaError::API_EREAD - If the connection with MEGA storage servers failed
          * - MegaError::API_EAGAIN - If the download speed is too slow for streaming
@@ -23895,6 +24134,32 @@ class MegaApi
         /**
          * @brief Returns a URL to a node in the local FTP server
          *
+         * Returns an opaque URL that points to the given node on the local FTP server, in the
+         * form ftp://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the local address
+         * configured when the server was started. The <unique-path> prefix is not specified by the
+         * API and may include opaque identifiers required for access control. Use the returned URL
+         * as-is. Do not parse it or build local links manually.
+         *
+         * The trailing <NodeName> segment is not a security control. When the restricted mode is
+         * not TCP_SERVER_ALLOW_ALL, access is enforced by the opaque <unique-path> prefix, which
+         * includes the per-link token. The node name is included for player compatibility and
+         * readability. Knowing or guessing a node name grants no access on its own, and a request
+         * is not authorised on the basis of the name matching the served node.
+         *
+         * The returned link expires after the lifetime MegaApi::ftpServerSetLinkTtl sets, four
+         * hours by default, without a request with a valid token. Each request with a valid token
+         * refreshes that idle deadline. Calling MegaApi::ftpServerStart clears every authorised
+         * link. Call MegaApi::ftpServerGetLocalLink again when a link has expired.
+         *
+         * Calling this function again for a node whose link is still valid returns the same URL
+         * and refreshes its idle deadline too. A new URL is issued only once the previous one has
+         * expired or has been revoked.
+         *
+         * A link to a folder authorises every node below it with the same token, and the paths
+         * below it are served with that token too. Revoking the link of the folder, or letting it
+         * expire, cuts off the whole subtree, and any command below the folder keeps the link
+         * alive.
+         *
          * The FTP server must be running before using this function, otherwise
          * it will return NULL.
          *
@@ -23911,6 +24176,10 @@ class MegaApi
          * The FTP server must be running before using this function, otherwise
          * it will return NULL.
          *
+         * Getting the links counts as using them. It refreshes the idle deadline of each link, see
+         * MegaApi::ftpServerSetLinkTtl. A link that has expired is not in the list. Read
+         * MegaApi::ftpServerGetLocalLinkToken instead to look at a link without refreshing it.
+         *
          * You take the ownership of the returned value
          *
          * @return URL to the node in the local FTP server, otherwise NULL
@@ -23922,6 +24191,9 @@ class MegaApi
          *
          * The FTP server must be running before using this function, otherwise
          * it will return NULL.
+         *
+         * A node leaves this list when it is revoked, or when its local link is released after
+         * the lifetime MegaApi::ftpServerSetLinkTtl sets.
          *
          * You take the ownership of the returned value
          *
@@ -23936,6 +24208,63 @@ class MegaApi
          * @param handle Handle of the node to stop serving
          */
         void ftpServerRemoveAllowedNode(MegaHandle handle);
+
+        /**
+         * @brief Returns the per-link token of the local link of a node
+         *
+         * The token is the secret part of the URL that MegaApi::ftpServerGetLocalLink
+         * returns. An application that keeps a node served for a long time, for example as a
+         * mount, stores the token and gives it back to MegaApi::ftpServerRestoreLocalLink after
+         * the server was started again, so the URL it handed out stays the same.
+         *
+         * The value is opaque. Store it as-is, as securely as the session, and do not build URLs
+         * from it. Reading it does not count as use of the link, so it does not refresh the idle
+         * deadline that MegaApi::ftpServerSetLinkTtl sets.
+         *
+         * You take ownership of the returned value. Use delete[] to release the memory.
+         *
+         * @param handle Handle of the node
+         * @return The token of the live local link of the node, or NULL when the server is not
+         * running or the node has no live local link
+         */
+        char* ftpServerGetLocalLinkToken(MegaHandle handle);
+
+        /**
+         * @brief Authorises a node again with a token from an earlier server
+         *
+         * The local FTP server forgets every local link when it is stopped or restarted, on every
+         * login and logout of this MegaApi instance, and when a link expires. A login to a folder
+         * link with MegaApi::loginToFolder counts too, because it also ends the previous session.
+         * This function gives a node back the token that MegaApi::ftpServerGetLocalLinkToken
+         * returned before, so the next call to MegaApi::ftpServerGetLocalLink for the node returns
+         * the same URL as before.
+         *
+         * Call it after MegaApi::ftpServerStart, once the login of the account has completed, and
+         * before generating the link of the node. A login started later, MegaApi::loginToFolder
+         * included, clears the restored link again. Only restore tokens that were stored for the
+         * same account. The restored link follows the same rules as any other: it expires after the
+         * lifetime MegaApi::ftpServerSetLinkTtl sets and it is revoked by
+         * MegaApi::ftpServerRemoveAllowedNode.
+         *
+         * Only the form of the token is checked, not how it was made. Restore only tokens that
+         * MegaApi::ftpServerGetLocalLinkToken returned, never a value made up by the application.
+         *
+         * Possible return values for this function are:
+         * - MegaError::API_OK if the node is authorised with the token
+         * - MegaError::API_EARGS if the token is NULL or not in the form the server issues. The
+         * stored token is unusable: drop it, get a new link for the node and store its token.
+         * - MegaError::API_EEXIST if the token is bound to another node, or the node already has
+         * another live local link. Nothing was changed: get the link of the node, which may have a
+         * different URL, and store its token.
+         * - MegaError::API_EACCESS if the server is not running
+         *
+         * The token is only checked when the restricted mode is not TCP_SERVER_ALLOW_ALL.
+         *
+         * @param handle Handle of the node
+         * @param token Token that MegaApi::ftpServerGetLocalLinkToken returned for this node
+         * @return MegaError::API_OK if the node is authorised with the token, otherwise an error
+         */
+        int ftpServerRestoreLocalLink(MegaHandle handle, const char* token);
 
         /**
          * @brief Stops serving all nodes served via ftp.
@@ -24016,6 +24345,48 @@ class MegaApi
          * @return Maximum size of the packets sent to clients (in bytes)
          */
         int ftpServerGetMaxOutputSize();
+
+        /**
+         * @brief Set how long a local link of the FTP server stays valid while it is not used
+         *
+         * A local link is released once it has gone this long without a request with a valid
+         * token, so the authorisations the server holds do not grow without bound. Every request
+         * with a valid token refreshes that deadline, so a link in use never expires. In
+         * MegaApi::TCP_SERVER_ALLOW_ALL, where the token is not checked, a request refreshes the
+         * link whose live token it carries, and a request without one refreshes the links of the
+         * node it names.
+         *
+         * Releasing a link stops serving its node completely, and
+         * MegaApi::ftpServerGetAllowedNodes no longer returns it.
+         *
+         * An application that mounts the server for a long time, an FTP mount that stays idle
+         * between uses, needs its links to outlive the idle period. Such an application sets
+         * MegaApi::LOCAL_LINK_TTL_NEVER here and revokes the links itself with
+         * MegaApi::ftpServerRemoveAllowedNode when it is done with them.
+         *
+         * Links already issued follow the new lifetime too, measured from when they were last
+         * used.
+         *
+         * It is possible and effective to call this function before the server has been started,
+         * and the value stays active even if the server is stopped and started again. It does not
+         * survive the destruction of the MegaApi object.
+         *
+         * @param ttlSeconds Seconds a link may stay idle, MegaApi::LOCAL_LINK_TTL_NEVER for links
+         * that never expire, or MegaApi::LOCAL_LINK_TTL_DEFAULT for the lifetime the SDK picks.
+         * Any other negative value is taken as MegaApi::LOCAL_LINK_TTL_NEVER.
+         */
+        void ftpServerSetLinkTtl(int ttlSeconds);
+
+        /**
+         * @brief Get how long a local link of the FTP server stays valid while it is not used
+         *
+         * See MegaApi::ftpServerSetLinkTtl
+         *
+         * @return Seconds a link may stay idle, or MegaApi::LOCAL_LINK_TTL_NEVER when links never
+         * expire. The lifetime the SDK picks is returned as the number of seconds it stands for,
+         * never as MegaApi::LOCAL_LINK_TTL_DEFAULT.
+         */
+        int ftpServerGetLinkTtl();
 
 #endif
 

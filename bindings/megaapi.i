@@ -655,6 +655,8 @@ extern "C" jint JNIEXPORT JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved)
 %newobject mega::MegaApi::httpServerGetLocalLink;
 %newobject mega::MegaApi::httpServerGetLocalWebDavLink;
 %newobject mega::MegaApi::ftpServerGetLocalLink;
+%newobject mega::MegaApi::httpServerGetLocalLinkToken;
+%newobject mega::MegaApi::ftpServerGetLocalLinkToken;
 %newobject mega::MegaApi::getFileAttribute;
 %newobject mega::MegaApi::getPublicLinkForExportedSet;
 %newobject mega::MegaApi::getMountPath;

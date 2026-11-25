@@ -5304,6 +5304,21 @@ void MegaApi::httpServerRemoveWebDavAllowedNodes()
     pImpl->httpServerRemoveWebDavAllowedNodes();
 }
 
+void MegaApi::httpServerRemoveAllowedNode(MegaHandle handle)
+{
+    pImpl->httpServerRemoveAllowedNode(handle);
+}
+
+char* MegaApi::httpServerGetLocalLinkToken(MegaHandle handle)
+{
+    return pImpl->httpServerGetLocalLinkToken(handle);
+}
+
+int MegaApi::httpServerRestoreLocalLink(MegaHandle handle, const char* token)
+{
+    return pImpl->httpServerRestoreLocalLink(handle, token);
+}
+
 void MegaApi::httpServerSetMaxBufferSize(int bufferSize)
 {
     pImpl->httpServerSetMaxBufferSize(bufferSize);
@@ -5322,6 +5337,16 @@ void MegaApi::httpServerSetMaxOutputSize(int outputSize)
 int MegaApi::httpServerGetMaxOutputSize()
 {
     return pImpl->httpServerGetMaxOutputSize();
+}
+
+void MegaApi::httpServerSetLinkTtl(int ttlSeconds)
+{
+    pImpl->httpServerSetLinkTtl(ttlSeconds);
+}
+
+int MegaApi::httpServerGetLinkTtl()
+{
+    return pImpl->httpServerGetLinkTtl();
 }
 
 void MegaApi::httpServerSetThrottleBitrate(unsigned long long bitrateBps)
@@ -5395,6 +5420,16 @@ void MegaApi::ftpServerRemoveAllowedNode(MegaHandle handle)
     pImpl->ftpServerRemoveAllowedNode(handle);
 }
 
+char* MegaApi::ftpServerGetLocalLinkToken(MegaHandle handle)
+{
+    return pImpl->ftpServerGetLocalLinkToken(handle);
+}
+
+int MegaApi::ftpServerRestoreLocalLink(MegaHandle handle, const char* token)
+{
+    return pImpl->ftpServerRestoreLocalLink(handle, token);
+}
+
 void MegaApi::ftpServerRemoveAllowedNodes()
 {
     pImpl->ftpServerRemoveAllowedNodes();
@@ -5418,6 +5453,16 @@ void MegaApi::ftpServerSetMaxOutputSize(int outputSize)
 int MegaApi::ftpServerGetMaxOutputSize()
 {
     return pImpl->ftpServerGetMaxOutputSize();
+}
+
+void MegaApi::ftpServerSetLinkTtl(int ttlSeconds)
+{
+    pImpl->ftpServerSetLinkTtl(ttlSeconds);
+}
+
+int MegaApi::ftpServerGetLinkTtl()
+{
+    return pImpl->ftpServerGetLinkTtl();
 }
 
 #endif

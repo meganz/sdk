@@ -193,6 +193,11 @@ typedef NS_ENUM(NSInteger, HTTPServer) {
     HTTPServerAllowLastLocalLink     = 2
 };
 
+typedef NS_ENUM(NSInteger, MEGALocalLinkTtl) {
+    MEGALocalLinkTtlNever   = -1,
+    MEGALocalLinkTtlDefault = 0
+};
+
 typedef NS_ENUM(NSUInteger, PushNotificationTokenType) {
     PushNotificationTokenTypeAndroid = 1,
     PushNotificationTokenTypeiOSVoIP = 2,
@@ -8781,10 +8786,11 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * ready to accept connections. The initialization is synchronous.
  *
  * The server will serve files using this URL format:
- * http://[::1]/<NodeHandle>/<NodeName>
+ * http://[::1]/<unique-path>/<NodeName>
  *
- * The node name must be URL encoded and must match with the node handle.
- * You can generate a correct link for a MEGANode using [MEGASdk httpServerGetLocalLink]
+ * The <unique-path> prefix is not specified by the API and may change between SDK versions,
+ * including opaque segments used for security. The node name must be URL encoded. You can
+ * generate a correct link for a MEGANode using [MEGASdk httpServerGetLocalLink].
  *
  * If the node handle belongs to a folder node, a web with the list of files
  * inside the folder is returned.
@@ -8888,7 +8894,8 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * All nodes are forbidden
  *
  * - HTTPServerAllowAll = 0
- * All nodes are allowed to be served
+ * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+ * Nodes can be served without a token from [MEGASdk httpServerGetLocalLink].
  *
  * - HTTPServerAllowCreatedLocalLinks = 1 (default)
  * Only links created with [MEGASdk httpServerGetLocalLink] are allowed to be served
@@ -8902,8 +8909,14 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * The default value of this property is HTTPServerAllowCreatedLocalLinks
  *
  * The state of this option is preserved even if the HTTP server is restarted, but the
- * the HTTP proxy server only remembers the generated links since the last call to
- * [MEGASdk httpServerStart]
+ * list of authorised local links is cleared on each call to [MEGASdk httpServerStart].
+ * While the server keeps running, each local link also expires after the lifetime
+ * [MEGASdk httpServerSetLinkTtl] sets, four hours by default, without a request with a valid
+ * token. Each request with a valid token refreshes that idle deadline, so an active streaming
+ * session does not expire.
+ *
+ * When the restricted mode is not HTTPServerAllowAll, per-link token validation is also enforced.
+ * Setting HTTPServerAllowAll is the only way to serve nodes without a token.
  *
  * Even if nodes are allowed to be served by this function, restrictions related to
  * other configuration options ([MEGASdk httpServerEnableFileServer],
@@ -8921,7 +8934,8 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * All nodes are forbidden
  *
  * - HTTPServerAllowAll = 0
- * All nodes are allowed to be served
+ * All nodes are allowed to be served. Per-link token validation is disabled in this mode.
+ * Nodes can be served without a token from [MEGASdk httpServerGetLocalLink].
  *
  * - HTTPServerAllowCreatedLocalLinks = 1 (default)
  * Only links created with [MEGASdk httpServerGetLocalLink] are allowed to be served
@@ -8932,6 +8946,11 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * The default value of this property is HTTPServerAllowCreatedLocalLinks
  *
  * See [MEGASdk httpServerEnableRestrictedMode] and [MEGASdk httpServerStart]
+ *
+ * Authorised local links are cleared on each call to [MEGASdk httpServerStart]. While the server
+ * keeps running, each link also expires after the lifetime [MEGASdk httpServerSetLinkTtl] sets,
+ * four hours by default, without a request with a valid token. Each request with a valid token
+ * refreshes that idle deadline.
  *
  * Even if nodes are allowed to be served by this function, restrictions related to
  * other configuration options ([MEGASdk httpServerEnableFileServer],
@@ -8946,11 +8965,11 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  *
  * Subtitles support allows to stream some special links that otherwise wouldn't be valid.
  * For example, let's suppose that the server is streaming this video:
- * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.avi
+ * http://127.0.0.1:4443/<unique-path>/MyHolidays.avi
  *
  * Some media players scan HTTP servers looking for subtitle files and request links like these ones:
- * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.txt
- * http://120.0.0.1:4443/<Base64Handle>/MyHolidays.srt
+ * http://127.0.0.1:4443/<unique-path>/MyHolidays.txt
+ * http://127.0.0.1:4443/<unique-path>/MyHolidays.srt
  *
  * Even if a file with that name is in the same folder of the MEGA account, the node wouldn't be served because
  * the node handle wouldn't match.
@@ -9013,6 +9032,27 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
 /**
  * @brief Returns a URL to a node in the local HTTP proxy server
  *
+ * Returns an opaque URL that points to the given node on the local HTTP proxy server, in the
+ * form http://127.0.0.1:<port>/<unique-path>/<NodeName>. The URL targets the local address
+ * configured when the server was started. The <unique-path> prefix is not specified by the API
+ * and may include opaque identifiers required for access control. Use the returned URL as-is.
+ * Do not parse it or build local links manually.
+ *
+ * The trailing <NodeName> segment is not a security control. When the restricted mode is not
+ * HTTPServerAllowAll, access is enforced by the opaque <unique-path> prefix, which includes the
+ * per-link token. The node name is included for player compatibility and readability. Knowing or
+ * guessing a node name grants no access on its own, and a request is not authorised on the basis
+ * of the name matching the served node.
+ *
+ * The returned link expires after the lifetime [MEGASdk httpServerSetLinkTtl] sets, four hours by
+ * default, without a request with a valid token. Each request with a valid token refreshes that
+ * idle deadline. Calling [MEGASdk httpServerStart] clears every authorised link. Call
+ * [MEGASdk httpServerGetLocalLink] again when a link has expired.
+ *
+ * Calling this function again for a node whose link is still valid returns the same URL and
+ * refreshes its idle deadline too. A new URL is issued only once the previous one has expired or
+ * has been revoked.
+ *
  * The HTTP proxy server must be running before using this function, otherwise
  * it will return nil.
  *
@@ -9020,6 +9060,55 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * @return URL to the node in the local HTTP proxy server, otherwise nil
  */
 - (nullable NSURL *)httpServerGetLocalLink:(MEGANode *)node;
+
+/**
+ * @brief Stops serving a node through the local HTTP server
+ *
+ * Any local link previously generated for this node with [MEGASdk httpServerGetLocalLink] stops
+ * working, and the token it carries is revoked. Requests for that node are answered with a 403
+ * error from this point on. Links generated for other nodes keep working.
+ *
+ * @param handle Handle of the node to stop serving
+ */
+- (void)httpServerRemoveAllowedNode:(uint64_t)handle;
+
+/**
+ * @brief Returns the per-link token of the local link of a node
+ *
+ * The token is the secret part of the URL that [MEGASdk httpServerGetLocalLink] returns. An
+ * application that keeps a node served for a long time stores the token and gives it back to
+ * [MEGASdk httpServerRestoreLocalLink:token:] after the server was started again, so the URL stays
+ * the same. The value is opaque. Store it as-is, as securely as the session.
+ *
+ * @param handle Handle of the node
+ * @return The token of the live local link of the node, or nil when the server is not running or
+ * the node has no live local link
+ */
+- (nullable NSString *)httpServerGetLocalLinkToken:(uint64_t)handle;
+
+/**
+ * @brief Authorises a node again with a token from an earlier server
+ *
+ * Call it after [MEGASdk httpServerStart:port:], once the login of the account has completed, and
+ * before generating the link of the node, with a token that [MEGASdk httpServerGetLocalLinkToken:]
+ * returned for the same node and account. A login started later, [MEGASdk loginToFolderLink:]
+ * included, clears the restored link again. The next local link of the node then has the same URL
+ * as before. Only the form of the token is
+ * checked, so restore only tokens that [MEGASdk httpServerGetLocalLinkToken:] returned.
+ *
+ * Possible return values for this function are:
+ * - MEGAErrorTypeApiOk if the node is authorised with the token
+ * - MEGAErrorTypeApiEArgs if the token is nil or not in the form the server issues. Drop the
+ * stored token, get a new link for the node and store its token.
+ * - MEGAErrorTypeApiEExist if the token is bound to another node, or the node already has another
+ * live local link. Get the link of the node and store its token.
+ * - MEGAErrorTypeApiEAccess if the server is not running
+ *
+ * @param handle Handle of the node
+ * @param token Token that [MEGASdk httpServerGetLocalLinkToken:] returned for this node
+ * @return MEGAErrorTypeApiOk if the node is authorised with the token, otherwise an error
+ */
+- (MEGAErrorType)httpServerRestoreLocalLink:(uint64_t)handle token:(NSString *)token;
 
 /**
  * @brief Set the maximum buffer size for the internal buffer
@@ -9111,6 +9200,45 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * @return Throttle bitrate in bits per second, or 0 if disabled
  */
 - (unsigned long long)httpServerGetThrottleBitrate;
+
+/**
+ * @brief Set how long a local link of the HTTP server stays valid while it is not used
+ *
+ * A local link is released once it has gone this long without a request with a valid token, so
+ * the authorisations the server holds do not grow without bound. Every request with a valid token
+ * refreshes that deadline, so a link in use never expires. In HTTPServerAllowAll, where the token
+ * is not checked, a request refreshes the link whose live token it carries, and a request without
+ * one refreshes the links of the node it names. Releasing a link stops serving its node
+ * completely.
+ *
+ * An application that mounts the server for a long time, a media mount that stays idle between
+ * uses, needs its links to outlive the idle period. Such an application sets
+ * MEGALocalLinkTtlNever here and revokes the links itself with
+ * [MEGASdk httpServerRemoveAllowedNode] when it is done with them.
+ *
+ * Links already issued follow the new lifetime too, measured from when they were last used.
+ *
+ * It is possible and effective to call this function before the server has been started, and the
+ * value stays active even if the server is stopped and started again. It does not survive the
+ * destruction of the MEGASdk object.
+ *
+ * @param ttlSeconds Seconds a link may stay idle, MEGALocalLinkTtlNever for links that never
+ * expire, or MEGALocalLinkTtlDefault for the lifetime the SDK picks. Any other negative value is
+ * taken as MEGALocalLinkTtlNever.
+ */
+- (void)httpServerSetLinkTtl:(NSInteger)ttlSeconds;
+
+/**
+ * @brief Get how long a local link of the HTTP server stays valid while it is not used
+ *
+ * See [MEGASdk httpServerSetLinkTtl]
+ *
+ * @return Seconds a link may stay idle, or MEGALocalLinkTtlNever when links never expire. The
+ * lifetime the SDK picks is returned as the number of seconds it stands for, never as
+ * MEGALocalLinkTtlDefault. After [MEGASdk deleteMegaApi] there is no setting to read, and it
+ * returns 0 like the other getters of the HTTP server.
+ */
+- (NSInteger)httpServerGetLinkTtl;
 
 #endif
 
