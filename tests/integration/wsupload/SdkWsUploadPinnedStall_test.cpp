@@ -1532,10 +1532,11 @@ bool waitPoolRateKnown(StallScenario& sc, const RoleFile& a, std::string& state)
 // with a pinned watchdog the first block starts at E1 rateSrc=pool with w + 1.5 s below the 9.5 s
 // block (a fire needs w plus one manager pass, and the engagement gate below checks it landed
 // inside a block; block0WMs and block0MarginMs are printed) (the later blocks are judged on their
-// fires' L2, never on an E1 sample read after their own credit). Before block 0 the cell waits,
-// while A still credits and has more than 10 MiB left, until the published window leaves two
-// manager passes inside the block (best effort; about 1 s with a 16 MiB file, the 10 MiB floor
-// ends it, not the 60 s bound; block0ConvergeMs is printed).
+// fires' L2, never on an E1 sample read after their own credit). If the window at the gate does not
+// leave one manager pass inside the block, the cell waits, while A still credits and has more than
+// 10 MiB left, until it does; a valid window is taken at once (waiting grows the bytes in flight
+// along the chunk lattice, typically 1.70 MB at the gate to 2.10 MB). Block 0 needs w < 8 s, i.e.
+// Rp above about 426 kB/s at the gate (block0ConvergeMs and block0BoutB are printed).
 // Engagement (else INVALID_NOT_ENGAGED): >= 3 blocks held for their full length, and on the arms
 // with a pinned watchdog (a2, a2m) >= 1 fire inside a block (recorded as firesInBlock). One fire on
 // a blocked send exercises every gated term below; a second one needs the pool's rate to outlast
@@ -1564,9 +1565,10 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
                                             gate);
         return false;
     }
-    // While A still credits, wait until the published window leaves two manager passes inside the
-    // block (best effort: the block-0 check below still decides), but keep the >= 10 MiB the cell
-    // needs for its blocks.
+    // If the window at the gate does not leave one manager pass inside the block, wait, while A
+    // still credits and has more than 10 MiB left, until it does; a valid window is taken at once
+    // (waiting grows the bytes in flight along the chunk lattice faster than a slow link's rate
+    // estimate rises). The block-0 check below still decides.
     long long convergeMs = 0;
     if (armHasPinnedWatchdog(declaredArm()))
     {
@@ -1586,7 +1588,7 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
                                        static_cast<long long>(f->confirmed) -
                                        static_cast<long long>(p->boutBytes);
                 const auto w = pinnedWindowMs(last->s, a.urlh);
-                return left <= kMinLeftB || (w && *w + 2 * kFirePassMs < kMaxHoldMs);
+                return left <= kMinLeftB || (w && *w + kFirePassMs < kMaxHoldMs);
             },
             kPoolRateGateTimeoutMs);
         convergeMs = msSince(c0);
@@ -1617,6 +1619,7 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
     std::string chasedW; // the L2 w (ms) of the fire of each chased block
     std::string stagingWhy;
     long long block0WMs = -1;
+    long long block0BoutB = -1; // A's bytes in flight (E1) when block 0 started
     SilenceSpec block = blockSilence("A", 0, ArmAt::Manual);
     sc.arm(block);
     while (!sc.finished("A") && msSince(t0) < limitMs)
@@ -1652,6 +1655,13 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
         {
             const long long wMs = windowMs();
             block0WMs = wMs;
+            if (const auto last0 = sc.e1().last())
+            {
+                if (const auto* p0 = poolOfUrlh(last0->s, a.urlh, true))
+                {
+                    block0BoutB = static_cast<long long>(p0->boutBytes);
+                }
+            }
             if (requirePool && src != "pool")
             {
                 stagingWhy =
@@ -1822,7 +1832,8 @@ bool runSlowBlockedSendCell(StallScenario& sc, const long long limitMs)
         " chasedFireW=" + (chasedW.empty() ? std::string("-") : chasedW) +
         " block0WMs=" + std::to_string(block0WMs) + " block0MarginMs=" +
         (block0WMs < 0 ? std::string("-") : std::to_string(kMaxHoldMs - kFirePassMs - block0WMs)) +
-        " block0ConvergeMs=" + std::to_string(convergeMs);
+        " block0ConvergeMs=" + std::to_string(convergeMs) +
+        " block0BoutB=" + std::to_string(block0BoutB);
 
     // Engagement: blocks held for their full length; on the arms with a pinned watchdog, fires
     // that hit a blocked worker. Each generation resets the seam's own counters.
