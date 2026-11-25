@@ -27,8 +27,8 @@ NS_ASSUME_NONNULL_BEGIN
  * @brief Represents a node pinned by the user
  *
  * Pinned items are stored per account and shared by all its sessions.
- * Use [MEGASdk pinNode:delegate:], [MEGASdk unpinNode:delegate:], [MEGASdk resetPinnedItems:delegate:]
- * and [MEGASdk getPinnedItemsWithDelegate:] to manage them.
+ * Use [MEGASdk pinNodeWithHandle:delegate:], [MEGASdk unpinNodeWithHandle:delegate:],
+ * [MEGASdk resetPinnedItemsWithOrderedHandles:delegate:] and [MEGASdk pinnedItemsWithDelegate:] to manage them.
  *
  * Objects of this class aren't live, they are snapshots taken when the object was created.
  */
@@ -39,9 +39,9 @@ NS_ASSUME_NONNULL_BEGIN
  *
  * This is the handle of the node MEGAPinnedItem.node returns.
  * When no such node is left in the account, this is the handle the record holds.
- * Pass it to [MEGASdk unpinNode:delegate:] to remove a record whose node is gone.
+ * Pass it to [MEGASdk unpinNodeWithHandle:delegate:] to remove a record whose node is gone.
  */
-@property (readonly, nonatomic) uint64_t handle;
+@property (readonly, nonatomic) uint64_t nodeHandle;
 
 /**
  * @brief When the node was pinned, in seconds since the epoch
@@ -61,7 +61,7 @@ NS_ASSUME_NONNULL_BEGIN
  * NO when the node was removed, is in the rubbish bin, or the incoming share holding it was
  * revoked or no longer gives read access. NO does not mean MEGAPinnedItem.node is nil.
  */
-@property (readonly, nonatomic) BOOL isAccessible;
+@property (readonly, nonatomic, getter=isAccessible) BOOL accessible;
 
 /**
  * @brief The pinned node

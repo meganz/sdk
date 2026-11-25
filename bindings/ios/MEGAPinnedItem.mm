@@ -54,7 +54,7 @@ using namespace mega;
     return self.megaPinnedItem;
 }
 
-- (uint64_t)handle {
+- (uint64_t)nodeHandle {
     return self.megaPinnedItem ? self.megaPinnedItem->getNodeHandle() : ::mega::INVALID_HANDLE;
 }
 

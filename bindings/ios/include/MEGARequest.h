@@ -680,11 +680,11 @@ NS_SWIFT_SENDABLE
 ///
 /// This value is valid for these requests:
 ///
-/// - [MEGASdk getPinnedItemsWithDelegate:]
+/// - [MEGASdk pinnedItemsWithDelegate:]
 ///
 /// Read it only when the error code is MEGAErrorTypeApiOk. It is nil for other requests and when the request failed.
 ///
-@property (readonly, nonatomic, nullable) MEGAPinnedItemList *megaPinnedItemList;
+@property (readonly, nonatomic, nullable) MEGAPinnedItemList *pinnedItemList;
 
 /**
  * @brief Returns a MEGASet explicitly fetched from online API (typically using 'aft' command)
