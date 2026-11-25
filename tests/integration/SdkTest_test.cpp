@@ -8512,7 +8512,7 @@ public:
         for (unsigned attempt = 0; attempt <= m_config.maxRetries && !passed; ++attempt)
         {
             LOG_debug << m_logPrefix << "Running test attempt " << (attempt + 1) << " of "
-                      << m_config.maxRetries;
+                      << (m_config.maxRetries + 1);
             resetAttempt();
 
             runDownloadAndWait();
