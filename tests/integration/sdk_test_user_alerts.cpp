@@ -420,48 +420,6 @@ static bool waitForCommitDb(SdkTest::PerApi& target, MegaApi* api, const string&
         10000);
 }
 
-// Runs the function on the SDK thread, because MegaClient is not thread safe
-static bool runOnSdkThread(MegaApi& api, std::function<void(MegaClient&)> fn)
-{
-    // The callers capture their locals by reference, so the function must not run after this
-    // returns, also when the wait times out
-    struct State
-    {
-        std::mutex mutex;
-        bool cancelled = false;
-        std::promise<void> done;
-    };
-
-    MegaApiImpl* impl = MegaApiImpl::ImplOf(&api);
-    auto state = std::make_shared<State>();
-    auto future = state->done.get_future();
-    impl->executeOnThreadForTesting(std::make_shared<ExecuteOnce>(
-        [impl, state, fn = std::move(fn)]()
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->cancelled)
-            {
-                return;
-            }
-            fn(*impl->getClientForTesting());
-            state->done.set_value();
-        }));
-
-    if (future.wait_for(std::chrono::seconds(30)) == std::future_status::ready)
-    {
-        return true;
-    }
-
-    // A function that already started holds the mutex, so this waits until it finishes
-    std::lock_guard<std::mutex> lock(state->mutex);
-    if (future.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-    {
-        return true;
-    }
-    state->cancelled = true;
-    return false;
-}
-
 // SdkTest::onUserAlertsUpdate() runs on the SDK thread, so its state is reset and read there
 static bool resetUserAlertsUpdate(SdkTest& test, unsigned apiIndex)
 {
