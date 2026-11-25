@@ -3053,14 +3053,19 @@ struct SilenceSpec
     // other source makes the run INVALID_STAGING: its window no longer describes the link the cell
     // built. Empty: not checked.
     std::set<std::string> rateSrc;
-    // Arm only once every one of the C connections of the target's pool has bytes in flight (a
-    // connection with nothing in flight cannot stall): waited for up to kAllInFlightWaitMs after
-    // the arm condition held, else INVALID_STAGING (the forever cells).
-    bool allConnsInFlight = false;
+    // Arm only once every one of the C connections of the target's pool is OPEN (E1). The gate cap
+    // stays until the arm, so a slow handshake costs runway at the cap's rate only. The hold then
+    // stops every ack: the target confirms nothing more and each connection stages until its
+    // buffers are full, so every connection holds bytes in flight (checked after the fact by the
+    // cell's episode-1 gate). INVALID_STAGING when the target finishes, kAllOpenWaitMs pass or its
+    // runway drops below C x kHoldFillPerConnB first (the forever cells).
+    bool allConnsOpen = false;
 };
 
-// The bounded wait of SilenceSpec::allConnsInFlight.
-inline constexpr long long kAllInFlightWaitMs = 20000;
+// The bounded wait of SilenceSpec::allConnsOpen, and what one connection stages under a relay
+// hold (10-14 chunks seen; the runway the wait must leave is C times this).
+inline constexpr long long kAllOpenWaitMs = 20000;
+inline constexpr long long kHoldFillPerConnB = 16LL * 1024 * 1024;
 
 struct ScenarioSpec
 {
@@ -4249,39 +4254,42 @@ private:
         return from;
     }
 
-    // SilenceSpec::allConnsInFlight: the OPEN connections of the target's pool with bytes in
-    // flight.
-    static unsigned connsInFlight(const Snapshot& s, const RoleFile& f)
+    // SilenceSpec::allConnsOpen: the OPEN connections of the target's pool.
+    static unsigned connsOpen(const Snapshot& s, const RoleFile& f)
     {
         unsigned n = 0;
         if (const auto* p = poolOfUrlh(s, f.urlh, f.role.restored))
         {
             for (const auto& c: p->conns)
             {
-                n += c.readyState == 1 && c.inFlightBytes > 0 ? 1u : 0u;
+                n += c.readyState == 1 ? 1u : 0u;
             }
         }
         return n;
     }
 
-    // The bounded wait of an allConnsInFlight arm: over (INVALID_STAGING recorded) once the target
-    // finished or kAllInFlightWaitMs passed since its arm condition held.
-    bool inFlightWaitExpired(const std::string& id,
-                             const RoleFile& f,
-                             const Clock::time_point from,
-                             const std::string& state)
+    // The bounded wait of an allConnsOpen arm: over (INVALID_STAGING recorded) once the target
+    // finished, kAllOpenWaitMs passed since its arm condition held, or its runway (leftB < 0: not
+    // known) no longer covers what C connections stage in the hold.
+    bool openWaitExpired(const std::string& id,
+                         const RoleFile& f,
+                         const Clock::time_point from,
+                         const std::string& state,
+                         const long long leftB)
     {
         const bool finished = mStage && mStage->finishes().finish(f.name).has_value();
-        if (!finished && msSince(from) <= kAllInFlightWaitMs)
+        const long long needB = static_cast<long long>(mSpec.conns) * kHoldFillPerConnB;
+        const bool noRunway = leftB >= 0 && leftB < needB;
+        if (!finished && !noRunway && msSince(from) <= kAllOpenWaitMs)
         {
             return false;
         }
         const std::string why =
-            state + " connections of " + id + " had bytes in flight " +
+            state + " connections of " + id + " were open " +
             (finished ? std::string("before it finished") :
-                        std::to_string(kAllInFlightWaitMs / 1000) + " s after its arm condition") +
-            " (C=" + std::to_string(mSpec.conns) +
-            "): a connection with nothing in flight cannot stall";
+             noRunway ? "with leftB=" + std::to_string(leftB) + " < " + std::to_string(needB) :
+                        std::to_string(kAllOpenWaitMs / 1000) + " s after its arm condition") +
+            " (C=" + std::to_string(mSpec.conns) + "): a connection that is not open cannot stall";
         {
             std::lock_guard<std::mutex> g(mValidityMutex);
             mGateInvalid[id] = why;
@@ -4294,10 +4302,10 @@ private:
     {
         std::map<std::string, m_off_t> baseline;
         std::map<std::string, std::string> gateState; // the latest pool-rate gate values per target
-        std::set<std::string> gateMet; // pool-rate gates met (an allConnsInFlight arm may wait on)
+        std::set<std::string> gateMet; // pool-rate gates met (an allConnsOpen arm may wait on)
         std::map<std::string, Clock::time_point> gateMetAt;
-        std::map<std::string, Clock::time_point> inFlightWaitFrom; // allConnsInFlight waits
-        std::map<std::string, std::string> inFlightState; // their latest "k/C"
+        std::map<std::string, Clock::time_point> openWaitFrom; // allConnsOpen waits
+        std::map<std::string, std::string> openState; // their latest "k/C"
         while (!mArmStop)
         {
             std::vector<SilenceSpec> pending;
@@ -4312,15 +4320,14 @@ private:
                 std::this_thread::sleep_for(Ms(25));
                 continue;
             }
-            // The gate cap ends once no pool-rate gate is pending unmet (each is armed, failed, or
-            // met and waiting for its connections to carry bytes: allConnsInFlight, which a cap
-            // would starve).
+            // The gate cap ends once no pool-rate gate is pending (each is armed or failed). A gate
+            // that is met and waits for its connections to open keeps it: the wait must not burn
+            // the target's runway.
             if (mGateCapActive && std::none_of(pending.begin(),
                                                pending.end(),
-                                               [&gateMet](const SilenceSpec& x)
+                                               [](const SilenceSpec& x)
                                                {
-                                                   return x.at == ArmAt::PoolRate &&
-                                                          !gateMet.count(x.target);
+                                                   return x.at == ArmAt::PoolRate;
                                                }))
             {
                 mGateCapActive = false;
@@ -4352,9 +4359,9 @@ private:
                         continue;
                     }
                 }
-                if (const auto w = inFlightWaitFrom.find(p.target);
-                    w != inFlightWaitFrom.end() &&
-                    inFlightWaitExpired(p.target, f, w->second, inFlightState[p.target]))
+                if (const auto w = openWaitFrom.find(p.target);
+                    w != openWaitFrom.end() &&
+                    openWaitExpired(p.target, f, w->second, openState[p.target], -1))
                 {
                     done.push_back(p.target);
                     continue;
@@ -4436,25 +4443,37 @@ private:
                 {
                     fire = e->bound;
                 }
-                if (fire && p.allConnsInFlight)
+                if (fire && p.allConnsOpen)
                 {
-                    const unsigned n = connsInFlight(s, f);
-                    inFlightState[p.target] = std::to_string(n) + "/" + std::to_string(mSpec.conns);
+                    const unsigned n = connsOpen(s, f);
+                    openState[p.target] = std::to_string(n) + "/" + std::to_string(mSpec.conns);
+                    const auto* pool = poolOfUrlh(s, f.urlh, f.role.restored);
+                    const long long leftB = static_cast<long long>(f.size) -
+                                            static_cast<long long>(e->confirmed) -
+                                            static_cast<long long>(pool ? pool->boutBytes : 0);
                     if (n < static_cast<unsigned>(mSpec.conns))
                     {
-                        if (inFlightWaitFrom.emplace(p.target, Clock::now()).second)
+                        if (openWaitFrom.emplace(p.target, Clock::now()).second)
                         {
                             printLine("[R6775_GATE] cell=" + mSpec.cell + " target=" + p.target +
-                                      " waits for C connections in flight (" +
-                                      inFlightState[p.target] + ")");
+                                      " waits for C open connections (" + openState[p.target] +
+                                      ") leftB=" + std::to_string(leftB));
+                        }
+                        if (openWaitExpired(p.target,
+                                            f,
+                                            openWaitFrom[p.target],
+                                            openState[p.target],
+                                            leftB))
+                        {
+                            done.push_back(p.target);
                         }
                         continue;
                     }
-                    const auto w = inFlightWaitFrom.find(p.target);
+                    const auto w = openWaitFrom.find(p.target);
                     printLine("[R6775_GATE] cell=" + mSpec.cell + " target=" + p.target +
-                              " all connections in flight (" + inFlightState[p.target] +
-                              ") waitedMs=" +
-                              std::to_string(w == inFlightWaitFrom.end() ? 0 : msSince(w->second)));
+                              " all connections open (" + openState[p.target] + ") waitedMs=" +
+                              std::to_string(w == openWaitFrom.end() ? 0 : msSince(w->second)) +
+                              " leftB=" + std::to_string(leftB));
                 }
                 if (fire)
                 {

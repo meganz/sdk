@@ -1031,11 +1031,11 @@ SilenceSpec poolRateGated(SilenceSpec s)
     return s;
 }
 
-// The forever cells' staging gate (SilenceSpec::allConnsInFlight): armed once all C connections
-// of the target have bytes in flight, so each of them can stall and fire in episode 1.
-SilenceSpec allConnsInFlight(SilenceSpec s)
+// The forever cells' staging gate (SilenceSpec::allConnsOpen): armed once all C connections of
+// the target are open; the hold then fills them, so each can stall and fire in episode 1.
+SilenceSpec allConnsOpen(SilenceSpec s)
 {
-    s.allConnsInFlight = true;
+    s.allConnsOpen = true;
     return s;
 }
 
@@ -1045,9 +1045,10 @@ SilenceSpec allConnsInFlight(SilenceSpec s)
 constexpr long long kGateCapBps = 2000000;
 
 // The gate cap of the forever relay cells (A-r67c): 16 MiB/s while the pool-rate gate counts its
-// 2.5-3 s of credits, about 48 MiB of the 256 MiB target, so >= 200 MiB are left when the cap is
-// lifted at the gate and all C connections fill (allConnsInFlight; uncapped, about 0.2 s); the
-// gate's rate keeps the window short: w = 2 Bout / Rp <= 2 x 96 MiB / 16 MiB/s = 12 s.
+// 2.5-3 s of credits, about 48 MiB of the 256 MiB target, so >= 200 MiB are left at the gate; the
+// cap stays until the arm (allConnsOpen), which needs C x 16 MiB of them; the gate's rate keeps
+// the window typically <= 12 s (w = 2 Bout / Rp, 2 x 96 MiB / 16 MiB/s); a slow first 3 s gives a
+// longer window (about 64 s seen), which the waits follow.
 constexpr long long kForeverGateCapBps = 16 * 1024 * 1024;
 
 // The app cap of a warm-staged cell whose healthy file must credit for a fixed time (L4): 2 MiB/s,
@@ -1106,7 +1107,7 @@ bool runForeverCell(StallScenario& sc, const int conns, const bool coldWindow = 
     const auto l3At = inv.empty() ? Clock::now() : inv.front().t;
     // Staging validity: a connection with nothing in flight cannot stall, so the silence counts
     // only once C connections of A had bytes in flight (E1, between its arm and its first fire);
-    // else INVALID_STAGING (the relay cells wait for it before arming: allConnsInFlight).
+    // else INVALID_STAGING (the relay cells arm once all C connections are open: allConnsOpen).
     const auto armAt = sc.armedAt("A").value_or(sc.releasedAt());
     std::set<std::uint16_t> inFlightPorts;
     for (const auto& smp: sc.e1().samples())
@@ -4616,9 +4617,9 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinForever_Real_C8)
     spec.roles = {restoredRole("A", SizeRole::Big, 256 * kMiB),
                   restoredRole("B", SizeRole::Big, 16 * kMiB)};
     // URL-scoped: every reconnect of A is held again until its invalidation. Armed once all C
-    // connections of A have bytes in flight (else INVALID_STAGING).
-    spec.silences = {allConnsInFlight(
-        poolRateGated(relaySilence("A", holdBothGreenArm(), /*healOnFire=*/false)))};
+    // connections of A are open (else INVALID_STAGING); the hold fills them.
+    spec.silences = {
+        allConnsOpen(poolRateGated(relaySilence("A", holdBothGreenArm(), /*healOnFire=*/false)))};
     spec.useRelay = true;
     spec.gateCapBps = kForeverGateCapBps;
     spec.expect = {'R', 'R', '-', 'G'};
@@ -4894,7 +4895,7 @@ ScenarioSpec foreverReal(const std::string& cell, const int conns, const ::sdk_t
     spec.conns = conns;
     spec.roles = {restoredRole("A", SizeRole::Big, 256 * kMiB),
                   restoredRole("B", SizeRole::Big, 16 * kMiB)};
-    spec.silences = {allConnsInFlight(poolRateGated(relaySilence("A", arm, /*healOnFire=*/false)))};
+    spec.silences = {allConnsOpen(poolRateGated(relaySilence("A", arm, /*healOnFire=*/false)))};
     spec.useRelay = true;
     spec.gateCapBps = kForeverGateCapBps;
     spec.expect = {'R', 'R', '-', 'G'};
