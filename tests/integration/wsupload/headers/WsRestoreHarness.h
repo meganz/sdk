@@ -194,6 +194,10 @@ bool fetchRestoreSnapshotTimed(::mega::MegaApi& api, TimedSnapshot& out, int tim
 bool resetHighWaterMarks(::mega::MegaApi& api, int timeoutSeconds = 10);
 // True if a refresh was launched.
 bool forceRefreshPools(::mega::MegaApi& api, int timeoutSeconds = 10);
+// Re-applies the engine's connection limit to every non-retiring pool (UploadEngine::
+// setMaxConnections starts the missing workers). MegaApi::setMaxConnections cannot do this: the
+// client returns early when the value is unchanged.
+bool rearmEnginePools(::mega::MegaApi& api, int conns, int timeoutSeconds = 10);
 // stop() then start() of the engine, on the client thread. True once it returned.
 bool restartEngine(::mega::MegaApi& api, int timeoutSeconds = 30);
 

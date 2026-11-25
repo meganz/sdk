@@ -339,6 +339,48 @@ inline RelaunchOptions splitRelaunch()
     return opt;
 }
 
+// A forced refresh can re-activate a retired class pool whose worker threads have already exited
+// ("retargeting idle pool URL"); the product leaves it without a worker, so it never picks the
+// next file of its class. The class pools E1 shows without a worker (not pinned, not retiring,
+// targetConns == 0).
+inline unsigned threadlessClassPools(::mega::MegaApi& api)
+{
+    unsigned n = 0;
+    Snapshot s;
+    if (fetchRestoreSnapshot(api, s, 10) && s.found)
+    {
+        for (const auto& p: s.pools)
+        {
+            n += !p.pinned && !p.retiring && p.targetConns == 0 ? 1u : 0u;
+        }
+    }
+    return n;
+}
+
+// Re-arms such pools at the engine (rearmEnginePools with the caller's limit `conns`), only when
+// E1 shows one, and prints how many there were and how many are left (must be 0) on a `marker`
+// line ("[R6775_STAGE]" while staging). Returns the count found before the re-arm. Called on every
+// poll of a wait for a file to bind, so a pool that lost its worker is repaired within one poll,
+// whichever refresh caused it.
+inline unsigned rearmClassPools(::mega::MegaApi& api,
+                                const std::string& marker,
+                                const std::string& cell,
+                                const std::size_t i,
+                                const int conns)
+{
+    const unsigned noWorker = threadlessClassPools(api);
+    if (noWorker == 0)
+    {
+        return 0;
+    }
+    const bool ok = rearmEnginePools(api, conns);
+    const unsigned after = threadlessClassPools(api);
+    printLine(marker + " cell=" + cell + " i=" + std::to_string(i) + " re-armed " +
+              std::to_string(noWorker) + " class pool(s) a refresh left without a worker" +
+              (ok ? "" : " (engine call failed)") + " threadlessAfter=" + std::to_string(after));
+    return noWorker;
+}
+
 class RestoreDriver
 {
 public:
@@ -493,9 +535,10 @@ public:
                     heldSiblings.push_back(mFiles[j].tag1);
                 }
             }
+            (void)rearmClassPools(api(), "[R6775_STAGE]", mCell, i, 1);
             api().startUpload(path_u8string(f.path), folderNode.get(), nullptr, &options, nullptr);
             WsUploadTransferSnapshot snap;
-            bool bound = waitForUrl(f.name, 60, snap);
+            bool bound = waitForUrl(f.name, 60, snap, i);
             if (!bound && g == groupUrl.end())
             {
                 // A file queued just after the class pools were closed as idle can wait for the
@@ -503,11 +546,11 @@ public:
                 printLine("[R6775_STAGE] cell=" + mCell + " i=" + std::to_string(i) +
                           " no pool URL after 60 s: forcing a pool refresh");
                 (void)forceRefreshPools(api(), 30);
-                bound = waitForUrl(f.name, 90, snap);
+                bound = waitForUrl(f.name, 90, snap, i);
             }
             else if (!bound)
             {
-                bound = waitForUrl(f.name, 60, snap);
+                bound = waitForUrl(f.name, 60, snap, i);
             }
             for (const int tag: heldSiblings)
             {
@@ -1115,13 +1158,17 @@ public:
     }
 
 private:
+    // Staged file i (stage() runs at 1 connection per pool): every poll also re-arms a class pool
+    // a refresh left without a worker (rearmClassPools), whenever that refresh happened.
     bool waitForUrl(const std::string& name,
                     const int timeoutSeconds,
-                    WsUploadTransferSnapshot& out)
+                    WsUploadTransferSnapshot& out,
+                    const std::size_t i)
     {
         const auto t0 = Clock::now();
         while (msSince(t0) < timeoutSeconds * 1000LL)
         {
+            (void)rearmClassPools(api(), "[R6775_STAGE]", mCell, i, 1);
             const auto snaps = snapshotsByName(api(), 30);
             const auto it = snaps.find(name);
             if (it != snaps.end() && it->second.wsFileno > 0 &&

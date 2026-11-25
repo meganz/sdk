@@ -506,6 +506,17 @@ bool forceRefreshPools(::mega::MegaApi& api, const int timeoutSeconds)
                           });
 }
 
+bool rearmEnginePools(::mega::MegaApi& api, const int conns, const int timeoutSeconds)
+{
+    return onClientEngine(api,
+                          timeoutSeconds,
+                          [conns](::mega::ws::UploadEngine& engine)
+                          {
+                              engine.setMaxConnections(static_cast<unsigned char>(conns));
+                              return true;
+                          });
+}
+
 bool restartEngine(::mega::MegaApi& api, const int timeoutSeconds)
 {
     // The engine's stop()/start() are client-thread operations: run both there, then kick the

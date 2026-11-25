@@ -605,9 +605,11 @@ void runI6(::SdkTest& t)
     for (int i = 0; i < kFiles; ++i)
     {
         api.startUpload(names[static_cast<std::size_t>(i)], root.get(), nullptr, &options, nullptr);
+        // Every poll also re-arms a class pool a refresh left without a worker (I6 runs at 1).
         const bool bound = ::SdkTest::WaitFor(
-            [&api, &names, &finishes, i]()
+            [&api, &names, &finishes, &cell, i]()
             {
+                (void)rearmClassPools(api, "[R6775_I6]", cell, static_cast<std::size_t>(i), 1);
                 const auto& n = names[static_cast<std::size_t>(i)];
                 const auto snaps = snapshotsByName(api, 5);
                 const auto it = snaps.find(n);
