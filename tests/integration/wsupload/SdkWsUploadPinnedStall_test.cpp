@@ -244,6 +244,31 @@ long long episodeWindowOf(StallScenario& sc, const std::string& id, const long l
     return publishedWindowMs(sc, sc.file(id).urlh).value_or(fallbackMs);
 }
 
+// The window a target's episodes run on, for a wait's cap: the largest window the build published
+// for the target's pool since the target was armed (before the arm a restored pool publishes the
+// cold floor / engine-0 window, which no episode runs on). A later smaller window (a reconnect)
+// or a sample without one must not shorten a wait that earlier episodes need; `fallbackMs` only
+// applies until the first published window. One instance per wait (captured by reference in its
+// cap).
+struct MaxPublishedWindow
+{
+    std::optional<long long> maxMs;
+
+    long long operator()(StallScenario& sc, const std::string& id, const long long fallbackMs)
+    {
+        const auto armed = sc.armedAt(id);
+        const auto last = sc.e1().last();
+        if (armed && last && last->t >= *armed)
+        {
+            if (const auto w = pinnedWindowMs(last->s, sc.file(id).urlh))
+            {
+                maxMs = maxMs && *maxMs > *w ? maxMs : w;
+            }
+        }
+        return maxMs.value_or(fallbackMs);
+    }
+};
+
 // A cap that never cuts a target's never window short: capMs, or the time from `t0` to its
 // silence start plus its never window (re-evaluated as the build publishes its window).
 std::function<long long()> neverCap(StallScenario& sc,
@@ -1067,9 +1092,10 @@ bool runForeverCell(StallScenario& sc, const int conns, const bool coldWindow = 
     const RoleFile a = sc.file("A");
     // 3 (w + H) + 60 s, H bounded by 10 s here.
     const long long w0 = coldWindow ? kColdWindowMs : ackStallW0Ms();
-    const auto capMs = [&sc, w0]()
+    MaxPublishedWindow capWindow;
+    const auto capMs = [&sc, w0, &capWindow]()
     {
-        return 3 * (episodeWindowOf(sc, "A", w0) + 10000) + 60000 + 60000;
+        return 3 * (capWindow(sc, "A", w0) + 10000) + 60000 + 60000;
     };
     (void)waitQuietShifted(
         sc,
@@ -1179,7 +1205,8 @@ bool runForeverCell(StallScenario& sc, const int conns, const bool coldWindow = 
               " episode1Open=" + std::to_string(episode1Open) +
               " maxEpisode=" + std::to_string(maxEpisode) + " L3=" + std::to_string(l3) +
               " invalidations=" + std::to_string(inv.size()) +
-              " timeToL3Ms=" + std::to_string(timeToL3Ms);
+              " timeToL3Ms=" + std::to_string(timeToL3Ms) + " capWindowMaxMs=" +
+              (capWindow.maxMs ? std::to_string(*capWindow.maxMs) : std::string("-"));
     // Restart on a fresh URL and completion (an idle budget: a slow agent that keeps moving does
     // not run it out).
     const bool done = waitAllFinished(sc, 180000);
@@ -3719,10 +3746,11 @@ bool runNoProgressCell(StallScenario& sc)
     // The cap grows by as much as A's quiet anchor moved before its first fire (waitQuietShifted),
     // and covers 3 (w + H) + 60 s on the window the build publishes (L2).
     long long shiftMs = 0;
-    const auto capMs = [&sc]()
+    MaxPublishedWindow capWindow;
+    const auto capMs = [&sc, &capWindow]()
     {
         return std::max<long long>(170000,
-                                   3 * (episodeWindowOf(sc, "A", ackStallW0Ms()) + 10000) + 60000);
+                                   3 * (capWindow(sc, "A", ackStallW0Ms()) + 10000) + 60000);
     };
     while (msSince(t0) < capMs() + shiftMs && sc.events().invalidationsOf(a.urlh).empty())
     {
@@ -3841,6 +3869,8 @@ bool runQuitCell(StallScenario& sc, const QuitAt when)
             break;
         }
         case QuitAt::AtInvalidation:
+        {
+            MaxPublishedWindow capWindow;
             reached = waitQuietShifted(
                 sc,
                 {"A"},
@@ -3854,11 +3884,12 @@ bool runQuitCell(StallScenario& sc, const QuitAt when)
                     }
                     return !inv.empty();
                 },
-                [&sc]()
+                [&sc, &capWindow]()
                 {
-                    return 3 * (episodeWindowOf(sc, "A", ackStallW0Ms()) + 10000) + 120000;
+                    return 3 * (capWindow(sc, "A", ackStallW0Ms()) + 10000) + 120000;
                 });
             break;
+        }
     }
     CELLSB_REQUIRE_VALID(sc, "A");
     if (!reached)
