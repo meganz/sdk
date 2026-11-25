@@ -4572,4 +4572,30 @@ using namespace mega;
     }
 }
 
+#pragma mark - Pinned items
+
+- (void)pinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->pinNode(nodeHandle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)unpinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->unpinNode(nodeHandle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)resetPinnedItemsWithOrderedHandles:(MEGAHandleList *)orderedHandles delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->resetPinnedItems(orderedHandles.getCPtr, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)pinnedItemsWithDelegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->getPinnedItems([self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
 @end

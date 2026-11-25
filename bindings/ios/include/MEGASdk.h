@@ -72,6 +72,8 @@
 #import "MEGACancelSubscriptionReasonList.h"
 #import "MEGATotpTokenGenResult.h"
 #import "MEGAUploadOptions.h"
+#import "MEGAPinnedItem.h"
+#import "MEGAPinnedItemList.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -161,7 +163,8 @@ typedef NS_ENUM(NSInteger, MEGAUserAttribute) {
     MEGAUserAttributeContentConsumptionPreferences = 39, // private - byte array - versioned (content consumption preferences)
     MEGAUserAttributeLastReadNotification    = 44, // private - char array
     MEGAUserAttributeS4                      = 48, // private - non-encrypted - char array
-    MEGAUserAttributeS4Container             = 49  // private - non-encrypted - char array
+    MEGAUserAttributeS4Container             = 49, // private - non-encrypted - char array
+    MEGAUserAttributePinnedItems             = 54  // private - encrypted - byte array (TLV) - versioned
 };
 
 typedef NS_ENUM(NSInteger, MEGANodeAttribute) {
@@ -10614,6 +10617,102 @@ typedef NS_ENUM(NSInteger, PasswordManagerNodeType) {
  * @param delegate MEGARequestDelegate to track this request.
  */
 - (void)setLastPurgeAcknowledgedWithTimestamp:(int64_t)timestamp delegate:(id<MEGARequestDelegate>)delegate;
+
+#pragma mark - Pinned items
+
+/// Pin a node
+///
+/// Pinned items are stored per account, so they are shared by every session of the account.
+/// Changes are reported through [MEGADelegate onUsersUpdate:userList:] or
+/// [MEGAGlobalDelegate onUsersUpdate:userList:] with MEGAUserChangeTypePinnedItems.
+///
+/// A new item is added after the ones already pinned. Pinning a node that is already pinned
+/// succeeds without writing anything and keeps the existing order.
+///
+/// The associated request type with this request is MEGARequestTypeSetAttrUser.
+/// Valid data in the MEGARequest object received on callbacks:
+/// - [MEGARequest paramType] - Returns the user attribute type of the pinned items
+/// - [MEGARequest nodeHandle] - Returns the handle of the node to pin
+///
+/// On the onRequestFinish error, the error code associated to the MEGAError can be:
+/// - MEGAErrorTypeApiEArgs - handle is not a valid node handle
+/// - MEGAErrorTypeApiENoent - The handle is not already pinned and the node does not exist
+/// - MEGAErrorTypeApiETooMany - The maximum number of pinned items has been reached
+/// - MEGAErrorTypeApiEAccess - There is no logged-in account
+/// - MEGAErrorTypeApiEExpired - The cached pinned items were stale, so nothing was stored.
+/// Read the list again after MEGAUserChangeTypePinnedItems and decide whether to retry.
+///
+/// @param nodeHandle Handle of the node to pin
+/// @param delegate MEGARequestDelegate to track this request
+- (void)pinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate;
+
+/// Unpin a node
+///
+/// The other pinned items are kept. Unpinning a node that is not pinned succeeds without writing anything.
+/// Use MEGAPinnedItem.nodeHandle to unpin an item whose node is gone.
+///
+/// The associated request type with this request is MEGARequestTypeSetAttrUser.
+/// Valid data in the MEGARequest object received on callbacks:
+/// - [MEGARequest paramType] - Returns the user attribute type of the pinned items
+/// - [MEGARequest nodeHandle] - Returns the handle of the node to unpin
+///
+/// On the onRequestFinish error, the error code associated to the MEGAError can be:
+/// - MEGAErrorTypeApiEArgs - handle is not a valid node handle
+/// - MEGAErrorTypeApiEAccess - There is no logged-in account
+/// - MEGAErrorTypeApiEExpired - The cached pinned items were stale, so nothing was stored.
+/// Read the list again after MEGAUserChangeTypePinnedItems and decide whether to retry.
+///
+/// @param nodeHandle Handle of the node to unpin
+/// @param delegate MEGARequestDelegate to track this request
+- (void)unpinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate;
+
+/// Replace the whole set of pinned items
+///
+/// This is how the order is changed: the position of each item is the position of its handle
+/// in orderedHandles. An item that is already pinned keeps its timestamp. Handles left out are
+/// unpinned, so an empty list removes every pinned item.
+///
+/// The associated request type with this request is MEGARequestTypeSetAttrUser.
+/// Valid data in the MEGARequest object received on callbacks:
+/// - [MEGARequest paramType] - Returns the user attribute type of the pinned items
+/// - [MEGARequest megaHandleArray] - Returns the requested order
+///
+/// On the onRequestFinish error, the error code associated to the MEGAError can be:
+/// - MEGAErrorTypeApiEArgs - orderedHandles is nil, or contains an invalid handle, or a handle repeated
+/// either literally or by naming the same file as another handle
+/// - MEGAErrorTypeApiENoent - A handle that is not already pinned does not refer to an existing node
+/// - MEGAErrorTypeApiETooMany - More handles were given than may be pinned at a time
+/// - MEGAErrorTypeApiEAccess - There is no logged-in account
+/// - MEGAErrorTypeApiEExpired - The cached pinned items were stale, so nothing was stored.
+/// Read the list again after MEGAUserChangeTypePinnedItems before sending a new order. Do not retry the same order.
+///
+/// @param orderedHandles Handles to pin, in the order they should be shown
+/// @param delegate MEGARequestDelegate to track this request
+- (void)resetPinnedItemsWithOrderedHandles:(nullable MEGAHandleList *)orderedHandles delegate:(id<MEGARequestDelegate>)delegate;
+
+/// Get the pinned items, in the order chosen by the user
+///
+/// Read the list:
+/// - the first time, no earlier than the [MEGASdk fetchNodes] completion;
+/// - after [MEGADelegate onUsersUpdate:userList:] with MEGAUserChangeTypePinnedItems;
+/// - after [MEGADelegate onNodesUpdate:nodeList:], because MEGAPinnedItem.node and
+/// MEGAPinnedItem.accessible are snapshots and a node change gives no MEGAUserChangeTypePinnedItems.
+///
+/// An empty list means that nothing is pinned.
+///
+/// The associated request type with this request is MEGARequestTypeGetAttrUser.
+/// Valid data in the MEGARequest object received on callbacks:
+/// - [MEGARequest paramType] - Returns the user attribute type of the pinned items
+///
+/// Valid data in the MEGARequest object received in onRequestFinish when the error code
+/// is MEGAErrorTypeApiOk:
+/// - [MEGARequest pinnedItemList] - Returns the list of pinned items
+///
+/// On the onRequestFinish error, the error code associated to the MEGAError can be:
+/// - MEGAErrorTypeApiEAccess - There is no logged-in account
+///
+/// @param delegate MEGARequestDelegate to track this request
+- (void)pinnedItemsWithDelegate:(id<MEGARequestDelegate>)delegate;
 
 @end
 

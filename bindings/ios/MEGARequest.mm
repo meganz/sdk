@@ -42,6 +42,7 @@
 #import "MEGANetworkConnectivityTestResults+init.h"
 #import "MEGANotificationList+init.h"
 #import "MEGAIntegerList+init.h"
+#import "MEGAPinnedItemList+init.h"
 
 using namespace mega;
 
@@ -297,7 +298,12 @@ using namespace mega;
     if (!self.megaRequest) {
         return nil;
     }
-    MEGAHandleList *handleList = [MEGAHandleList.alloc initWithMegaHandleList:self.megaRequest->getMegaHandleList()->copy() cMemoryOwn:YES];
+    // A request rejected for its arguments can carry no list at all.
+    MegaHandleList *handles = self.megaRequest->getMegaHandleList();
+    if (!handles) {
+        return nil;
+    }
+    MEGAHandleList *handleList = [MEGAHandleList.alloc initWithMegaHandleList:handles->copy() cMemoryOwn:YES];
     NSMutableArray<NSNumber *> *handleArray = [NSMutableArray.alloc initWithCapacity:handleList.size];
     for (int i = 0; i < handleList.size; i++) {
         [handleArray addObject:[NSNumber numberWithUnsignedLongLong:[handleList megaHandleAtIndex:i]]];
@@ -333,6 +339,15 @@ using namespace mega;
     }
 
     return backupInfoMutableArray;
+}
+
+- (nullable MEGAPinnedItemList *)pinnedItemList {
+    if (!self.megaRequest) {
+        return nil;
+    }
+    // Null on other request types and when getPinnedItems failed.
+    MegaPinnedItemList *pinnedItemList = self.megaRequest->getMegaPinnedItemList();
+    return pinnedItemList ? [[MEGAPinnedItemList alloc] initWithMegaPinnedItemList:pinnedItemList->copy() cMemoryOwn:YES] : nil;
 }
 
 - (nullable MEGASet *)set {

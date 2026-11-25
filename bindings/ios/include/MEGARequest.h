@@ -38,6 +38,7 @@
 #import "MEGANetworkConnectivityTestResults.h"
 #import "MEGAVPNRegion.h"
 #import "MEGANotificationList.h"
+#import "MEGAPinnedItemList.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -674,6 +675,16 @@ NS_SWIFT_SENDABLE
 /// - [MEGASdk getBackupInfo:]
 ///
 @property (readonly, nonatomic, nullable) NSArray<MEGABackupInfo *> *backupInfoList;
+
+/// List of the pinned items, in the order chosen by the user
+///
+/// This value is valid for these requests:
+///
+/// - [MEGASdk pinnedItemsWithDelegate:]
+///
+/// Read it only when the error code is MEGAErrorTypeApiOk. It is nil for other requests and when the request failed.
+///
+@property (readonly, nonatomic, nullable) MEGAPinnedItemList *pinnedItemList;
 
 /**
  * @brief Returns a MEGASet explicitly fetched from online API (typically using 'aft' command)
