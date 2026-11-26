@@ -318,6 +318,9 @@ public:
     // second returns the file's send head (-1 if t is not tracked).
     bool applyConfirmedChunkMacForTesting(Transfer& t, m_off_t pos, const chunkmac_map& macs);
     m_off_t headPosForTesting(Transfer& t) const;
+    // SDK-6860 unit-test seam: the transfer nextEligible() picks for a pool of sizes [min, max)
+    // that is not bound to any file (no preflight, no pool binding); takes uploadMutex.
+    Transfer* nextEligibleForTesting(m_off_t min, m_off_t max);
 
     // Release-safe per-iter throttle snapshot consumed by the bench framework
     // (`tests/integration/bench_framework/`). Atomically swaps the underlying

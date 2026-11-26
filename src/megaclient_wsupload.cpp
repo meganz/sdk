@@ -877,7 +877,20 @@ void MegaClient::installWsEngineCallbacks()
 
                 // Verify local file consistency before updating transfer state/conters,
                 // so final completion only happens after verification succeeds.
-                const WsVerifyResult verifyResult = c.wsVerifyUploadUnchanged(tt, committer);
+                WsVerifyResult verifyResult = c.wsVerifyUploadUnchanged(tt, committer);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                {
+                    std::function<bool(int)> verifyHold;
+                    {
+                        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+                        verifyHold = globalMegaTestHooks.onWsUploadVerifyHold;
+                    }
+                    if (verifyHold && verifyHold(tt.tag))
+                    {
+                        verifyResult = WsVerifyResult::TransientError;
+                    }
+                }
+#endif
                 if (verifyResult == WsVerifyResult::TransientError)
                 {
                     c.wsScheduleVerifyUpload(tt);

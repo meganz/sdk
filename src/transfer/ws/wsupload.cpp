@@ -436,6 +436,13 @@ m_off_t UploadEngine::headPosForTesting(Transfer& t) const
     return (it == pImpl->files.end() || !it->second) ? -1 : it->second->headPos();
 }
 
+Transfer* UploadEngine::nextEligibleForTesting(const m_off_t min, const m_off_t max)
+{
+    std::lock_guard<std::mutex> g(pImpl->uploadMutex);
+    WsUploadFile* const f = pImpl->nextEligible(min, max, nullptr, nullptr);
+    return f ? &f->transfer() : nullptr;
+}
+
 void UploadEngine::kick()
 {
     pImpl->kick();
