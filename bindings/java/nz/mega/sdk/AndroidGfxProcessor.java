@@ -54,7 +54,8 @@ public class AndroidGfxProcessor extends MegaGfxProcessor {
                 ".arw.bay.crw.cr2.cap.dcs.dcr.dng.drf.eip.erf.fff.iiq.k25.kdc.mdc.mef.mos.mrw" +
                 ".nef.nrw.obm.orf.pef.ptx.pxn.r3d.raf.raw.rwl.rw2.rwz.sr2.srf.srw.x3f.ras.tga" +
                 ".xbm.xpm.jp2.j2k.jpf.jpx.webp" +
-                ".cur.heic.jc2.pnm.psd.tif.tiff.3g2.3gp.avi.m4v.mov.mp4.mqv.qt.jxl.avif.pdf.";
+                ".cur.heic.jc2.pnm.psd.tif.tiff.3g2.3gp.avi.m4v.mov.mp4.mqv.qt.jxl.avif.pdf" +
+                ".heif.mkv.webm.ts.";
     }
 
     // Return null to skip extra checking
