@@ -157,6 +157,7 @@ using common::testing::Watchdog;
 using ::mega::AutoFileHandle;
 using ::testing::AnyOf;
 using ::testing::ElementsAre;
+using ::testing::IsEmpty;
 using testing::observe;
 using ::testing::UnorderedElementsAre;
 using ::testing::UnorderedElementsAreArray;
@@ -352,6 +353,12 @@ static auto fetchBarrier(File file) -> std::future<FileResult>;
 
 // Flush a file's modified content to the cloud.
 static auto flush(File file, bool cancelOnWrite) -> std::future<FileResult>;
+
+// Retrieve the ID of each row in one of the service's database tables.
+static FileIDVector idsInDatabase(const LocalPath& databasePath, const std::string& table);
+
+// Mark every file in the service's database as removed.
+static void markRemovedInDatabase(const LocalPath& databasePath);
 
 // Read some content from the specified file.
 static auto read(File file,
@@ -2423,6 +2430,232 @@ TEST_F(FileServiceTests, purge_foreign_file_succeeds)
 
     // Make sure the file's been purged from the service.
     ASSERT_EQ(client->fileOpen(*id).errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_FILE_DOESNT_EXIST);
+}
+
+// Check that the startup purge of removed files purges every removed file
+// it can, keeps the removed files whose data it couldn't remove from storage,
+// purges those too once their data can be removed and never touches a file
+// that hasn't been removed.
+//
+// The test creates eight files, two of each of the following kinds:
+// - Gone: removed, and the file's cache file is deleted before the service
+//   starts.
+// - Blocked: removed, and the file's cache file is replaced by a directory
+//   that isn't empty, which the service can't unlink.
+// - Removable: removed, and the file's cache file is left on disk.
+// - Kept: not removed, and the file's cache file is left on disk.
+//
+// One file of each kind is a local file, which has a synthetic ID, and the
+// other is a cloud file opened by handle, which doesn't. Only the synthetic
+// IDs of purged files should ever be returned to the service's pool of free
+// IDs.
+//
+// The test then proceeds as follows:
+// 1. Log in, create the files and log out, keeping the session alive.
+// 2. Mark every file but the kept files as removed directly in the database,
+//    as if the service had stopped before it could purge them, and arrange
+//    each file's cache file as described above.
+// 3. Log in so that the service purges removed files as it starts, then log
+//    out. Only the blocked and kept files should remain in the database and
+//    on disk and only the synthetic IDs of the gone and removable files
+//    should be free.
+// 4. Replace each blocked file's directory with a regular file so that the
+//    service can remove it.
+// 5. Log in and out again. Only the kept files should remain in the database
+//    and on disk and only the synthetic IDs of the gone, blocked and
+//    removable files should be free.
+TEST_F(FileServiceTests, purge_removed_files_on_startup_succeeds)
+{
+    // Convenience.
+    namespace fs = std::filesystem;
+
+    using common::Database;
+
+    // What kinds of file are we creating?
+    enum Kind : std::size_t
+    {
+        // Removed, cache file is already gone.
+        GONE,
+        // Removed, cache file can't be removed.
+        BLOCKED,
+        // Removed, cache file can be removed.
+        REMOVABLE,
+        // Not removed.
+        KEPT,
+        NUM_KINDS
+    }; // Kind
+
+    // How many files of each kind should we create?
+    constexpr std::size_t count = 2;
+
+    // What kind of file is the file at index?
+    auto kindOf = [&](std::size_t index)
+    {
+        return static_cast<Kind>(index / count);
+    }; // kindOf
+
+    // Create a client we can safely logout.
+    auto client = CreateClient("file_service_" + randomName());
+    ASSERT_TRUE(client);
+
+    // Log the client in.
+    ASSERT_EQ(client->login(0), API_OK);
+
+    // Where is the service storing its database?
+    const auto databasePath = client->fileService().databasePath();
+    ASSERT_EQ(databasePath.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Create our files and figure out where their data is being stored.
+    //
+    // Every other file is a cloud file, which doesn't have a synthetic ID.
+    FileIDVector ids;
+    std::vector<fs::path> paths;
+
+    // The files that should be in the database after the first purge and
+    // the synthetic IDs that it should free.
+    FileIDVector remainingIDs0;
+    FileIDVector freedIDs0;
+
+    // The same for the second purge.
+    FileIDVector remainingIDs1;
+    FileIDVector freedIDs1;
+
+    for (std::size_t i = 0; i < count * NUM_KINDS; ++i)
+    {
+        const auto cloud = i % 2 != 0;
+        const auto kind = kindOf(i);
+
+        NodeHandle handle;
+
+        // Upload a file for us to open.
+        if (cloud)
+        {
+            auto uploaded = client->upload(randomBytes(512), randomName(), mRootHandle);
+            ASSERT_EQ(uploaded.errorOr(API_OK), API_OK);
+
+            handle = *uploaded;
+        }
+
+        auto file = cloud ? client->fileOpen(handle) : client->fileCreate();
+        ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+        // Only local files have synthetic IDs.
+        const auto id = file->info().id();
+        ASSERT_EQ(synthetic(id), !cloud);
+
+        const auto path = client->fileService().userFilePath(id);
+        ASSERT_EQ(path.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+        ids.emplace_back(id);
+        paths.emplace_back(Path(*path).path());
+
+        // Kept files are never purged.
+        if (kind == KEPT)
+        {
+            remainingIDs0.emplace_back(id);
+            remainingIDs1.emplace_back(id);
+            continue;
+        }
+
+        // Blocked files can't be purged until they're unblocked.
+        if (kind == BLOCKED)
+            remainingIDs0.emplace_back(id);
+        else if (!cloud)
+            freedIDs0.emplace_back(id);
+
+        if (!cloud)
+            freedIDs1.emplace_back(id);
+    }
+
+    // Retrieve the client's session token.
+    const auto session = client->sessionToken();
+    ASSERT_EQ(session.errorOr(API_OK), API_OK);
+
+    // Log the client out, taking care to keep our session alive.
+    ASSERT_EQ(client->logout(true), API_OK);
+
+    // Mark every file but the kept files as removed behind the service's back.
+    markRemovedInDatabase(*databasePath);
+
+    {
+        Database database(logger(), *databasePath);
+
+        auto query = database.query();
+
+        query = "update files set removed = 0 where id = :id";
+
+        for (std::size_t i = 0; i < ids.size(); ++i)
+        {
+            if (kindOf(i) != KEPT)
+                continue;
+
+            query.param(":id").set(ids[i]);
+            query.execute();
+            query.reset();
+        }
+    }
+
+    for (std::size_t i = 0; i < paths.size(); ++i)
+    {
+        const auto& path = paths[i];
+        const auto kind = kindOf(i);
+
+        ASSERT_TRUE(fs::exists(path));
+
+        // This file's cache file should be left on disk.
+        if (kind == REMOVABLE || kind == KEPT)
+            continue;
+
+        ASSERT_TRUE(fs::remove(path));
+
+        // This file's cache file can't be removed: a directory that isn't
+        // empty can't be unlinked.
+        if (kind == BLOCKED)
+        {
+            ASSERT_TRUE(fs::create_directories(path / "blocker"));
+        }
+    }
+
+    // Log the client back in: the service purges what it can as it starts.
+    ASSERT_EQ(client->login(*session), API_OK);
+
+    // Log the client out again so that we can safely inspect the database.
+    ASSERT_EQ(client->logout(true), API_OK);
+
+    // Only the blocked and kept files should be in the database.
+    EXPECT_THAT(idsInDatabase(*databasePath, "files"), UnorderedElementsAreArray(remainingIDs0));
+
+    // Only the synthetic IDs of the purged files should be free for reuse.
+    EXPECT_THAT(idsInDatabase(*databasePath, "file_ids"), UnorderedElementsAreArray(freedIDs0));
+
+    for (std::size_t i = 0; i < paths.size(); ++i)
+    {
+        const auto kind = kindOf(i);
+
+        // Only the blocked and kept files' data should be on disk.
+        EXPECT_EQ(fs::exists(paths[i]), kind == BLOCKED || kind == KEPT);
+
+        if (kind != BLOCKED)
+            continue;
+
+        // Make sure the service can remove this file's cache file.
+        ASSERT_GT(fs::remove_all(paths[i]), 0u);
+        ASSERT_TRUE(std::ofstream(paths[i]).is_open());
+    }
+
+    // Log the client back in: the service can now purge the blocked files.
+    ASSERT_EQ(client->login(*session), API_OK);
+    ASSERT_EQ(client->logout(true), API_OK);
+
+    // Only the kept files should be in the database.
+    EXPECT_THAT(idsInDatabase(*databasePath, "files"), UnorderedElementsAreArray(remainingIDs1));
+
+    // Only the synthetic IDs of the purged files should be free for reuse.
+    EXPECT_THAT(idsInDatabase(*databasePath, "file_ids"), UnorderedElementsAreArray(freedIDs1));
+
+    // And only the kept files' data should be on disk.
+    for (std::size_t i = 0; i < paths.size(); ++i)
+        EXPECT_EQ(fs::exists(paths[i]), kindOf(i) == KEPT);
 }
 
 TEST_F(FileServiceTests, read_cancel_on_client_logout_succeeds)
@@ -7403,6 +7636,43 @@ auto flush(File file, bool cancelOnWrite) -> std::future<FileResult>
 
     // Return waiter to our caller.
     return waiter;
+}
+
+FileIDVector idsInDatabase(const LocalPath& databasePath, const std::string& table)
+{
+    // Convenience.
+    using common::Database;
+
+    // Open the service's database.
+    Database database(logger(), databasePath);
+
+    // Retrieve the ID of each row in the table.
+    auto query = database.query();
+
+    query = "select id from " + table;
+
+    FileIDVector ids;
+
+    for (query.execute(); query; ++query)
+        ids.emplace_back(query.field("id").get<FileID>());
+
+    // Return the IDs to our caller.
+    return ids;
+}
+
+void markRemovedInDatabase(const LocalPath& databasePath)
+{
+    // Convenience.
+    using common::Database;
+
+    // Open the service's database.
+    Database database(logger(), databasePath);
+
+    // Mark every file as removed.
+    auto query = database.query();
+
+    query = "update files set removed = 1";
+    query.execute();
 }
 
 auto read(File file,
