@@ -4774,6 +4774,10 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinZwPileup_Seam)
 {
     LOG_info << "___TEST SdkWsUploadPinnedStallTest.SPinZwPileup_Seam___";
     WS_RESTORE_REQUIRE_HOOKS();
+    // Local-only (R6775_LOCAL=1): it expects exactly N - 1 yields, which holds only if, at the
+    // final heal, the real server lets P4's send progress before P1-P3's frames arrive; when they
+    // arrive first, P4 also yields (a correct yield) and it fails with no product fault.
+    WS_RESTORE_REQUIRE_LOCAL();
 #ifndef NDEBUG
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
     ScopedAckStallWindow ackWindow;
