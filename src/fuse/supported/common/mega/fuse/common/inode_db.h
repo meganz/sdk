@@ -36,6 +36,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -184,11 +185,17 @@ class InodeDB final: public common::Lockable<InodeDB>, public common::NodeEventO
         common::Query mSetNameParentHandleByID;
     }; // Queries
 
+    // Instantiates a new inode from a node's description.
+    using InodeBuilder = std::function<InodePtr(const common::NodeInfo&)>;
+
     // Add a new inode to the index.
-    InodeRef add(InodePtr (InodeDB::*build)(const common::NodeInfo&), const common::NodeInfo& info);
+    InodeRef add(const InodeBuilder& build, const common::NodeInfo& info);
 
     // Add a new inode to the index based on a node's description.
     InodeRef add(const common::NodeInfo& info, const AnyLockSet& locks);
+
+    // Add a file inode to the index, given the ID the file's been assigned.
+    InodeRef addFileInode(const common::NodeInfo& info, InodeID id, const AnyLockSet& locks);
 
     // Add a new file to the database.
     auto addFile(const std::string& name, NodeHandle parentHandle, common::Transaction& transaction)
@@ -198,7 +205,7 @@ class InodeDB final: public common::Lockable<InodeDB>, public common::NodeEventO
     InodePtr buildDirectory(const common::NodeInfo& info);
 
     // Instantiate a new file inode.
-    InodePtr buildFile(const common::NodeInfo& info);
+    InodePtr buildFile(InodeID id, const common::NodeInfo& info);
 
     // Try and retrieve a reference to a parent's child.
     InodeRef child(const DirectoryInode& parent, const std::string& name) const;

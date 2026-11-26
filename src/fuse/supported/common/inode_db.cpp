@@ -217,20 +217,27 @@ InodeDB::Queries::Queries(Database& database):
                                " where id = :id";
 }
 
-InodeRef InodeDB::add(InodePtr (InodeDB::*build)(const NodeInfo&), const NodeInfo& info)
+InodeRef InodeDB::add(const InodeBuilder& build, const NodeInfo& info)
 {
     // Convenience.
-    auto id = InodeID::from(info.mHandle);
     auto handle = info.mHandle;
 
     // Sanity.
     assert(build);
     assert(!handle.isUndef());
     assert(!mByHandle.count(handle));
-    assert(!mByID.count(id));
 
     // Instantiate a new inode.
-    auto ptr = (this->*build)(info);
+    auto ptr = build(info);
+
+    // Which ID was the inode assigned?
+    //
+    // Usually the ID is derived from the node's handle but a file that
+    // was created locally and later uploaded retains its synthetic ID.
+    auto id = ptr->id();
+
+    // Sanity.
+    assert(!mByID.count(id));
 
     // Add the inode to the index.
     auto h = mByHandle.emplace(handle, ptr.get()).first;
@@ -253,18 +260,62 @@ InodeRef InodeDB::add(const NodeInfo& info, [[maybe_unused]] const AnyLockSet& l
     if (h != mByHandle.end())
         return InodeRef(h->second->accessed());
 
-    // Assume we're instantiating a file inode.
-    auto build = &InodeDB::buildFile;
+    // Instantiating a file.
+    //
+    // Usually the ID is derived from the node's handle but a file that
+    // was created locally and later uploaded retains its synthetic ID.
+    // The File Service owns that mapping so the file keeps the same ID
+    // however it's reached.
+    if (!info.mIsDirectory)
+        return addFileInode(info, map(info.mHandle), locks);
 
-    // Actually instantiating a directory.
-    if (info.mIsDirectory)
-        build = &InodeDB::buildDirectory;
+    // Instantiate new directory inode and add it to the index.
+    return add(
+        [this](const NodeInfo& nodeInfo)
+        {
+            return buildDirectory(nodeInfo);
+        },
+        info);
+}
 
-    // Instantiate new inode and add it to the index.
-    auto ref = const_cast<InodeDB&>(*this).add(build, info);
+InodeRef InodeDB::addFileInode(const NodeInfo& info,
+                               InodeID id,
+                               [[maybe_unused]] const AnyLockSet& locks)
+{
+    // Make sure we're holding necessary locks.
+    assert(locks.owns_lock());
 
-    // Return new inode to caller.
-    return ref;
+    // Sanity: Only a file's ID can differ from its handle.
+    assert(!info.mIsDirectory);
+    assert(id);
+
+    // Has another thread loaded this inode?
+    auto h = mByHandle.find(info.mHandle);
+
+    // Inode was loaded by another thread.
+    if (h != mByHandle.end())
+    {
+        // Sanity: A file keeps the same ID however it's reached.
+        assert(h->second->id() == id);
+
+        return InodeRef(h->second->accessed());
+    }
+
+    // Is an inode with this ID already in memory?
+    //
+    // A file created locally is in memory from the moment it's created
+    // but doesn't learn its handle until the node event describing its
+    // upload has been processed. Until then it's indexed by ID only.
+    if (auto i = mByID.find(id); i != mByID.end())
+        return InodeRef(i->second->accessed());
+
+    // Instantiate new file inode and add it to the index.
+    return add(
+        [this, id](const NodeInfo& nodeInfo)
+        {
+            return buildFile(id, nodeInfo);
+        },
+        info);
 }
 
 auto InodeDB::addFile(const std::string& name, NodeHandle parentHandle, Transaction& transaction)
@@ -299,10 +350,10 @@ InodePtr InodeDB::buildDirectory(const NodeInfo& info)
     return std::make_unique<DirectoryInode>(InodeID::from(info.mHandle), info, *this);
 }
 
-InodePtr InodeDB::buildFile(const NodeInfo& nodeInfo)
+InodePtr InodeDB::buildFile(InodeID id, const NodeInfo& nodeInfo)
 {
-    // Convenience.
-    auto id = InodeID::from(nodeInfo.mHandle);
+    // Sanity: Our caller should've mapped the node's handle to an ID.
+    assert(id);
 
     // Try and retrieve this file's local information.
     auto fileInfo = fileService().info(id);
@@ -312,6 +363,9 @@ InodePtr InodeDB::buildFile(const NodeInfo& nodeInfo)
         throw FUSEErrorF("Couldn't retrieve file information: %s: %s",
                          toString(id).c_str(),
                          toString(fileInfo.error()));
+
+    // Sanity: The File Service should agree on the file's identity.
+    assert(fileInfo->id() == id);
 
     // Return a new inode to our caller.
     return std::make_unique<FileInode>(*fileInfo, id, nodeInfo, *this);
@@ -809,7 +863,14 @@ ErrorOr<MakeInodeResult> InodeDB::makeDirectory(const platform::Mount&,
 
     // No inode has been instantiated yet.
     if (!ref)
-        ref = add(&InodeDB::buildDirectory, info);
+    {
+        ref = add(
+            [this](const NodeInfo& nodeInfo)
+            {
+                return buildDirectory(nodeInfo);
+            },
+            info);
+    }
 
     // Return result to caller.
     return std::make_tuple(std::move(ref), std::move(info));
@@ -1583,15 +1644,38 @@ InodeRef InodeDB::get(InodeID id, bool inMemoryOnly) const
     // Acquire necessary locks.
     auto locks = lockAll(client, mContext.mDatabase, *this);
 
-    // Check if the inode's in the file cache.
-    if (auto ptr = get(fileService(), id, locks))
-        return ptr;
+    // Which node, if any, is the file bound to?
+    //
+    // The File Service tracks a file's current node across uploads, for
+    // files created locally and cloud files alike. Ask it rather than
+    // deriving the handle from the ID or reading it from the database:
+    // both name the node the file was first bound to, which a later
+    // upload may have replaced.
+    //
+    // Keep the file's information alive until we're done: if the last
+    // reference is dropped, the File Service evicts it from its index and
+    // records the file's access time, and the lookup below would have to
+    // load it from the database again.
+    auto fileInfo = fileService().info(id);
 
-    // A synthetic inode should've been in the file cache.
+    if (fileInfo && !fileInfo->handle().isUndef())
+    {
+        // Is the node still present in the cloud?
+        auto info = client.get(fileInfo->handle());
+
+        // Node's been removed or the client's been logged out.
+        if (!info)
+            return InodeRef();
+
+        // Instantiate the inode and add it to the index.
+        return const_cast<InodeDB&>(*this).addFileInode(*info, id, locks);
+    }
+
+    // File was created locally and hasn't been uploaded yet.
     if (synthetic(id))
-        return InodeRef();
+        return get(fileService(), id, locks);
 
-    // Inode exists in the cloud.
+    // Not a file the File Service tracks, such as a directory.
     if (auto info = client.get(id.toHandle()))
         return const_cast<InodeDB&>(*this).add(*info, locks);
 
