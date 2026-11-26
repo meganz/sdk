@@ -1863,6 +1863,9 @@ TEST_F(SdkWsUploadRestoreTest, I7f)
 {
     LOG_info << "___TEST SdkWsUploadRestoreTest.I7f___";
     WS_RESTORE_REQUIRE_HOOKS();
+    // Local-only (R6775_LOCAL=1): it counts every pool refresh in its 45 s window, and a server
+    // distress event also refreshes pools, which fails it with no product fault.
+    WS_RESTORE_REQUIRE_LOCAL();
 #ifndef NDEBUG
     runI7f(*this);
 #endif

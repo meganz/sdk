@@ -4276,6 +4276,9 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinSlowHonour_Seam)
 {
     LOG_info << "___TEST SdkWsUploadPinnedStallTest.SPinSlowHonour_Seam___";
     WS_RESTORE_REQUIRE_HOOKS();
+    // Local-only (R6775_LOCAL=1): this cell also judges the time after its last hold, which the
+    // test does not control; a real server that stays silent there fails it with no product fault.
+    WS_RESTORE_REQUIRE_LOCAL();
 #ifndef NDEBUG
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
     ScopedAckStallWindow ackWindow;
@@ -4301,6 +4304,9 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinSlowBlockedSend_Seam)
 {
     LOG_info << "___TEST SdkWsUploadPinnedStallTest.SPinSlowBlockedSend_Seam___";
     WS_RESTORE_REQUIRE_HOOKS();
+    // Local-only (R6775_LOCAL=1): this cell also judges the time after its last hold, which the
+    // test does not control; a real server that stays silent there fails it with no product fault.
+    WS_RESTORE_REQUIRE_LOCAL();
 #ifndef NDEBUG
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
     ScopedAckStallWindow ackWindow;
@@ -4327,6 +4333,9 @@ TEST_F(SdkWsUploadPinnedStallTest, SPinIdleThenSend_Seam)
 {
     LOG_info << "___TEST SdkWsUploadPinnedStallTest.SPinIdleThenSend_Seam___";
     WS_RESTORE_REQUIRE_HOOKS();
+    // Local-only (R6775_LOCAL=1): this cell also judges the time after its last hold, which the
+    // test does not control; a real server that stays silent there fails it with no product fault.
+    WS_RESTORE_REQUIRE_LOCAL();
 #ifndef NDEBUG
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
     ScopedAckStallWindow ackWindow;
@@ -4368,6 +4377,9 @@ TEST_F(SdkWsUploadPinnedStallTest, FP_SlowRelay)
     // watchdog's rule, so the cell reports INVALID_STAGING there.
     WS_CELLSB_REQUIRE_EXTENDED();
 #endif
+    // Local-only (R6775_LOCAL=1): it registers 0 fires over the whole slow file, including periods
+    // the relay does not hold; a real server that stays silent there fails it, no product fault.
+    WS_RESTORE_REQUIRE_LOCAL();
 #ifndef NDEBUG
 #ifndef _WIN32
     // W0 = 30 s on Linux: three times the relay's slowest accept gap seen (9.1 s), still below
@@ -4566,6 +4578,9 @@ TEST_F(SdkWsUploadPinnedStallTest, SInt_Seam)
 {
     LOG_info << "___TEST SdkWsUploadPinnedStallTest.SInt_Seam___";
     WS_RESTORE_REQUIRE_HOOKS();
+    // Local-only (R6775_LOCAL=1): this cell also judges the time after its last hold, which the
+    // test does not control; a real server that stays silent there fails it with no product fault.
+    WS_RESTORE_REQUIRE_LOCAL();
 #ifndef NDEBUG
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
     ScopedAckStallWindow ackWindow;
