@@ -8,10 +8,7 @@
  *
  *        Relies on include/mega/transfer/ws/wsupload_internal.h for WsPool,
  *        SteadyTime, ScopedUnlock, WSUPLOAD_CURL_MULTI_POLL_MS and
- *        WSUPLOAD_TRACE; uses the WsPoolMgr::pinnedPoolConnectionLimit()
- *        forwarding helper (body in src/transfer/ws/wsupload.cpp) to query the
- *        pool-connection limit without pulling in UploadEngine::Impl's full
- *        definition.
+ *        WSUPLOAD_TRACE.
  *
  * (c) 2026 by MEGA Privacy Kft, Csomad, Hungary
  *
@@ -26,6 +23,9 @@
 #ifdef MEGA_USE_WSUPLOAD
 
 #include "mega/transfer/ws/ws_pool_mgr.h"
+// MEGASDK_DEBUG_TEST_HOOKS_ENABLED and the DEBUG_TEST_HOOK_* seams (WS manager poll): without
+// this include the hook guard is silently false in this TU.
+#include "mega/testhooks.h"
 
 // File-internal types shared with wsupload.cpp (WsPool, SteadyTime,
 // ScopedUnlock, WSUPLOAD_CURL_MULTI_POLL_MS, WSUPLOAD_TRACE). SDK-internal
@@ -62,9 +62,38 @@ void WsPoolMgr::curlIO(std::unique_lock<std::mutex>& lk)
     }
 
     // Don't hold the engine mutex while blocking in curl I/O.
+    dstime pollStartDs = 0;
+    dstime pollEndDs = 0;
     {
         ScopedUnlock unlock(lk);
+        pollStartDs = SteadyTime::ds();
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // SDK-6775 seam (manager thread, uploadMutex released): a test may stand for a freeze.
+        DEBUG_TEST_HOOK_WS_MANAGER_POLL();
+#endif
         (void)curl_multi_poll(curlm, nullptr, 0, WSUPLOAD_CURL_MULTI_POLL_MS, nullptr);
+        pollEndDs = SteadyTime::ds();
+    }
+
+    // SDK-6775 (uploadMutex held again): a poll that overran by a freeze. Measured inside the
+    // unlocked section only, so waiting for uploadMutex afterwards is never taken for a freeze.
+    if (pollOverrunIsFreeze(pollStartDs, pollEndDs))
+    {
+        const dstime gapDs = SteadyTime::difference(pollEndDs, pollStartDs);
+        mResumeDs = pollEndDs;
+        mFrozenTotalDs += gapDs;
+        unsigned pinnedPools = 0;
+        for (const auto& p: mPools)
+        {
+            if (p && p->mPinned)
+            {
+                ++pinnedPools;
+            }
+        }
+        if (pinnedPools)
+        {
+            LOG_info << "[WsStall] freeze gapDs=" << gapDs << " pinnedPools=" << pinnedPools;
+        }
     }
 }
 
@@ -83,15 +112,22 @@ void WsPoolMgr::ensurePinnedPool(const std::string& url)
         }
     }
 
-    // Create a dedicated pool that will only serve transfers pinned to this session URL.
-    auto pool = std::make_unique<WsPool>(std::make_pair(url, static_cast<m_off_t>(0)),
-                                         0,
-                                         mImpl,
-                                         pinnedPoolConnectionLimit());
+    // Create a dedicated pool that will only serve transfers pinned to this session URL. It
+    // starts with one parked thread and no connection: the admission pass raises it to the pool
+    // connection limit when the URL is admitted (SDK-6775).
+    auto pool = std::make_unique<WsPool>(std::make_pair(url, static_cast<m_off_t>(0)), 0, mImpl, 1);
     pool->mPinned = true;
     mPools.emplace_back(std::move(pool));
 
     bumpAllPools(SteadyTime::ds());
+}
+
+void WsPoolMgr::wakeManager()
+{
+    if (curlm)
+    {
+        (void)curl_multi_wakeup(curlm);
+    }
 }
 
 } // namespace ws
