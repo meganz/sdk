@@ -4579,6 +4579,9 @@ void MegaClient::dispatchTransfers()
                     memcpy(nexttransfer->transferkey.data(), keyctriv, SymmCipher::KEYLENGTH);
                     nexttransfer->ctriv = static_cast<int64_t>(
                         MemAccess::get<uint64_t>((const char*)keyctriv + SymmCipher::KEYLENGTH));
+                    LOG_debug << "[Transfer] keygen path=dispatch tag=" << nexttransfer->tag
+                              << " fileno=" << nexttransfer->ws_fileno
+                              << " ws=" << (isWsPut ? 1 : 0);
                 }
                 else
                 {
@@ -19719,9 +19722,39 @@ bool MegaClient::startxfer(direction_t d, File* f, TransferDbCommitter& committe
 
             t->skipserialization = donotpersist;
 
-            t->lastaccesstime = currentTime;
+#if defined(MEGASDK_DEBUG_TEST_HOOKS_ENABLED) && defined(MEGA_USE_WSUPLOAD)
+            const m_time_t lastAccessBeforeForTesting = t->lastaccesstime; // 0: new Transfer
+#endif
+            bool keepLastAccess = false;
+#ifdef MEGA_USE_WSUPLOAD
+            // SDK-6775: an upload that kept its WS session URL keeps the time that URL was last
+            // used; the WS engine reads it to decide whether the URL is still worth connecting.
+            keepLastAccess = d == PUT && !t->ws_session_url.empty();
+#endif
+            if (!keepLastAccess)
+            {
+                t->lastaccesstime = currentTime;
+            }
             t->tag = tag;
             f->tag = tag;
+#if defined(MEGASDK_DEBUG_TEST_HOOKS_ENABLED) && defined(MEGA_USE_WSUPLOAD)
+            // SDK-6775 R2a / restart oracle: an upload restored from the transfer cache, its last
+            // access time before and after this point, and a fingerprint of its key and IV (never
+            // the key itself).
+            if (d == PUT && lastAccessBeforeForTesting)
+            {
+                DEBUG_TEST_HOOK_TRANSFER_RESTORED(
+                    t->tag,
+                    lastAccessBeforeForTesting,
+                    t->lastaccesstime,
+                    !t->ws_session_url.empty(),
+                    ws::UploadEngine::keyFpForTesting(t->transferkey.data(),
+                                                      t->transferkey.size(),
+                                                      t->ctriv),
+                    SymmCipher::isZeroKey(t->transferkey.data(), t->transferkey.size()),
+                    t->ctriv == 0);
+            }
+#endif
             t->transfers_it = multi_transfers[d].insert(pair<FileFingerprint*, Transfer*>((FileFingerprint*)t, t));
 
             f->file_it = t->files.insert(t->files.end(), f);

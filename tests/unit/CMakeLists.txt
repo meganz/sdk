@@ -98,6 +98,8 @@ target_sources(test_unit
     WsUploadFileno_test.cpp
     WsUploadFilenoSeed_test.cpp
     WsQuota_test.cpp
+    WsRestorePolicy_test.cpp
+    WsPinnedAdmission_test.cpp
     MediaTs_test.cpp
     MediaTs_db_test.cpp
     NodeComparator_test.cpp

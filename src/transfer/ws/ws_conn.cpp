@@ -392,7 +392,29 @@ bool WsConn::connectWS()
     return true;
 }
 
-void WsConn::closeWS()
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+namespace
+{
+// SDK-6775: the observer event of a connection. Worker thread, uploadMutex released: mUrl and
+// mPinned do not change while the pool has worker threads.
+WsConnEventForTesting wsConnEventForTesting(const WsConn& conn)
+{
+    WsConnEventForTesting ev;
+    ev.conn = &conn;
+    ev.pool = conn.mPool;
+    if (conn.mPool)
+    {
+        ev.url = conn.mPool->mUrl;
+        ev.urlh = UploadEngine::urlHashForTesting(ev.url);
+        ev.pinned = conn.mPool->mPinned;
+    }
+    ev.localPort = conn.mLocalPortForTesting.load(std::memory_order_relaxed);
+    return ev;
+}
+} // namespace
+#endif
+
+void WsConn::closeWS(const WsCloseReason reason)
 {
     WSUPLOAD_TRACE << "[WsConn::closeWS] BEGIN [this = " << this << "]";
     if (readyState.load(std::memory_order_relaxed) == ReadyState::CLOSED)
@@ -404,6 +426,19 @@ void WsConn::closeWS()
     // request has been honoured. Worker thread is single-owner, so this is
     // a belt-and-suspenders write documenting intent.
     mPendingClose = false;
+    // SDK-6775 (worker, uploadMutex released; mUrlHash does not change while the pool has
+    // threads): one line per connection that reached OPEN, with its age since then.
+    {
+        const dstime openedDs = mOpenedDs.load(std::memory_order_relaxed);
+        LOG_info << "[WsConn] close conn=" << this
+                 << " urlh=" << (mPool ? mPool->mUrlHash : std::string("-"))
+                 << " reason=" << wsCloseReasonName(reason) << " ageMs="
+                 << (openedDs ? dsToMs(SteadyTime::difference(SteadyTime::ds(), openedDs)) : -1);
+    }
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // SDK-6775 observer (worker, uploadMutex released): a test relay drops this tunnel.
+    DEBUG_TEST_HOOK_WS_CONN_CLOSED(wsConnEventForTesting(*this), wsCloseReasonName(reason));
+#endif
     readyState.store(ReadyState::CLOSED, std::memory_order_relaxed);
     // Fix #6 teardown hygiene: if a buffer holds a partially-sent WS frame, the libcurl
     // easy (about to be curl_easy_cleanup-ed on reconnect) owns half-frame state that
@@ -432,7 +467,23 @@ void WsConn::onopen()
     // clock as WsPoolMgr::checkPools' impl.currentTime comparison.
     mLastInboundFrameDs.store(SteadyTime::ds(), std::memory_order_relaxed);
     mLastSendProgressDs.store(SteadyTime::ds(), std::memory_order_relaxed);
+    mOpenedDs.store(SteadyTime::ds(), std::memory_order_relaxed);
+    mOpenSeq.store(mPool->mConnOpenSeq.fetch_add(1, std::memory_order_relaxed) + 1,
+                   std::memory_order_relaxed);
     WSUPLOAD_TRACE << "[WsConn::onopen] Connected to " << mPool->mUrl;
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // SDK-6775: the local port of this connection (a test relay maps it to its tunnel), then the
+    // observer (worker, uploadMutex released, after the upgrade and before the first send).
+    {
+        long localPort = 0;
+        const bool portKnown =
+            curl && curl_easy_getinfo(curl, CURLINFO_LOCAL_PORT, &localPort) == CURLE_OK &&
+            localPort > 0 && localPort <= 65535;
+        mLocalPortForTesting.store(portKnown ? static_cast<std::uint16_t>(localPort) : 0,
+                                   std::memory_order_relaxed);
+        DEBUG_TEST_HOOK_WS_CONN_OPENED(wsConnEventForTesting(*this));
+    }
+#endif
 }
 
 void WsConn::onclose()
@@ -463,6 +514,33 @@ void WsConn::resetBufferedSendState() noexcept
     mBackpressured.store(false, std::memory_order_relaxed);
 }
 
+namespace
+{
+// SDK-6775: marks the worker as inside curlSend (checkPools logs a send that stays blocked) with
+// the bytes of the frame it entered with; cleared when curlSend returns.
+class SendEnteredStamp
+{
+public:
+    SendEnteredStamp(WsConn& conn, const std::uint32_t frameBytes):
+        mConn(conn)
+    {
+        mConn.mSendEnteredBytes.store(frameBytes, std::memory_order_relaxed);
+        mConn.mSendEnteredDs.store(SteadyTime::ds(), std::memory_order_relaxed);
+    }
+
+    ~SendEnteredStamp()
+    {
+        mConn.mSendEnteredDs.store(0, std::memory_order_relaxed);
+    }
+
+    SendEnteredStamp(const SendEnteredStamp&) = delete;
+    SendEnteredStamp& operator=(const SendEnteredStamp&) = delete;
+
+private:
+    WsConn& mConn;
+};
+} // namespace
+
 void WsConn::curlSend()
 {
     WSUPLOAD_TRACE << "[WsConn::curlSend] BEGIN [readyState="
@@ -474,8 +552,45 @@ void WsConn::curlSend()
                   << "]";
         return;
     }
+    const WsBuf& frame = mBufs[static_cast<unsigned char>(mCurBuf)];
+    const SendEnteredStamp sendEntered(
+        *this,
+        static_cast<std::uint32_t>(std::max(0, frame.mDataLen - frame.mSendPos)));
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // SDK-6775 URL seams: SendCap / CONN1 return without sending (no curl_ws_send, no send stamp);
+    // SendBlock holds the worker until healed, timed out or the engine stops, at every frame this
+    // call starts writing (here and in the loop below).
+    bool urlSendBlocked = false;
+    DEBUG_TEST_HOOK_WS_URL_SEND_GATE(this,
+                                     mPool->mUrl,
+                                     mTotalCurlWsSendAcceptedBytes.load(std::memory_order_relaxed),
+                                     urlSendBlocked);
+    if (urlSendBlocked)
+    {
+        return;
+    }
+    const auto engineStopping = [this]()
+    {
+        return mPool->mImpl->stopping();
+    };
+    // The bytes of the frame the current buffer starts writing (0: nothing to send, or a frame
+    // already in progress).
+    const auto frameStartBytes = [this]()
+    {
+        const WsBuf& sendFrame = mBufs[static_cast<unsigned char>(mCurBuf)];
+        return sendFrame.mSendPos ? 0 : sendFrame.mDataLen;
+    };
+    DEBUG_TEST_HOOK_WS_URL_SEND_BLOCK(this, mPool->mUrl, frameStartBytes(), engineStopping);
+#endif
     while (mBufs[static_cast<unsigned char>(mCurBuf)].sendWS(this, bufferedAmount))
+    {
         mCurBuf = !mCurBuf;
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // The loop goes on to the other buffer's frame in this same call: it blocks like the
+        // first one.
+        DEBUG_TEST_HOOK_WS_URL_SEND_BLOCK(this, mPool->mUrl, frameStartBytes(), engineStopping);
+#endif
+    }
     WSUPLOAD_TRACE << "[WsConn::curlSend] END [this = " << this << "]";
 }
 
@@ -516,6 +631,7 @@ void WsConn::curlRecv()
             {
                 bool swallowFrame = false;
                 DEBUG_TEST_HOOK_WS_RECV_SWALLOW(swallowFrame);
+                DEBUG_TEST_HOOK_WS_URL_RECV_SWALLOW(this, mPool->mUrl, swallowFrame);
                 if (swallowFrame)
                 {
                     WSUPLOAD_TRACE << "[WsConn::curlRecv] WS_RECV_SWALLOW discard inbound frame (recv="
@@ -548,7 +664,7 @@ void WsConn::curlRecv()
                 // the conn-death path (rare event, capped-path frequency ~4/2 min).
                 LOG_debug << "[WsConn::curlRecv] closeWS: res=" << res
                           << " meta=" << (meta ? 1 : 0) << " [this = " << this << "]";
-                closeWS();
+                closeWS(WsCloseReason::Recv);
             }
 #ifndef NDEBUG
             else
@@ -572,7 +688,7 @@ void WsConn::curlRecv()
     {
         WSUPLOAD_TRACE << "[WsConn::curlRecv] drained " << drainedAfterPendingClose
                   << " frames before closeWS [this = " << this << "]";
-        closeWS();
+        closeWS(WsCloseReason::Recv);
     }
     WSUPLOAD_TRACE << "[WsConn::curlRecv] END [this = " << this << "]";
 }
@@ -813,6 +929,10 @@ struct ChunkResponse
                 uf->onServerConfirmedBytes(chunk.len);
                 // S15 round-1 (Cluster G): watchdog progress stamp — ungated (see field).
                 mPool->mLastConfirmAdvanceDs = SteadyTime::ds();
+                // SDK-6775 credit counters (ungated): the pinned-pool and engine rates.
+                mPool->mCreditBytes += static_cast<std::uint64_t>(chunk.len);
+                mPool->mImpl->poolMgr.mEngineCreditBytes += static_cast<std::uint64_t>(chunk.len);
+                mPool->mImpl->poolMgr.mEngineLastCreditDs = mPool->mLastConfirmAdvanceDs;
                 // Goodput-saturation gate (SDK-5360): aggregate this pool's server-confirmed
                 // bytes so the checkPools ramp controller can measure goodput gain. Under
                 // uploadMutex (held from :609) so a plain add is race-free (HR23). Guarded on
@@ -859,6 +979,10 @@ struct ChunkResponse
                 uf->onServerConfirmedBytes(chunk.len);
                 // S15 round-1 (Cluster G): watchdog progress stamp — ungated (see field).
                 mPool->mLastConfirmAdvanceDs = SteadyTime::ds();
+                // SDK-6775 credit counters (ungated): the pinned-pool and engine rates.
+                mPool->mCreditBytes += static_cast<std::uint64_t>(chunk.len);
+                mPool->mImpl->poolMgr.mEngineCreditBytes += static_cast<std::uint64_t>(chunk.len);
+                mPool->mImpl->poolMgr.mEngineLastCreditDs = mPool->mLastConfirmAdvanceDs;
                 // Goodput-saturation gate (SDK-5360): aggregate this pool's server-confirmed
                 // bytes (same accumulator + discipline as the ChunkIngested arm above). Under
                 // uploadMutex; guarded so gate=0 is byte-behaviour-identical.
@@ -926,7 +1050,8 @@ struct ChunkResponse
             // ONLY. Logged BEFORE applyInFlightLocked so the line is emitted even if the
             // completion bookkeeping fails a validation check further down.
             LOG_debug << "[WsConn::onmessage] upload-completed frame [fileno=" << response->fileno
-                      << "] [conn=" << this << "] [pool=" << mPool << "]";
+                      << "] [conn=" << this << "] [pool=" << mPool << "] [urlh=" << mPool->mUrlHash
+                      << "] [pinned=" << (mPool->mPinned ? 1 : 0) << "]";
             mPool->applyInFlightLocked(response->fileno);
             uf->maybeReportThroughput(mPool->mImpl->currentTime);
 
@@ -988,6 +1113,12 @@ struct ChunkResponse
             mPool->recordUploadCompletedLocked(response->fileno);
 #endif
             uf->uploadCompleted(msg + kWsCompletionPayloadOffset, payLen);
+            if (!uf->sessionUrlHint().empty())
+            {
+                // SDK-6775: a restored upload's admission slot frees now; run the manager pass
+                // that hands it to the next restored upload without waiting for its poll.
+                mPool->mImpl->poolMgr.wakeManager();
+            }
             if (mPool->mImpl->mCb.onComplete)
             {
                 const char* payload = (payLen > 0) ? (msg + kWsCompletionPayloadOffset) : nullptr;
@@ -1012,7 +1143,7 @@ struct ChunkResponse
                 << "[WsConn::onmessage] response->event == 5 distress -> server requested pool "
                    "refresh -> refresh pools -> mPool->mImpl->poolMgr.refreshPools() [this = "
                 << this << "]";
-            mPool->mImpl->poolMgr.refreshPools(/*fromDistress=*/true);
+            mPool->mImpl->poolMgr.refreshPools(WsRefreshReason::Distress, mPool);
             break;
 
         case WsApiServerEvent::Throttle:
@@ -1148,7 +1279,7 @@ bool WsBuf::sendWS(WsConn* ws, int& bufferedAmount)
                       << " readyState=" << static_cast<int>(ws->readyState.load(std::memory_order_relaxed))
                       << " (WS_SEND_FAULT ForceError stale-kill emulation) [this = " << this
                       << "]";
-            ws->closeWS();
+            ws->closeWS(WsCloseReason::Send);
             return false;
         }
         if (faultAction == WsSendFaultAction::ForceDrop)
@@ -1156,7 +1287,7 @@ bool WsBuf::sendWS(WsConn* ws, int& bufferedAmount)
             WSUPLOAD_TRACE << "[WsBuf::sendWS] WS_SEND_FAULT ForceDrop -> ws->closeWS() mid-frame "
                               "[this = "
                            << this << "]";
-            ws->closeWS();
+            ws->closeWS(WsCloseReason::Send);
             return false;
         }
         if (faultAction == WsSendFaultAction::ForcePartial && forcedSendLen > 0 &&
@@ -1216,7 +1347,7 @@ bool WsBuf::sendWS(WsConn* ws, int& bufferedAmount)
                                             ws->mLastInboundFrameDs.load(std::memory_order_relaxed))
                   << " readyState=" << static_cast<int>(ws->readyState.load(std::memory_order_relaxed))
                   << " [this = " << this << "]";
-        ws->closeWS();
+        ws->closeWS(WsCloseReason::Send);
     }
 #ifndef NDEBUG
     else

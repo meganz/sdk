@@ -198,6 +198,17 @@ bool UploadEngine::Impl::applyRefreshResultForInstance(
     std::lock_guard<std::mutex> g(uploadMutex);
     if (mInstanceId != id)
         return false;
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // SDK-6775 USC-B: a test may rewrite the size classes of a successful reply, or drop it (the
+    // reply then takes the failure path below).
+    if (e == API_OK)
+    {
+        bool dropUscReply = false;
+        DEBUG_TEST_HOOK_WS_USC_SIZE_CLASSES(urls, dropUscReply);
+        if (dropUscReply)
+            e = API_EAGAIN;
+    }
+#endif
     if (e == API_OK)
     {
         poolMgr.mRefreshFailCount = 0;
@@ -370,6 +381,28 @@ UploadEngine::BenchThrottleSnapshot UploadEngine::getAndResetBenchThrottleStats(
 {
     return pImpl->getAndResetBenchThrottleStats();
 }
+
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+UploadEngine::RestoreSnapshotForTesting UploadEngine::getRestoreSnapshotForTesting() const
+{
+    return pImpl->getRestoreSnapshotForTesting();
+}
+
+void UploadEngine::resetHighWaterMarksForTesting()
+{
+    pImpl->resetHighWaterMarksForTesting();
+}
+
+bool UploadEngine::forceRefreshPoolsForTesting()
+{
+    return pImpl->forceRefreshPoolsForTesting();
+}
+
+void UploadEngine::restartEngineForTesting()
+{
+    pImpl->restartEngineForTesting();
+}
+#endif
 
 bool UploadEngine::isTrackedForTesting(const Transfer& t) const
 {

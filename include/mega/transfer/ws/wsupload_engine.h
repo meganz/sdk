@@ -38,6 +38,9 @@
 // (UploadEngine, Callbacks) and mega/transfer/ws/ws_pool_mgr.h (WsPoolMgr).
 #include "mega/transfer/ws/wsupload_internal.h"
 
+// Pinned admission table and restored-upload policy (Impl members and checkPools facts).
+#include "mega/transfer/ws/ws_pinned_admission.h"
+#include "mega/transfer/ws/ws_restore_policy.h"
 // Full definition of `class WsUploadFile`. Needed because the inline
 // `withFile<F>` template body below dereferences WsUploadFile members.
 #include "mega/transfer/ws/ws_upload_file.h"
@@ -295,6 +298,27 @@ public:
 
     void invalidatePinnedSessionUrl(const std::string& url);
 
+    // SDK-6775 restored (pinned) uploads. Manager thread, uploadMutex held: once per checkPools
+    // pass, feed the admission table and apply its decisions (ws_pinned_admission.cpp); after
+    // checkPools, run the pinned-URL invalidations it queued with uploadMutex released.
+    void reconcilePinnedAdmissionsLocked();
+    void drainPendingPinnedInvalidationsLocked(std::unique_lock<std::mutex>& lk);
+
+    PinnedAdmissionTable& pinnedAdmission() noexcept
+    {
+        return mPinnedAdmission;
+    }
+
+    const PinnedAdmissionTable& pinnedAdmission() const noexcept
+    {
+        return mPinnedAdmission;
+    }
+
+    void queuePinnedInvalidationLocked(const std::string& url, PinnedInvalidationReason reason)
+    {
+        mPendingPinnedInvalidations.push_back(PendingPinnedInvalidation{url, reason});
+    }
+
     void start();
 
     void kick();
@@ -512,6 +536,20 @@ public:
     UploadEngine::Callbacks mCb{};
 
     WsPoolMgr poolMgr;
+
+    // SDK-6775, under uploadMutex.
+    PinnedAdmissionTable mPinnedAdmission;
+    // A restored upload was enqueued since the last kick(): the kick wakes the manager for its
+    // admission pass, once per dispatch pass however many files were enqueued.
+    bool mAdmissionPassWanted{false};
+
+    struct PendingPinnedInvalidation
+    {
+        std::string url;
+        PinnedInvalidationReason reason{PinnedInvalidationReason::Stall};
+    };
+
+    std::vector<PendingPinnedInvalidation> mPendingPinnedInvalidations;
 
     mutable std::mutex uploadMutex;
     std::condition_variable workerWakeCv;
@@ -787,6 +825,16 @@ private:
     // Caller must hold uploadMutex. Does NOT cycle nextIt back to begin() on end() —
     // callers that need that semantics must follow up with cycleNextIt().
     void eraseFromFileListLocked(WsUploadFile* f);
+
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+
+public:
+    // SDK-6775 test seams; bodies appended to wsupload_engine.cpp.
+    UploadEngine::RestoreSnapshotForTesting getRestoreSnapshotForTesting() const;
+    void resetHighWaterMarksForTesting();
+    bool forceRefreshPoolsForTesting();
+    void restartEngineForTesting();
+#endif
 };
 
 } // namespace ws
