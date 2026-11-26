@@ -53,6 +53,15 @@ protected:
                             const std::string& destNodeName,
                             MegaHandle* copiedNodeHandle = nullptr);
 
+    MegaHandle uploadCollisionFile(unsigned apiIndex,
+                                   const std::string& localPath,
+                                   MegaNode* parent);
+
+    void expectHeadVersion(unsigned apiIndex,
+                           MegaHandle parent,
+                           MegaHandle expectedHead,
+                           MegaHandle preExisting);
+
     std::unordered_map<std::string, MegaHandle> mHandles;
 
     // Sharer account

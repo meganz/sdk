@@ -57,6 +57,21 @@ const std::string kRawOverlongKey = "share:" + std::string(FILENODEKEYLENGTH, 'x
 // offsets >= 16 would run past it.
 const std::string kRawShortKey = std::string(SymmCipher::KEYLENGTH / 2, 'x');
 
+const std::string kFileKey =
+    std::string(FILENODEKEYLENGTH / 2, 'K') + std::string(FILENODEKEYLENGTH / 2, 'L');
+const std::string kOtherFileKey =
+    std::string(FILENODEKEYLENGTH / 2, 'O') + std::string(FILENODEKEYLENGTH / 2, 'P');
+
+FileFingerprint makeFingerprint()
+{
+    FileFingerprint fp;
+    fp.size = 4096;
+    fp.mtime = 1700000000;
+    fp.crc = {1, 2, 3, 4};
+    fp.isvalid = true;
+    return fp;
+}
+
 // CommandNodeKeyUpdate builds its request into the protected jsonWriter while
 // running its constructor. This thin subclass exposes that built string so a test
 // can assert whether a node was actually encoded into the "nk" array.
@@ -81,6 +96,14 @@ protected:
 
         // Add a root so the node manager can host child nodes.
         addNode(ROOTNODE, 1);
+    }
+
+    std::shared_ptr<Node> addFileWithFingerprint(handle h, const std::string& key)
+    {
+        auto node = addNode(FILENODE, h);
+        static_cast<FileFingerprint&>(*node) = makeFingerprint();
+        node->setKey(key);
+        return node;
     }
 };
 
@@ -536,6 +559,68 @@ TEST_F(NodeKeyValidationTest, NoKeyReportDoesNotIncludeNodeKey)
     EXPECT_EQ(fields[2], "1234");
     EXPECT_EQ(fields[3], std::to_string(node->attrstring->size()));
     EXPECT_EQ(fields[4], "2"); // only changed.attrs (bit 1) is set
+}
+
+TEST_F(NodeKeyValidationTest, MatchesKeyAndFingerprint_IdenticalKeyAndFingerprint)
+{
+    auto node = addFileWithFingerprint(90, kFileKey);
+    EXPECT_TRUE(node->matchesKeyAndFingerprint(makeFingerprint(), kFileKey));
+}
+
+TEST_F(NodeKeyValidationTest, MatchesKeyAndFingerprint_RejectsDifferentKey)
+{
+    auto node = addFileWithFingerprint(91, kFileKey);
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(makeFingerprint(), kOtherFileKey));
+}
+
+TEST_F(NodeKeyValidationTest, MatchesKeyAndFingerprint_RejectsDifferentSampledBytes)
+{
+    auto node = addFileWithFingerprint(93, kFileKey);
+    auto fp = makeFingerprint();
+    fp.crc[2] ^= 1;
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(fp, kFileKey));
+}
+
+TEST_F(NodeKeyValidationTest, MatchesKeyAndFingerprint_RejectsDifferentSize)
+{
+    auto node = addFileWithFingerprint(94, kFileKey);
+    auto fp = makeFingerprint();
+    ++fp.size;
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(fp, kFileKey));
+}
+
+TEST_F(NodeKeyValidationTest, MatchesKeyAndFingerprint_RejectsInvalidFingerprint)
+{
+    auto node = addFileWithFingerprint(95, kFileKey);
+    auto fp = makeFingerprint();
+    fp.isvalid = false;
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(fp, kFileKey));
+
+    node->isvalid = false;
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(makeFingerprint(), kFileKey));
+}
+
+TEST_F(NodeKeyValidationTest, MatchesKeyAndFingerprint_RejectsUnappliedExistingKey)
+{
+    auto node = addFileWithFingerprint(97, kRawOverlongKey);
+    ASSERT_FALSE(node->keyApplied());
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(makeFingerprint(), kFileKey));
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(makeFingerprint(), kRawOverlongKey));
+}
+
+TEST_F(NodeKeyValidationTest, MatchesKeyAndFingerprint_RejectsZeroKey)
+{
+    const std::string zeroKey(FILENODEKEYLENGTH, '\0');
+    auto node = addFileWithFingerprint(99, zeroKey);
+    ASSERT_TRUE(node->hasZeroKey());
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(makeFingerprint(), zeroKey));
+}
+
+TEST_F(NodeKeyValidationTest, MatchesKeyAndFingerprint_RejectsFolder)
+{
+    auto node = addNode(FOLDERNODE, 98);
+    static_cast<FileFingerprint&>(*node) = makeFingerprint();
+    EXPECT_FALSE(node->matchesKeyAndFingerprint(makeFingerprint(), kFileKey));
 }
 
 } // anonymous namespace

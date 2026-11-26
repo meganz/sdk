@@ -3,7 +3,56 @@
 #include "env_var_accounts.h"
 #include "mega/command.h"
 
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+
+namespace
+{
+
+constexpr const char* kCollisionName = "collision.bin";
+constexpr int64_t kCollisionMtime = 1700000000;
+
+// Two same-size files differing in one byte that the sparse fingerprint does not sample.
+bool createFingerprintCollision(MegaApi& api, const std::string& pathA, const std::string& pathB)
+{
+    constexpr size_t size = 1024 * 1024;
+    const std::string data(size, 'X');
+
+    const auto write = [](const std::string& path, const std::string& bytes)
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        return static_cast<bool>(out);
+    };
+
+    if (!write(pathA, data))
+    {
+        return false;
+    }
+    const auto mtime = std::filesystem::last_write_time(pathA);
+    const std::unique_ptr<char[]> fpA{api.getFingerprint(pathA.c_str())};
+
+    for (size_t offset = size / 2 + 1; offset < size; offset += 4099)
+    {
+        std::string other = data;
+        other[offset] = static_cast<char>(~other[offset]);
+        if (!write(pathB, other))
+        {
+            return false;
+        }
+        std::filesystem::last_write_time(pathB, mtime);
+        const std::unique_ptr<char[]> fpB{api.getFingerprint(pathB.c_str())};
+        if (fpA && fpB && !strcmp(fpA.get(), fpB.get()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 void SdkTestShares::SetUp()
 {
@@ -317,6 +366,42 @@ void SdkTestShares::moveNodeToOwnCloud(const std::string& sourceNodePath,
     auto result =
         doMoveNode(mShareeIndex, movedNodeHandle, source.get(), dest.get(), destNodeName.c_str());
     ASSERT_EQ(result, API_OK);
+}
+
+MegaHandle SdkTestShares::uploadCollisionFile(unsigned apiIndex,
+                                              const std::string& localPath,
+                                              MegaNode* parent)
+{
+    MegaHandle handle = INVALID_HANDLE;
+    EXPECT_EQ(API_OK,
+              doStartUpload(apiIndex,
+                            &handle,
+                            localPath.c_str(),
+                            parent,
+                            kCollisionName,
+                            kCollisionMtime,
+                            nullptr /*appData*/,
+                            false /*isSourceTemporary*/,
+                            false /*startFirst*/,
+                            nullptr /*cancelToken*/))
+        << "Cannot upload " << localPath;
+    return handle;
+}
+
+void SdkTestShares::expectHeadVersion(unsigned apiIndex,
+                                      MegaHandle parent,
+                                      MegaHandle expectedHead,
+                                      MegaHandle preExisting)
+{
+    auto api = megaApi[apiIndex].get();
+    const std::unique_ptr<MegaNode> parentNode{api->getNodeByHandle(parent)};
+    ASSERT_TRUE(parentNode);
+    const std::unique_ptr<MegaNode> head{api->getChildNode(parentNode.get(), kCollisionName)};
+    ASSERT_TRUE(head);
+    EXPECT_NE(preExisting, head->getHandle())
+        << "The pre-existing file with a colliding fingerprint is still the latest version";
+
+    EXPECT_EQ(expectedHead, head->getHandle());
 }
 
 // Initialize a test scenario : create some folders/files to share
@@ -2163,4 +2248,260 @@ TEST_F(SdkTestShares, PendingShareKeyForNodeNotSharedBySenderIsNotApplied)
     ASSERT_NE(createFolder(victim, "sub-shared", sharedInVictim.get()), UNDEF);
     ASSERT_TRUE(getShareKeyState(*this, victim, hOwn, senderHandle, ownState));
     EXPECT_FALSE(ownState.keyInNode);
+}
+
+// A link colliding with a same-name file must be imported; the same link twice still dedups.
+TEST_F(SdkTestShares, CollidingFingerprintPublicLinkImportCreatesNewVersion)
+{
+    const std::string localA{"collision_a.bin"};
+    const std::string localB{"collision_b.bin"};
+    const ::mega::MrProper localCleanup(
+        [this, &localA, &localB]
+        {
+            deleteFile(localA);
+            deleteFile(localB);
+        });
+    ASSERT_TRUE(createFingerprintCollision(*mSharerApi, localA, localB))
+        << "Could not build two files with the same sparse fingerprint";
+
+    const std::unique_ptr<MegaNode> sharerRoot{mSharerApi->getRootNode()};
+    const MegaHandle hB = uploadCollisionFile(mSharerIndex, localB, sharerRoot.get());
+    ASSERT_NE(hB, INVALID_HANDLE);
+    const std::unique_ptr<MegaNode> nodeB{mSharerApi->getNodeByHandle(hB)};
+    ASSERT_TRUE(nodeB);
+    const std::string link = createPublicLink(mSharerIndex, nodeB.get(), 0, maxTimeout, false);
+    ASSERT_FALSE(link.empty());
+
+    const std::unique_ptr<MegaNode> shareeRoot{mShareeApi->getRootNode()};
+    const MegaHandle hImportDir = createFolder(mShareeIndex, "import_link", shareeRoot.get());
+    const MegaHandle hCopyDir = createFolder(mShareeIndex, "copy_public_node", shareeRoot.get());
+    ASSERT_NE(hImportDir, UNDEF);
+    ASSERT_NE(hCopyDir, UNDEF);
+    const std::unique_ptr<MegaNode> importDir{mShareeApi->getNodeByHandle(hImportDir)};
+    const std::unique_ptr<MegaNode> copyDir{mShareeApi->getNodeByHandle(hCopyDir)};
+    const MegaHandle hA1 = uploadCollisionFile(mShareeIndex, localA, importDir.get());
+    const MegaHandle hA2 = uploadCollisionFile(mShareeIndex, localA, copyDir.get());
+    ASSERT_NE(hA1, INVALID_HANDLE);
+    ASSERT_NE(hA2, INVALID_HANDLE);
+
+    const std::unique_ptr<MegaNode> nodeA{mShareeApi->getNodeByHandle(hA1)};
+    ASSERT_TRUE(nodeA);
+    ASSERT_TRUE(nodeA->getFingerprint());
+    ASSERT_STREQ(nodeA->getFingerprint(), nodeB->getFingerprint())
+        << "Precondition: the two uploads must have colliding fingerprints";
+    ASSERT_STRNE(std::unique_ptr<char[]>(nodeA->getBase64Key()).get(),
+                 std::unique_ptr<char[]>(nodeB->getBase64Key()).get())
+        << "Precondition: the two uploads must have different file keys";
+
+    LOG_info << "importFileLink into a folder holding a colliding file";
+    const MegaHandle hImported = SdkTest::importPublicLink(mShareeIndex, link, importDir.get());
+    ASSERT_NE(hImported, INVALID_HANDLE);
+    EXPECT_NE(hImported, hA1) << "Import returned the pre-existing file";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mShareeIndex, hImportDir, hImported, hA1));
+
+    LOG_info << "Importing the same link again returns the first import";
+    EXPECT_EQ(hImported, SdkTest::importPublicLink(mShareeIndex, link, importDir.get()));
+
+    LOG_info << "getPublicNode + copyNode into a folder holding a colliding file";
+    const std::unique_ptr<MegaNode> publicNode = getPublicNode(mShareeIndex, link);
+    ASSERT_TRUE(publicNode);
+    MegaHandle hCopied = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doCopyNode(mShareeIndex, &hCopied, publicNode.get(), copyDir.get()));
+    ASSERT_NE(hCopied, INVALID_HANDLE);
+    EXPECT_NE(hCopied, hA2) << "Copy of the public node returned the pre-existing file";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mShareeIndex, hCopyDir, hCopied, hA2));
+
+    LOG_info << "Copying the same public node again returns the first copy";
+    const std::unique_ptr<MegaNode> copied{mShareeApi->getNodeByHandle(hCopied)};
+    ASSERT_TRUE(copied);
+    const int versionsBefore = mShareeApi->getNumVersions(copied.get());
+    MegaHandle hCopiedAgain = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doCopyNode(mShareeIndex, &hCopiedAgain, publicNode.get(), copyDir.get()));
+    EXPECT_EQ(hCopied, hCopiedAgain) << "A duplicate copy of the public node was not deduplicated";
+    const std::unique_ptr<MegaNode> headAfter{
+        mShareeApi->getChildNode(copyDir.get(), kCollisionName)};
+    ASSERT_TRUE(headAfter);
+    EXPECT_EQ(hCopied, headAfter->getHandle()) << "A duplicate copy replaced the latest version";
+
+    EXPECT_EQ(versionsBefore, mShareeApi->getNumVersions(headAfter.get()))
+        << "A duplicate copy of the public node added a version";
+}
+
+// Copy/move from an inshare over a colliding file must copy it, not reuse it or drop the source.
+TEST_F(SdkTestShares, CollidingFingerprintInshareCopyAndMoveCreateNewVersion)
+{
+    const std::string localA{"collision_a.bin"};
+    const std::string localB{"collision_b.bin"};
+    const ::mega::MrProper localCleanup(
+        [this, &localA, &localB]
+        {
+            deleteFile(localA);
+            deleteFile(localB);
+        });
+    ASSERT_TRUE(createFingerprintCollision(*mSharerApi, localA, localB))
+        << "Could not build two files with the same sparse fingerprint";
+
+    ASSERT_NO_FATAL_FAILURE(createNewContactAndVerify());
+
+    const std::unique_ptr<MegaNode> sharerRoot{mSharerApi->getRootNode()};
+    const MegaHandle hShared = createFolder(mSharerIndex, "sharedfolder", sharerRoot.get());
+    ASSERT_NE(hShared, UNDEF);
+    const std::unique_ptr<MegaNode> sharedDir{mSharerApi->getNodeByHandle(hShared)};
+    const MegaHandle hB = uploadCollisionFile(mSharerIndex, localB, sharedDir.get());
+    ASSERT_NE(hB, INVALID_HANDLE);
+
+    ASSERT_NO_FATAL_FAILURE(createOutgoingShare(hShared));
+    ASSERT_NO_FATAL_FAILURE(getInshare(hShared));
+    ASSERT_TRUE(WaitFor(
+        [this, hB]()
+        {
+            const std::unique_ptr<MegaNode> n{mShareeApi->getNodeByHandle(hB)};
+            return n && n->isNodeKeyDecrypted();
+        },
+        60 * 1000))
+        << "Shared file not available to the sharee";
+
+    const std::unique_ptr<MegaNode> shareeRoot{mShareeApi->getRootNode()};
+    const MegaHandle hCopyDir = createFolder(mShareeIndex, "copy_from_inshare", shareeRoot.get());
+    const MegaHandle hMoveDir = createFolder(mShareeIndex, "move_from_inshare", shareeRoot.get());
+    ASSERT_NE(hCopyDir, UNDEF);
+    ASSERT_NE(hMoveDir, UNDEF);
+    const std::unique_ptr<MegaNode> copyDir{mShareeApi->getNodeByHandle(hCopyDir)};
+    const std::unique_ptr<MegaNode> moveDir{mShareeApi->getNodeByHandle(hMoveDir)};
+    const MegaHandle hA1 = uploadCollisionFile(mShareeIndex, localA, copyDir.get());
+    const MegaHandle hA2 = uploadCollisionFile(mShareeIndex, localA, moveDir.get());
+    ASSERT_NE(hA1, INVALID_HANDLE);
+    ASSERT_NE(hA2, INVALID_HANDLE);
+
+    const std::unique_ptr<MegaNode> nodeA{mShareeApi->getNodeByHandle(hA1)};
+    const std::unique_ptr<MegaNode> nodeB{mShareeApi->getNodeByHandle(hB)};
+    ASSERT_TRUE(nodeA);
+    ASSERT_TRUE(nodeB);
+    ASSERT_TRUE(nodeA->getFingerprint());
+    ASSERT_STREQ(nodeA->getFingerprint(), nodeB->getFingerprint())
+        << "Precondition: the two uploads must have colliding fingerprints";
+    ASSERT_STRNE(std::unique_ptr<char[]>(nodeA->getBase64Key()).get(),
+                 std::unique_ptr<char[]>(nodeB->getBase64Key()).get())
+        << "Precondition: the two uploads must have different file keys";
+
+    const std::unique_ptr<char[]> keyB{nodeB->getBase64Key()};
+    ASSERT_TRUE(keyB);
+
+    LOG_info << "Copy the inshare file into a folder holding a colliding file";
+    MegaHandle hCopied = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doCopyNode(mShareeIndex, &hCopied, nodeB.get(), copyDir.get()));
+    ASSERT_NE(hCopied, INVALID_HANDLE);
+    EXPECT_NE(hCopied, hA1) << "Copy returned the pre-existing file";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mShareeIndex, hCopyDir, hCopied, hA1));
+
+    LOG_info << "Move the inshare file into a folder holding a colliding file";
+    MegaHandle hMoved = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doMoveNode(mShareeIndex, &hMoved, nodeB.get(), moveDir.get()));
+    ASSERT_NE(hMoved, INVALID_HANDLE) << "Move did not copy the file";
+    ASSERT_TRUE(WaitFor(
+        [this, hB]()
+        {
+            return !std::unique_ptr<MegaNode>(mShareeApi->getNodeByHandle(hB));
+        },
+        60 * 1000))
+        << "Move did not remove the source from the inshare";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mShareeIndex, hMoveDir, hMoved, hA2));
+    const std::unique_ptr<MegaNode> moved{mShareeApi->getNodeByHandle(hMoved)};
+    ASSERT_TRUE(moved);
+    EXPECT_STREQ(keyB.get(), std::unique_ptr<char[]>(moved->getBase64Key()).get())
+        << "The moved file does not hold the content of the source";
+
+    LOG_info << "Move a copy of the same upload back over it: deduplicated, source removed";
+    const std::unique_ptr<MegaNode> sharedDirForSharee{mShareeApi->getNodeByHandle(hShared)};
+    ASSERT_TRUE(sharedDirForSharee);
+    MegaHandle hCopyBack = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doCopyNode(mShareeIndex, &hCopyBack, moved.get(), sharedDirForSharee.get()));
+    ASSERT_NE(hCopyBack, INVALID_HANDLE);
+    const std::unique_ptr<MegaNode> copyBack{mShareeApi->getNodeByHandle(hCopyBack)};
+    ASSERT_TRUE(copyBack);
+    const int versionsBefore = mShareeApi->getNumVersions(moved.get());
+
+    MegaHandle hMovedAgain = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doMoveNode(mShareeIndex, &hMovedAgain, copyBack.get(), moveDir.get()));
+    EXPECT_EQ(INVALID_HANDLE, hMovedAgain) << "A duplicate move should not copy the file";
+    ASSERT_TRUE(WaitFor(
+        [this, hCopyBack]()
+        {
+            return !std::unique_ptr<MegaNode>(mShareeApi->getNodeByHandle(hCopyBack));
+        },
+        60 * 1000))
+        << "Duplicate move did not remove the source from the inshare";
+    const std::unique_ptr<MegaNode> headAfter{
+        mShareeApi->getChildNode(moveDir.get(), kCollisionName)};
+    ASSERT_TRUE(headAfter);
+    EXPECT_EQ(hMoved, headAfter->getHandle()) << "A duplicate move replaced the latest version";
+    EXPECT_EQ(versionsBefore, mShareeApi->getNumVersions(headAfter.get()))
+        << "A duplicate move added a version";
+}
+
+// Completing an upload over a same-name file with a colliding fingerprint must add a version.
+TEST_F(SdkTestShares, CollidingFingerprintCompleteUploadCreatesNewVersion)
+{
+    const std::string localA{"collision_a.bin"};
+    const std::string localB{"collision_b.bin"};
+    const std::string encryptedA{localA + "_encr"};
+    const std::string encryptedB{localB + "_encr"};
+    const ::mega::MrProper localCleanup(
+        [this, &localA, &localB, &encryptedA, &encryptedB]
+        {
+            for (const auto* path: {&localA, &localB, &encryptedA, &encryptedB})
+            {
+                deleteFile(*path);
+            }
+        });
+    ASSERT_TRUE(createFingerprintCollision(*mSharerApi, localA, localB))
+        << "Could not build two files with the same sparse fingerprint";
+
+    const std::unique_ptr<char[]> fpA{mSharerApi->getFingerprint(localA.c_str())};
+    const std::unique_ptr<char[]> fpB{mSharerApi->getFingerprint(localB.c_str())};
+    ASSERT_TRUE(fpA);
+    ASSERT_STREQ(fpA.get(), fpB.get()) << "Precondition: colliding fingerprints";
+
+    const std::unique_ptr<MegaNode> root{mSharerApi->getRootNode()};
+    ASSERT_TRUE(root);
+
+    // Upload without completing, then complete into root as kCollisionName with the given fp.
+    const auto uploadAndComplete = [this, &root](const std::string& local,
+                                                 const std::string& encrypted,
+                                                 const char* fingerprint,
+                                                 MegaHandle& result)
+    {
+        std::string encryptedFp;
+        std::string token;
+        std::string key;
+        ASSERT_NO_FATAL_FAILURE(synchronousMediaUploadIncomplete(mSharerIndex,
+                                                                 getFilesize(local),
+                                                                 local.c_str(),
+                                                                 encrypted.c_str(),
+                                                                 encryptedFp,
+                                                                 token,
+                                                                 key));
+        const std::unique_ptr<const MegaCompleteUploadData> data{
+            MegaCompleteUploadData::createInstance(fingerprint, token.c_str(), key.c_str())};
+        const std::unique_ptr<MegaNodeTree> tree{
+            MegaNodeTree::createInstance(nullptr, kCollisionName, nullptr, data.get())};
+
+        RequestTracker tracker(mSharerApi);
+        mSharerApi->createNodeTree(root.get(), tree.get(), &tracker);
+        ASSERT_EQ(API_OK, tracker.waitForResult()) << "createNodeTree failed";
+        const MegaNodeTree* resultTree = tracker.request->getMegaNodeTree();
+        ASSERT_TRUE(resultTree);
+        result = resultTree->getNodeHandle();
+    };
+
+    MegaHandle hA = INVALID_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(uploadAndComplete(localA, encryptedA, fpA.get(), hA));
+    ASSERT_NE(hA, INVALID_HANDLE);
+
+    LOG_info << "Complete a different upload with a colliding fingerprint over the same name";
+    MegaHandle hB = INVALID_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(uploadAndComplete(localB, encryptedB, fpB.get(), hB));
+    ASSERT_NE(hB, INVALID_HANDLE);
+    EXPECT_NE(hA, hB) << "Completing the upload returned the pre-existing file";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mSharerIndex, root->getHandle(), hB, hA));
 }

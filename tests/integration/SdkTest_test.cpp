@@ -21788,6 +21788,32 @@ TEST_F(SdkTest, CreateNodeTreeWithMalformedNodeTree)
     ASSERT_EQ(API_EARGS, synchronousCreateNodeTree(apiIndex, parentNode.get(), nodeTree.get()));
 }
 
+// Upload data whose file key is not 32 bytes must be rejected, not read past its end.
+TEST_F(SdkTest, CreateNodeTreeWithInvalidFileKeyLength)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    const unsigned int apiIndex{0};
+
+    std::unique_ptr<MegaNode> parentNode{megaApi[apiIndex]->getRootNode()};
+    ASSERT_THAT(parentNode, ::testing::NotNull());
+
+    // Valid-length token so the key length is the only invalid input.
+    const std::string rawToken(::mega::UPLOADTOKENLEN, 'x');
+    const std::unique_ptr<char[]> token{
+        megaApi[apiIndex]->binaryToBase64(rawToken.data(), rawToken.size())};
+
+    // "", 3 bytes, 33 bytes
+    for (const char* key: {"", "AAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})
+    {
+        SCOPED_TRACE(key);
+        std::unique_ptr<const MegaCompleteUploadData> uploadData{
+            MegaCompleteUploadData::createInstance("fingerprint", token.get(), key)};
+        std::unique_ptr<MegaNodeTree> nodeTree{
+            MegaNodeTree::createInstance(nullptr, "file.bin", nullptr, uploadData.get())};
+        EXPECT_EQ(API_EARGS, synchronousCreateNodeTree(apiIndex, parentNode.get(), nodeTree.get()));
+    }
+}
+
 /**
  * @brief Create node tree with source-handle and child-tree
  */

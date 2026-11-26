@@ -249,6 +249,9 @@ struct MEGA_API Node : public NodeCore, FileFingerprint
     // Static version of the above for related node classes.
     static bool hasZeroKey(const string& nodekeydata);
 
+    // True only if both the fingerprint and the full file key match.
+    bool matchesKeyAndFingerprint(const FileFingerprint& fp, const string& fileKey) const;
+
     // change parent node association. updateNodeCounters is false when called from NodeManager::unserializeNode
     bool setparent(std::shared_ptr<Node> , bool updateNodeCounters = true);
 

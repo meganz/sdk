@@ -7013,14 +7013,17 @@ bool CommandGetPH::procresult(Result r, JSON& json)
         switch (json.getnameid())
         {
             case makeNameid("s"):
+                // Size of the file in bytes.
                 s = json.getint();
                 break;
 
             case makeNameid("at"):
+                // Encrypted node attributes, AES-encrypted with the file key
                 json.storeobject(&a);
                 break;
 
             case makeNameid("fa"):
+                // File attributes: references to the thumbnail and preview stored on the server
                 json.storeobject(&fa);
                 break;
 
