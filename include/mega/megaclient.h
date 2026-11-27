@@ -524,6 +524,9 @@ private:
 
     std::string computeSymmetricKey(handle user);
 
+    // true if pubKey is the Cu25519 key whose signature the live authring has verified
+    bool isCachedCu25519Verified(handle user, const std::string& pubKey) const;
+
     // validates data in `km`: ie. downgrade attack, tampered keys...
     bool isValidKeysContainer(const KeyManager& km);
 
