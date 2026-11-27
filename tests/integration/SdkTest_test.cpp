@@ -25159,21 +25159,36 @@ TEST_F(SdkTest, SdkTransferCopyRemote)
             });
 
         // --- Setup a global listener to capture dbid and tag on next transfer ---
+        // A logged-out remote copy is resumed on the next login, so start and finish fire
+        // once for the pre-logout attempt and again for the resumed copy. Allow the second
+        // pair and set each promise only on the first call.
+        const auto callCount = localLogout ? testing::Between(1, 2) : testing::Exactly(1);
         std::promise<uint32_t> dbidAndTagOnStart;
-        EXPECT_CALL(mockGlobalListener, onTransferStart)
-            .WillOnce(
-                [&dbidAndTagOnStart](MegaApi*, MegaTransfer* transfer)
-                {
-                    dbidAndTagOnStart.set_value({transfer->getUniqueId()});
-                });
+        auto& startExpectation = EXPECT_CALL(mockGlobalListener, onTransferStart)
+                                     .Times(callCount)
+                                     .WillOnce(
+                                         [&dbidAndTagOnStart](MegaApi*, MegaTransfer* transfer)
+                                         {
+                                             dbidAndTagOnStart.set_value({transfer->getUniqueId()});
+                                         });
 
         std::promise<void> transferFinishPromise;
-        EXPECT_CALL(mockGlobalListener, onTransferFinish)
-            .WillOnce(
-                [&transferFinishPromise](MegaApi*, MegaTransfer*, MegaError*)
-                {
-                    transferFinishPromise.set_value();
-                });
+        auto& finishExpectation =
+            EXPECT_CALL(mockGlobalListener, onTransferFinish)
+                .Times(callCount)
+                .WillOnce(
+                    [&transferFinishPromise](MegaApi*, MegaTransfer*, MegaError*)
+                    {
+                        transferFinishPromise.set_value();
+                    });
+
+        // Only the logout case can deliver a second pair; absorb it so the fixed single
+        // action does not trip a "too many actions" warning in the non-logout case.
+        if (localLogout)
+        {
+            startExpectation.WillRepeatedly(testing::Return());
+            finishExpectation.WillRepeatedly(testing::Return());
+        }
 
         megaApi[0]->addListener(&mockGlobalListener);
 
