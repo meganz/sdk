@@ -559,6 +559,12 @@ void Node::setkey(const byte* newkey)
     setattr();
 }
 
+bool Node::matchesKeyAndFingerprint(const FileFingerprint& fp, const string& fileKey) const
+{
+    return type == FILENODE && fileKey.size() == FILENODEKEYLENGTH && fp == fingerprint() &&
+           nodekeydata == fileKey && !hasZeroKey();
+}
+
 // set the node key (encrypted or decrypted)
 void Node::setKey(const string& key)
 {

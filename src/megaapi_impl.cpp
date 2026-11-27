@@ -17458,7 +17458,7 @@ void MegaApiImpl::openfilelink_result(handle ph, const byte* key, m_off_t size, 
         std::shared_ptr<Node> ovn = client->childnodebyname(target.get(), validName.c_str(), true);
         if (ovn)
         {
-            if (ffp.isvalid && ovn->isvalid && ffp == *(FileFingerprint*)ovn.get())
+            if (ovn->matchesKeyAndFingerprint(ffp, keystring))
             {
                 request->setNodeHandle(ovn->nodehandle);
                 fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_OK));
@@ -22830,8 +22830,7 @@ void MegaApiImpl::moveNode(MegaNode* node, MegaNode* newParent, const char* newN
                                 return API_OK;
                             }
 
-                            if (node->isvalid && ovn->isvalid &&
-                                *(FileFingerprint*)node.get() == *(FileFingerprint*)ovn.get())
+                            if (ovn->matchesKeyAndFingerprint(*node, node->nodekeyUnchecked()))
                             {
                                 request->setNodeHandle(UNDEF);
                                 e = client->unlink(node.get(), false, request->getTag(), false);
@@ -22999,18 +22998,14 @@ error MegaApiImpl::performRequest_copy(MegaRequestPrivate* request)
                     std::shared_ptr<Node> ovn = client->childnodebyname(target.get(), sname.c_str(), true);
                     if (ovn)
                     {
-                        FileFingerprint *fp = getFileFingerprintInternal(megaNode->getFingerprint());
-                        if (fp)
+                        std::unique_ptr<FileFingerprint> fp(
+                            getFileFingerprintInternal(megaNode->getFingerprint()));
+                        if (fp && ovn->matchesKeyAndFingerprint(*fp, *megaNode->getNodeKey()))
                         {
-                            if (fp->isvalid && ovn->isvalid && *fp == *(FileFingerprint*)ovn.get())
-                            {
-                                request->setNodeHandle(ovn->nodehandle);
-                                fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_OK));
-                                delete fp;
-                                return API_OK;
-                            }
-
-                            delete fp;
+                            request->setNodeHandle(ovn->nodehandle);
+                            fireOnRequestFinish(request,
+                                                std::make_unique<MegaErrorPrivate>(API_OK));
+                            return API_OK;
                         }
 
                         ovhandle = ovn->nodeHandle();
@@ -23156,7 +23151,7 @@ error MegaApiImpl::copyTreeFromOwnedNode(shared_ptr<Node> node,
     if (std::shared_ptr<Node> ovn = (node->type == FILENODE) ? client->getovnode(target.get(), &sname) : nullptr)
     {
         ovhandle = ovn->nodeHandle();
-        fileAlreadyExisted = node->isvalid && ovn->isvalid && node->EqualExceptValidFlag(*ovn);
+        fileAlreadyExisted = ovn->matchesKeyAndFingerprint(*node, node->nodekeyUnchecked());
     }
 
     // determine number of nodes to be copied
@@ -31284,12 +31279,24 @@ void MegaApiImpl::createNodeTree(const MegaNode* parentNode,
                 // Set node key
                 if (completeUploadData)
                 {
+                    newNode.nodekey = Base64::atob(completeUploadData->getString64FileKey());
+                    if (newNode.nodekey.size() != FILENODEKEYLENGTH)
+                    {
+                        LOG_err << "createNodeTree: invalid file key length "
+                                << newNode.nodekey.size();
+                        return API_EARGS;
+                    }
+                    SymmCipher::xorblock(
+                        reinterpret_cast<const byte*>(newNode.nodekey.data()) +
+                            SymmCipher::KEYLENGTH,
+                        const_cast<byte*>(reinterpret_cast<const byte*>(newNode.nodekey.data())));
+
                     // determine handling of older versions
                     if (std::shared_ptr<Node> ovn = ovLocation ? client->getovnode(ovLocation.get(), &name) : nullptr)
                     {
-                        auto ovfp = ovn->attrs.map.find('c');
-                        if (ovfp != ovn->attrs.map.end() &&
-                            ovfp->second == MegaNodePrivate::removeAppPrefixFromFingerprint(completeUploadData->getFingerprint().c_str()))
+                        std::unique_ptr<FileFingerprint> fp(getFileFingerprintInternal(
+                            completeUploadData->getFingerprint().c_str()));
+                        if (fp && ovn->matchesKeyAndFingerprint(*fp, newNode.nodekey))
                         {
                             tmpNodeTree->setNodeHandle(ovn->nodeHandle().as8byte());
                             request->setNodeHandle(tmpNodeTree->getNodeHandle());
@@ -31300,17 +31307,6 @@ void MegaApiImpl::createNodeTree(const MegaNode* parentNode,
 
                         newNode.ovhandle = ovn->nodeHandle();
                     }
-
-                    byte* nodeKey;
-                    size_t nodeKeyLength{ FILENODEKEYLENGTH };
-                    base64ToBinary(completeUploadData->getString64FileKey().c_str(),
-                        &nodeKey,
-                        &nodeKeyLength);
-                    newNode.nodekey.assign(reinterpret_cast<char*>(nodeKey), nodeKeyLength);
-                    delete[] nodeKey;
-                    SymmCipher::xorblock(
-                        reinterpret_cast<const byte*>(newNode.nodekey.data()) + SymmCipher::KEYLENGTH,
-                        const_cast<byte*>(reinterpret_cast<const byte*>(newNode.nodekey.data())));
                 }
                 else
                 {
