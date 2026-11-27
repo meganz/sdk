@@ -300,9 +300,9 @@ void UploadEngine::enqueue(Transfer& t)
     pImpl->enqueue(t);
 }
 
-void UploadEngine::reposition(Transfer& t, Transfer* before)
+void UploadEngine::reposition(Transfer& t, Transfer* before, const bool restartScan)
 {
-    pImpl->reposition(t, before);
+    pImpl->reposition(t, before, restartScan);
 }
 
 void UploadEngine::pause(Transfer& t)

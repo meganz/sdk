@@ -153,7 +153,10 @@ public:
 
     // Mirror TransferList semantics (PUT only):
     void enqueue(Transfer& t); // addtransfer()
-    void reposition(Transfer& t, Transfer* before /* nullptr=end */);
+    // restartScan: the next pick in each size class is the first eligible file in the new queue
+    // order (SDK-6860). The failure requeue passes false to keep the scan position, so the files
+    // queued behind a failed upload start before its retry.
+    void reposition(Transfer& t, Transfer* before /* nullptr=end */, bool restartScan = true);
     void pause(Transfer& t);
     void unpause(Transfer& t);
     // Predictive quota hold (SDK-6298): O(1) transition-only bit, toggled ONLY on

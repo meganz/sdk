@@ -187,6 +187,13 @@ protected:
             ::mega::MegaUploadOptions options;
             api.startUpload(name, root.get(), nullptr, &options, nullptr);
         }
+        // Declared after the speed cap and the local files, so on an early exit the uploads are
+        // cancelled before the cap is lifted and the files are deleted.
+        const auto cancelUploads = ::mega::makeScopedDestructor(
+            [this]()
+            {
+                (void)synchronousCancelTransfers(0, ::mega::MegaTransfer::TYPE_UPLOAD);
+            });
 
         // Every queued file's tag, by name.
         std::vector<int> tags(names.size(), 0);
@@ -526,7 +533,7 @@ TEST_F(SdkTestTransferReorder, MoveToFirstBehindCompleting)
     {
         std::atomic<int> tag{-1};
         std::promise<void> held;
-        std::atomic<bool> fired{false};
+        std::atomic<int> calls{0};
         std::atomic<bool> holding{true};
     };
 
@@ -540,7 +547,9 @@ TEST_F(SdkTestTransferReorder, MoveToFirstBehindCompleting)
             {
                 return false;
             }
-            if (!state->fired.exchange(true))
+            // The second call comes from a verify retry: the hold has outlasted one retry, so the
+            // cell checks that it lasts until the move has returned, not only for the first one.
+            if (++state->calls == 2)
             {
                 state->held.set_value();
             }

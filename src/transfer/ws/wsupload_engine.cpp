@@ -1091,7 +1091,7 @@ void UploadEngine::Impl::enqueue(Transfer& t)
     bumpQueueVersion();
 }
 
-void UploadEngine::Impl::reposition(Transfer& t, Transfer* before)
+void UploadEngine::Impl::reposition(Transfer& t, Transfer* before, const bool restartScan)
 {
     std::lock_guard<std::mutex> g(uploadMutex);
     auto it = files.find(&t);
@@ -1105,9 +1105,9 @@ void UploadEngine::Impl::reposition(Transfer& t, Transfer* before)
     // remove from current spot
     eraseFromFileListLocked(f);
 
-    // insert before (if valid), else push back. SDK-6860: then restart the round-robin scan at
-    // the head, so the next pick in each size class is the first eligible file in the new queue
-    // order (the cursor may already be past the new position).
+    // insert before (if valid), else push back. SDK-6860: for a move (restartScan), then restart
+    // the round-robin scan at the head, so the next pick in each size class is the first eligible
+    // file in the new queue order (the cursor may already be past the new position).
     if (before)
     {
         auto itb = files.find(before);
@@ -1118,7 +1118,8 @@ void UploadEngine::Impl::reposition(Transfer& t, Transfer* before)
                 if (*lit == itb->second.get())
                 {
                     fileList.insert(lit, f);
-                    nextIt = fileList.begin();
+                    if (restartScan)
+                        nextIt = fileList.begin();
                     bumpQueueVersion();
                     return;
                 }
@@ -1127,7 +1128,8 @@ void UploadEngine::Impl::reposition(Transfer& t, Transfer* before)
     }
 
     fileList.push_back(f);
-    nextIt = fileList.begin();
+    if (restartScan)
+        nextIt = fileList.begin();
     bumpQueueVersion();
 }
 

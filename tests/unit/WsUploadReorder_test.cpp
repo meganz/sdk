@@ -174,8 +174,31 @@ TEST_F(WsUploadReorder, PausedMovedFileDoesNotBlock)
 }
 
 // The failure requeue (MegaClient::wsReenqueueTransferAfterFailure) re-enqueues the file and
-// repositions it before the next WS transfer: it keeps its place in the queue order.
+// repositions it before the next WS transfer: it keeps its place in the queue order, not the end
+// where enqueue() appends it. The scan has wrapped to the head, so the picks follow the queue
+// order.
 TEST_F(WsUploadReorder, RequeuedFileKeepsQueuePlace)
+{
+    add("t0");
+    mega::Transfer& t1 = add("t1");
+    mega::Transfer& t2 = add("t2");
+
+    ASSERT_EQ(pick(), "t0");
+    ASSERT_EQ(pick(), "t1");
+    ASSERT_EQ(pick(), "t2");
+    mEngine->remove(t1);
+    mEngine->enqueue(t1);
+    mEngine->reposition(t1, &t2, false);
+
+    EXPECT_EQ(pick(), "t0");
+    EXPECT_EQ(pick(), "t1");
+    EXPECT_EQ(pick(), "t2");
+}
+
+// The failure requeue keeps the scan position: the files queued behind the failed file start
+// before its retry, as before SDK-6860. The re-enqueued WsUploadFile has no failure time, so only
+// the scan position defers the retry.
+TEST_F(WsUploadReorder, RequeuedFileRetriesAfterQueuedFiles)
 {
     mega::Transfer& t0 = add("t0");
     mega::Transfer& t1 = add("t1");
@@ -184,11 +207,11 @@ TEST_F(WsUploadReorder, RequeuedFileKeepsQueuePlace)
     ASSERT_EQ(pick(), "t0");
     mEngine->remove(t0);
     mEngine->enqueue(t0);
-    mEngine->reposition(t0, &t1);
+    mEngine->reposition(t0, &t1, false);
 
-    EXPECT_EQ(pick(), "t0");
     EXPECT_EQ(pick(), "t1");
     EXPECT_EQ(pick(), "t2");
+    EXPECT_EQ(pick(), "t0");
 }
 
 #else
