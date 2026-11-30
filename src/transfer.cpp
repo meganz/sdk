@@ -3230,6 +3230,13 @@ void TransferList::movetransfer(transfer_list::iterator it, transfer_list::itera
         transfers[transfer->type].push_back(transfer);
         client->transfercacheadd(transfer, &committer);
         client->app->transfer_update(transfer);
+#ifdef MEGA_USE_WSUPLOAD
+        // SDK-6860: the WS engine keeps its own queue; move the upload to its end too.
+        if (auto* wse = wsEngineForTransfer(transfer))
+        {
+            wse->reposition(*transfer, nullptr);
+        }
+#endif
         return;
     }
 
@@ -3288,11 +3295,22 @@ void TransferList::movetransfer(transfer_list::iterator it, transfer_list::itera
     assert(fit == transfers[transfer->type].end() || fit->transfer->priority != transfer->priority);
 
 #ifdef MEGA_USE_WSUPLOAD
+    // SDK-6860: insert before the first following upload still in the WS queue. A WS upload
+    // leaves it once its bytes are sent, before it leaves this list (its verify, its file
+    // attributes), and a legacy one is never in it; the engine appends a file whose `before` it
+    // does not track.
     Transfer* wsBefore = nullptr;
-    if (transfer->channel == Transfer::Channel::WebSocket && client->wsEngine() &&
-        fit != transfers[transfer->type].end())
+    auto* const wsEngine = client->wsEngine();
+    if (transfer->channel == Transfer::Channel::WebSocket && wsEngine)
     {
-        wsBefore = fit->transfer;
+        for (auto nit = fit; nit != transfers[transfer->type].end(); ++nit)
+        {
+            if (nit->transfer && wsEngine->isTracked(*nit->transfer))
+            {
+                wsBefore = nit->transfer;
+                break;
+            }
+        }
     }
 #endif
 

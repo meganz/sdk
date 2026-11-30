@@ -255,7 +255,7 @@ public:
     // See UploadEngine::reserveFileNos.
     void reserveFileNos(std::uint32_t highestPersisted);
 
-    void reposition(Transfer& t, Transfer* before);
+    void reposition(Transfer& t, Transfer* before, bool restartScan);
 
     void pause(Transfer& t);
 
