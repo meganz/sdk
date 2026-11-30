@@ -62,6 +62,24 @@
 namespace mega
 {
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+namespace
+{
+// Test hook onWsUploadVerifyHold (SDK-6860): true keeps a verified upload in the transfer list
+// the way a transient verify error does. Callers pass only an upload whose verify returned Ok,
+// because a failed verify has already deleted the Transfer.
+bool wsVerifyHeldByTestHook(const Transfer& t)
+{
+    std::function<bool(int)> verifyHold;
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        verifyHold = globalMegaTestHooks.onWsUploadVerifyHold;
+    }
+    return verifyHold && verifyHold(t.tag);
+}
+} // namespace
+#endif
+
 void MegaClient::maybeStartWsUploadEngine()
 {
     if (mWsEngineStarted)
@@ -155,7 +173,10 @@ void MegaClient::wsReenqueueTransferAfterFailure(Transfer& t,
     if (position.wsBefore && wsIsTransferAlive(t.type, position.wsBefore) &&
         (position.wsBefore->uploadhandle == position.wsBeforeTh))
     {
-        wsEngine()->reposition(t, position.wsBefore);
+        // Keep the scan position: the re-enqueued WsUploadFile has no failure time, so the retry
+        // backoff does not defer it, and only the scan position lets the files queued behind it
+        // start first.
+        wsEngine()->reposition(t, position.wsBefore, false);
     }
 
     if (t.state == TRANSFERSTATE_PAUSED || (xferpaused[t.type] && !t.isForSupport()))
@@ -877,7 +898,13 @@ void MegaClient::installWsEngineCallbacks()
 
                 // Verify local file consistency before updating transfer state/conters,
                 // so final completion only happens after verification succeeds.
-                const WsVerifyResult verifyResult = c.wsVerifyUploadUnchanged(tt, committer);
+                WsVerifyResult verifyResult = c.wsVerifyUploadUnchanged(tt, committer);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                if (verifyResult == WsVerifyResult::Ok && wsVerifyHeldByTestHook(tt))
+                {
+                    verifyResult = WsVerifyResult::TransientError;
+                }
+#endif
                 if (verifyResult == WsVerifyResult::TransientError)
                 {
                     c.wsScheduleVerifyUpload(tt);
@@ -1171,7 +1198,14 @@ void MegaClient::wsProcessVerifyUploads()
             continue;
         }
 
-        const WsVerifyResult result = wsVerifyUploadUnchanged(*t, committer);
+        WsVerifyResult result = wsVerifyUploadUnchanged(*t, committer);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // The hold set in onComplete lasts until the test hook releases it, not one retry.
+        if (result == WsVerifyResult::Ok && wsVerifyHeldByTestHook(*t))
+        {
+            result = WsVerifyResult::TransientError;
+        }
+#endif
         if (result == WsVerifyResult::TransientError)
         {
             pending.retryTimer.backoff(11);

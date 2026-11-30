@@ -300,9 +300,9 @@ void UploadEngine::enqueue(Transfer& t)
     pImpl->enqueue(t);
 }
 
-void UploadEngine::reposition(Transfer& t, Transfer* before)
+void UploadEngine::reposition(Transfer& t, Transfer* before, const bool restartScan)
 {
-    pImpl->reposition(t, before);
+    pImpl->reposition(t, before, restartScan);
 }
 
 void UploadEngine::pause(Transfer& t)
@@ -434,6 +434,13 @@ m_off_t UploadEngine::headPosForTesting(Transfer& t) const
     std::lock_guard<std::mutex> g(pImpl->uploadMutex);
     const auto it = pImpl->files.find(&t);
     return (it == pImpl->files.end() || !it->second) ? -1 : it->second->headPos();
+}
+
+Transfer* UploadEngine::nextEligibleForTesting(const m_off_t min, const m_off_t max)
+{
+    std::lock_guard<std::mutex> g(pImpl->uploadMutex);
+    WsUploadFile* const f = pImpl->nextEligible(min, max, nullptr, nullptr);
+    return f ? &f->transfer() : nullptr;
 }
 
 void UploadEngine::kick()

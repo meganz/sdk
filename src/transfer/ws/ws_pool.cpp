@@ -387,6 +387,13 @@ WsUploadFile* WsPool::findPreflightReadyCandidate(UploadEngine::Impl& impl)
             }
         }
 
+        if (pendingSeen)
+        {
+            // SDK-6860: a file ahead of this one in the queue is still in preflight (e.g. one
+            // the user just moved up). Wait for it rather than start this one out of order.
+            break;
+        }
+
         // A ready candidate was selected in this round, clear pending hints.
         mPreflightPending = false;
         return candidate;

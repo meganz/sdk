@@ -1284,6 +1284,9 @@ namespace mega {
         // test body can install hooks — so a runtime seam is required for self-configuration).
         std::function<void(dstime&)> onWsUploadAckStallTimeoutDs;
         std::function<void(dstime&)> onWsUploadTailCompletionTimeoutDs;
+        // SDK-6860: true makes this WS upload's post-upload verify report a transient error, so it
+        // stays in the transfer list after it left the WS queue, until the verify retry.
+        std::function<bool(int /*tag*/)> onWsUploadVerifyHold;
         // SDK-6775 seams (restored uploads, pinned pools). The observers only record.
         // onWsConnOpened / onWsConnClosed fire on the connection's WS worker and
         // onWsPinnedInvalidated after the invalidation, all with uploadMutex RELEASED;
@@ -1446,6 +1449,7 @@ namespace mega {
             onWsUploadAckStallTimeoutDs = std::move(other.onWsUploadAckStallTimeoutDs);
             onWsUploadTailCompletionTimeoutDs =
                 std::move(other.onWsUploadTailCompletionTimeoutDs);
+            onWsUploadVerifyHold = std::move(other.onWsUploadVerifyHold);
             onWsConnOpened = std::move(other.onWsConnOpened);
             onWsConnClosed = std::move(other.onWsConnClosed);
             onWsPinnedInvalidated = std::move(other.onWsPinnedInvalidated);

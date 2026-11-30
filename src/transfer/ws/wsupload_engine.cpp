@@ -1091,7 +1091,7 @@ void UploadEngine::Impl::enqueue(Transfer& t)
     bumpQueueVersion();
 }
 
-void UploadEngine::Impl::reposition(Transfer& t, Transfer* before)
+void UploadEngine::Impl::reposition(Transfer& t, Transfer* before, const bool restartScan)
 {
     std::lock_guard<std::mutex> g(uploadMutex);
     auto it = files.find(&t);
@@ -1105,7 +1105,9 @@ void UploadEngine::Impl::reposition(Transfer& t, Transfer* before)
     // remove from current spot
     eraseFromFileListLocked(f);
 
-    // insert before (if valid), else push back
+    // insert before (if valid), else push back. SDK-6860: for a move (restartScan), then restart
+    // the round-robin scan at the head, so the next pick in each size class is the first eligible
+    // file in the new queue order (the cursor may already be past the new position).
     if (before)
     {
         auto itb = files.find(before);
@@ -1116,6 +1118,8 @@ void UploadEngine::Impl::reposition(Transfer& t, Transfer* before)
                 if (*lit == itb->second.get())
                 {
                     fileList.insert(lit, f);
+                    if (restartScan)
+                        nextIt = fileList.begin();
                     bumpQueueVersion();
                     return;
                 }
@@ -1124,6 +1128,8 @@ void UploadEngine::Impl::reposition(Transfer& t, Transfer* before)
     }
 
     fileList.push_back(f);
+    if (restartScan)
+        nextIt = fileList.begin();
     bumpQueueVersion();
 }
 
@@ -1230,9 +1236,22 @@ void UploadEngine::Impl::pause(Transfer& t)
 void UploadEngine::Impl::unpause(Transfer& t)
 {
     withFile(t,
-             [](WsUploadFile& f)
+             [this](WsUploadFile& f)
              {
                  f.setPaused(false);
+                 // SDK-6860: a pick made while the file was paused can leave the scan position
+                 // past it. Move the position back to the file, so the file starts in its queue
+                 // order. A file at or after the position does not change it, so the other files
+                 // keep their order.
+                 cycleNextIt();
+                 for (auto it = fileList.begin(); it != nextIt; ++it)
+                 {
+                     if (*it == &f)
+                     {
+                         nextIt = it;
+                         break;
+                     }
+                 }
              });
 }
 

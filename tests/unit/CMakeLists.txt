@@ -97,6 +97,7 @@ target_sources(test_unit
     WsUpload_test.cpp
     WsUploadFileno_test.cpp
     WsUploadFilenoSeed_test.cpp
+    WsUploadReorder_test.cpp
     WsQuota_test.cpp
     WsRestorePolicy_test.cpp
     WsPinnedAdmission_test.cpp

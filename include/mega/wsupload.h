@@ -153,7 +153,10 @@ public:
 
     // Mirror TransferList semantics (PUT only):
     void enqueue(Transfer& t); // addtransfer()
-    void reposition(Transfer& t, Transfer* before /* nullptr=end */);
+    // restartScan: the next pick in each size class is the first eligible file in the new queue
+    // order (SDK-6860). The failure requeue passes false to keep the scan position, so the files
+    // queued behind a failed upload start before its retry.
+    void reposition(Transfer& t, Transfer* before /* nullptr=end */, bool restartScan = true);
     void pause(Transfer& t);
     void unpause(Transfer& t);
     // Predictive quota hold (SDK-6298): O(1) transition-only bit, toggled ONLY on
@@ -318,6 +321,9 @@ public:
     // second returns the file's send head (-1 if t is not tracked).
     bool applyConfirmedChunkMacForTesting(Transfer& t, m_off_t pos, const chunkmac_map& macs);
     m_off_t headPosForTesting(Transfer& t) const;
+    // SDK-6860 unit-test seam: the transfer nextEligible() picks for a pool of sizes [min, max)
+    // that is not bound to any file (no preflight, no pool binding); takes uploadMutex.
+    Transfer* nextEligibleForTesting(m_off_t min, m_off_t max);
 
     // Release-safe per-iter throttle snapshot consumed by the bench framework
     // (`tests/integration/bench_framework/`). Atomically swaps the underlying
