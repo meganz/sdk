@@ -22,9 +22,15 @@
 #include "SdkTest_test.h"
 #include "wsupload/headers/ScopedUploadSpeedLimit.h"
 
+#if defined(MEGA_USE_WSUPLOAD) && !defined(NDEBUG)
+#include "wsupload/headers/WsUploadTestHelpers.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <map>
@@ -144,6 +150,11 @@ protected:
     // Called once the files `runningAtMove` run, given every queued file's tag; returns when the
     // move must be made (false: the moment never came).
     using MoveMoment = std::function<bool(const std::vector<int>& tags)>;
+    // Called once every file is queued, before the wait for the files `runningAtMove`.
+    using Prepare = std::function<void(::mega::MegaApi&, const std::vector<int>& tags)>;
+    // Installs the read hold before queueing. The guard releases it after the move snapshots or
+    // on an early exit, before cancelling the uploads.
+    using HoldReads = std::function<::mega::ScopedDestructor()>;
 
     // Queues one upload per entry of `sizes`, in order, waits until the files `runningAtMove`
     // are running (all of them at once), moves file `moved` and checks that the files still
@@ -156,7 +167,9 @@ protected:
                  const Move& move,
                  const std::vector<int>& expectedAfterMove,
                  const std::vector<int>& runningAtMove = {0},
-                 const MoveMoment& moveMoment = {})
+                 const MoveMoment& moveMoment = {},
+                 const Prepare& prepare = {},
+                 const HoldReads& holdReads = {})
     {
         ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
         ::mega::MegaApi& api = *megaApi[0];
@@ -182,11 +195,6 @@ protected:
             }};
         ::mega::test::wsupload::ScopedUploadSpeedLimit cap{api, kCapBytesPerSecond};
 
-        for (const auto& name: names)
-        {
-            ::mega::MegaUploadOptions options;
-            api.startUpload(name, root.get(), nullptr, &options, nullptr);
-        }
         // Declared after the speed cap and the local files, so on an early exit the uploads are
         // cancelled before the cap is lifted and the files are deleted.
         const auto cancelUploads = ::mega::makeScopedDestructor(
@@ -194,6 +202,16 @@ protected:
             {
                 (void)synchronousCancelTransfers(0, ::mega::MegaTransfer::TYPE_UPLOAD);
             });
+        std::optional<::mega::ScopedDestructor> readHold;
+        if (holdReads)
+        {
+            readHold.emplace(holdReads());
+        }
+        for (const auto& name: names)
+        {
+            ::mega::MegaUploadOptions options;
+            api.startUpload(name, root.get(), nullptr, &options, nullptr);
+        }
 
         // Every queued file's tag, by name.
         std::vector<int> tags(names.size(), 0);
@@ -216,6 +234,11 @@ protected:
             },
             60000))
             << cell << ": not every upload was queued";
+
+        if (prepare)
+        {
+            ASSERT_NO_FATAL_FAILURE(prepare(api, tags));
+        }
 
         ASSERT_TRUE(WaitFor(
             [&]()
@@ -243,6 +266,7 @@ protected:
         const auto moveAt = Clock::now();
         const auto queuedAfter = notStarted(recorder, tags);
         const auto finishedAfter = recorder.results();
+        readHold.reset();
 
         const auto indexOf = [&tags](const int tag)
         {
@@ -524,6 +548,125 @@ TEST_F(SdkTestTransferReorder, TwoClassMoveToFirst)
 }
 
 #if defined(MEGA_USE_WSUPLOAD) && !defined(NDEBUG) // NDEBUG: MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+// Queue 0 1 2 3, pause 3 and move it to first, then resume it once 1 runs: 3 starts before 2.
+// The read hold keeps 0 at its first read until 3 is paused and moved, and 1 at its first read
+// until 3 is resumed, so the pick of 1 skips the paused 3 and the resume comes after that pick.
+TEST_F(SdkTestTransferReorder, ResumeMovedToFirst)
+{
+    struct ReadHold
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::set<std::uint32_t> readers;
+        std::uint32_t releasedFileno = 0;
+        bool releasedAll = false;
+
+        bool waitForRead(const std::uint32_t fileno)
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            return changed.wait_for(lock,
+                                    std::chrono::seconds(120),
+                                    [&]()
+                                    {
+                                        return readers.count(fileno) != 0;
+                                    });
+        }
+    };
+
+    const auto hold = std::make_shared<ReadHold>();
+    std::uint32_t secondFileno = 0;
+    runCell(
+        "ResumeMovedToFirst",
+        std::vector<size_t>(4, kSmallFileSize),
+        3,
+        [](::mega::MegaApi& api, const std::vector<int>& tags, const int moved)
+        {
+            return waitMove(
+                api,
+                [&](::RequestTracker& rt)
+                {
+                    api.pauseTransferByTag(tags[static_cast<size_t>(moved)], false, &rt);
+                });
+        },
+        {3, 2},
+        {1},
+        [&](const std::vector<int>&)
+        {
+            return hold->waitForRead(secondFileno);
+        },
+        [&](::mega::MegaApi& api, const std::vector<int>& tags)
+        {
+            std::vector<::mega::test::wsupload::WsUploadTransferSnapshot> snapshots;
+            ASSERT_TRUE(::mega::test::wsupload::fetchWsUploadTransferSnapshots(api, snapshots));
+            std::uint32_t firstFileno = 0;
+            for (const auto& snapshot: snapshots)
+            {
+                if (snapshot.tag == tags[0])
+                {
+                    firstFileno = snapshot.wsFileno;
+                }
+                if (snapshot.tag == tags[1])
+                {
+                    secondFileno = snapshot.wsFileno;
+                }
+            }
+            ASSERT_NE(firstFileno, 0u);
+            ASSERT_NE(secondFileno, 0u);
+            ASSERT_TRUE(hold->waitForRead(firstFileno)) << "File 0 did not reach its first read";
+
+            ASSERT_EQ(waitMove(api,
+                               [&](::RequestTracker& rt)
+                               {
+                                   api.pauseTransferByTag(tags[3], true, &rt);
+                               }),
+                      ::mega::API_OK);
+            ASSERT_EQ(waitMove(api,
+                               [&](::RequestTracker& rt)
+                               {
+                                   api.moveTransferToFirstByTag(tags[3], &rt);
+                               }),
+                      ::mega::API_OK);
+
+            {
+                std::lock_guard<std::mutex> lock(hold->mutex);
+                // A WS size class sends one file at a time, so 1 cannot be picked while 0 is
+                // held. If it was, the move came after that pick and the cell could pass without
+                // the fix.
+                ASSERT_FALSE(hold->readers.count(secondFileno))
+                    << "File 1 started before 3 was paused and moved";
+                hold->releasedFileno = firstFileno;
+            }
+            hold->changed.notify_all();
+        },
+        [hold]()
+        {
+            std::lock_guard<std::mutex> lock(::mega::globalMegaTestHooks.mMutex);
+            ::mega::globalMegaTestHooks.onWsUploadBlockingReadForTesting =
+                [hold](const std::uint32_t fileno)
+            {
+                std::unique_lock<std::mutex> readLock(hold->mutex);
+                hold->readers.insert(fileno);
+                hold->changed.notify_all();
+                hold->changed.wait(readLock,
+                                   [&]()
+                                   {
+                                       return hold->releasedAll || hold->releasedFileno == fileno;
+                                   });
+            };
+            return ::mega::makeScopedDestructor(
+                [hold]()
+                {
+                    {
+                        std::lock_guard<std::mutex> readLock(hold->mutex);
+                        hold->releasedAll = true;
+                    }
+                    hold->changed.notify_all();
+                    std::lock_guard<std::mutex> hookLock(::mega::globalMegaTestHooks.mMutex);
+                    ::mega::globalMegaTestHooks.onWsUploadBlockingReadForTesting = nullptr;
+                });
+        });
+}
+
 // Queue 0 1 2 3, move 3 to first right after 0 has sent its bytes: 0 has left the WS queue but is
 // still the head of the transfer list (here its post-upload verify reports a transient error until
 // the move has returned; pending file attributes hold it the same way). 3 starts before 2.

@@ -173,6 +173,44 @@ TEST_F(WsUploadReorder, PausedMovedFileDoesNotBlock)
     EXPECT_EQ(pick(), "t1");
 }
 
+// Pause a queued file, move it to first, and resume it after another file has started: the
+// resumed file is the next pick. The pick made while it was paused moved the scan position past
+// it.
+TEST_F(WsUploadReorder, ResumedMovedFileIsNextPick)
+{
+    mega::Transfer& t0 = add("t0");
+    add("t1");
+    add("t2");
+    mega::Transfer& t3 = add("t3");
+
+    ASSERT_EQ(pick(), "t0");
+    mEngine->pause(t3);
+    mEngine->reposition(t3, &t0);
+    mEngine->remove(t0);
+    ASSERT_EQ(pick(), "t1");
+    mEngine->unpause(t3);
+
+    EXPECT_EQ(pick(), "t3");
+}
+
+// Resuming a file that was never moved keeps the scan position: t1, queued behind the failed t0,
+// still starts before t0's retry.
+TEST_F(WsUploadReorder, ResumedUnmovedFileKeepsRetryOrder)
+{
+    mega::Transfer& t0 = add("t0");
+    mega::Transfer& t1 = add("t1");
+    mega::Transfer& t2 = add("t2");
+
+    mEngine->pause(t2);
+    ASSERT_EQ(pick(), "t0");
+    mEngine->remove(t0);
+    mEngine->enqueue(t0);
+    mEngine->reposition(t0, &t1, false);
+    mEngine->unpause(t2);
+
+    EXPECT_EQ(pick(), "t1");
+}
+
 // The failure requeue (MegaClient::wsReenqueueTransferAfterFailure) re-enqueues the file and
 // repositions it before the next WS transfer: it keeps its place in the queue order, not the end
 // where enqueue() appends it. The scan has wrapped to the head, so the picks follow the queue

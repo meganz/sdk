@@ -1236,9 +1236,22 @@ void UploadEngine::Impl::pause(Transfer& t)
 void UploadEngine::Impl::unpause(Transfer& t)
 {
     withFile(t,
-             [](WsUploadFile& f)
+             [this](WsUploadFile& f)
              {
                  f.setPaused(false);
+                 // SDK-6860: a pick made while the file was paused can leave the scan position
+                 // past it. Move the position back to the file, so the file starts in its queue
+                 // order. A file at or after the position does not change it, so the other files
+                 // keep their order.
+                 cycleNextIt();
+                 for (auto it = fileList.begin(); it != nextIt; ++it)
+                 {
+                     if (*it == &f)
+                     {
+                         nextIt = it;
+                         break;
+                     }
+                 }
              });
 }
 
