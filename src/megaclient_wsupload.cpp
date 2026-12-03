@@ -62,6 +62,24 @@
 namespace mega
 {
 
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+namespace
+{
+// Test hook onWsUploadVerifyHold (SDK-6860): true keeps a verified upload in the transfer list
+// the way a transient verify error does. Callers pass only an upload whose verify returned Ok,
+// because a failed verify has already deleted the Transfer.
+bool wsVerifyHeldByTestHook(const Transfer& t)
+{
+    std::function<bool(int)> verifyHold;
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        verifyHold = globalMegaTestHooks.onWsUploadVerifyHold;
+    }
+    return verifyHold && verifyHold(t.tag);
+}
+} // namespace
+#endif
+
 void MegaClient::maybeStartWsUploadEngine()
 {
     if (mWsEngineStarted)
@@ -155,7 +173,10 @@ void MegaClient::wsReenqueueTransferAfterFailure(Transfer& t,
     if (position.wsBefore && wsIsTransferAlive(t.type, position.wsBefore) &&
         (position.wsBefore->uploadhandle == position.wsBeforeTh))
     {
-        wsEngine()->reposition(t, position.wsBefore);
+        // Keep the scan position: the re-enqueued WsUploadFile has no failure time, so the retry
+        // backoff does not defer it, and only the scan position lets the files queued behind it
+        // start first.
+        wsEngine()->reposition(t, position.wsBefore, false);
     }
 
     if (t.state == TRANSFERSTATE_PAUSED || (xferpaused[t.type] && !t.isForSupport()))
@@ -825,6 +846,45 @@ void MegaClient::installWsEngineCallbacks()
 
                 // Apply any confirmed chunk MAC updates before computing the final macsmac.
                 c.wsMergeDrainedChunkMacs(tt);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                // SDK-6795 integrity tests: fault injection (dropped chunk MACs) before the key.
+                {
+                    std::function<void(m_off_t, chunkmac_map&)> hook;
+                    {
+                        std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+                        hook = globalMegaTestHooks.onUploadTokenChunkMacs;
+                    }
+                    if (hook)
+                    {
+                        hook(tt.size, tt.chunkmacs);
+                    }
+                }
+#endif
+
+                // SDK-6795: never build a node key from an incomplete set of chunk MACs. A slot
+                // that already holds every byte completes on the first re-sent frame of a retry
+                // or resume, before the other re-sent chunks are confirmed. Fail this attempt
+                // instead: Transfer::failed retires the slot, so the whole file goes to a fresh
+                // one.
+                if (const auto coverage = tt.chunkmacs.coverage(tt.size); coverage.missing)
+                {
+                    c.reportIncompleteUploadMacs("WS", tt, coverage);
+                    const auto wsPosition = c.wsDetachTransferBeforeFailure(tt);
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                    const bool stillTrackedAfterDetach = c.wsIsTransferTrackedForTesting(tt);
+                    DEBUG_TEST_HOOK_WSUPLOAD_FAILURE_DETACHED("missing chunk MACs",
+                                                              stillTrackedAfterDetach);
+#endif
+
+                    tt.failed(API_EAGAIN, committer);
+
+                    if (c.wsIsTransferAlive(type, tPtr) && (tPtr->uploadhandle == th))
+                    {
+                        c.wsReenqueueTransferAfterFailure(*tPtr, wsPosition);
+                    }
+                    return;
+                }
 
                 memcpy(&tt.filekey.key, tt.transferkey.data(), SymmCipher::KEYLENGTH);
                 tt.filekey.iv_u64 = static_cast<uint64_t>(tt.ctriv);
@@ -838,7 +898,13 @@ void MegaClient::installWsEngineCallbacks()
 
                 // Verify local file consistency before updating transfer state/conters,
                 // so final completion only happens after verification succeeds.
-                const WsVerifyResult verifyResult = c.wsVerifyUploadUnchanged(tt, committer);
+                WsVerifyResult verifyResult = c.wsVerifyUploadUnchanged(tt, committer);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                if (verifyResult == WsVerifyResult::Ok && wsVerifyHeldByTestHook(tt))
+                {
+                    verifyResult = WsVerifyResult::TransientError;
+                }
+#endif
                 if (verifyResult == WsVerifyResult::TransientError)
                 {
                     c.wsScheduleVerifyUpload(tt);
@@ -1132,7 +1198,14 @@ void MegaClient::wsProcessVerifyUploads()
             continue;
         }
 
-        const WsVerifyResult result = wsVerifyUploadUnchanged(*t, committer);
+        WsVerifyResult result = wsVerifyUploadUnchanged(*t, committer);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        // The hold set in onComplete lasts until the test hook releases it, not one retry.
+        if (result == WsVerifyResult::Ok && wsVerifyHeldByTestHook(*t))
+        {
+            result = WsVerifyResult::TransientError;
+        }
+#endif
         if (result == WsVerifyResult::TransientError)
         {
             pending.retryTimer.backoff(11);
@@ -1450,7 +1523,10 @@ bool MegaClient::prepareUploadForWs(Transfer& t)
     // at openfinished, without TransferSlot/HttpReq:
     //
     // 0) Ensure transfer key/CTR IV exist (WS preflight can run before dispatchTransfers()).
-    if (SymmCipher::isZeroKey(t.transferkey.data(), SymmCipher::KEYLENGTH))
+    //    Same rule as dispatchTransfers(): a transfer without localfilename was never prepared,
+    //    so nothing was uploaded under its key yet and it gets a fresh key and IV.
+    if (t.localfilename.empty() ||
+        SymmCipher::isZeroKey(t.transferkey.data(), SymmCipher::KEYLENGTH))
     {
         byte keyctriv[SymmCipher::KEYLENGTH + sizeof(int64_t)];
         rng.genblock(keyctriv, sizeof keyctriv);
@@ -1459,7 +1535,7 @@ bool MegaClient::prepareUploadForWs(Transfer& t)
             MemAccess::get<uint64_t>((const char*)keyctriv + SymmCipher::KEYLENGTH));
         LOG_debug << "[MegaClient::prepareUploadForWs] generated transferkey/ctriv [t.localfilename"
                      " = "
-                  << t.localfilename << "]";
+                  << t.localfilename << "] [tag=" << t.tag << "] [fileno=" << t.ws_fileno << "]";
     }
 
     // 1) Ensure localfilename is prepared
@@ -1593,13 +1669,31 @@ void MegaClient::wsMergeDrainedChunkMacs(Transfer& t)
     std::vector<chunkmac_map> macUpdates;
     wse->drainConfirmedChunkMacs(t, macUpdates);
     bool mergedChunkMacs = false;
+    size_t alreadyFolded = 0;
     for (auto& m: macUpdates)
     {
-        if (m.size())
+        if (const size_t entries = m.size())
         {
-            t.chunkmacs.finishedUploadChunks(m);
-            mergedChunkMacs = true;
+            const size_t ignored = t.chunkmacs.finishedWsUploadChunks(m);
+            alreadyFolded += ignored;
+            mergedChunkMacs |= ignored < entries;
         }
+    }
+    if (alreadyFolded)
+    {
+        LOG_debug << "[MegaClient::wsMergeDrainedChunkMacs] ignored " << alreadyFolded
+                  << " re-sent chunk MACs already folded into the condensed prefix";
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+        std::function<void(size_t)> hook;
+        {
+            std::lock_guard<std::mutex> hookGuard(globalMegaTestHooks.mMutex);
+            hook = globalMegaTestHooks.onWsMergeIgnoredFoldedChunkMacs;
+        }
+        if (hook)
+        {
+            hook(alreadyFolded);
+        }
+#endif
     }
     if (mergedChunkMacs)
     {
@@ -1696,10 +1790,15 @@ void MegaClient::wsLocallogoutCleanup()
         {
             LOG_err << "WsUpload: engine workers did not quiesce at locallogout — "
                        "intentionally leaking the engine to avoid an unbounded thread "
-                       "join (stuck filesystem IO?) (Cluster E, S12)"
+                       "join (worker blocked in file IO or in a TLS send) (Cluster E, S12)"
                     << " [liveWorkers=" << m_wsEngine->liveWorkerCount()
                     << " managerLive=" << m_wsEngine->managerThreadLive()
                     << " elapsedMs=" << phaseMs() << "]";
+            // SDK-6515: the orphaned worker still owns a live libcurl easy handle and destroys
+            // its libcurl handles when it unblocks, so libcurl's global state must now outlive
+            // every CurlHttpIO — curl_global_cleanup() would tear the TLS backend down under
+            // that handle (an access violation the next time the orphan calls SSPI on Schannel).
+            CurlHttpIO::keepGlobalStateAlive();
             MEGA_WS_LSAN_IGNORE(m_wsEngine.release());
         }
         else

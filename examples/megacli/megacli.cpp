@@ -37,6 +37,7 @@
 #include <bitset>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -859,13 +860,20 @@ void printAlert(UserAlert::Base& b)
 
 void DemoApp::useralerts_updated(UserAlert::Base** b, int count)
 {
-    if (b && notifyAlerts)
+    if (!client->userAlertsEnabled())
     {
-        for (int i = 0; i < count; ++i)
+        LOG_debug << "User alerts disabled, discarding useralerts_updated";
+    }
+    else
+    {
+        if (b && notifyAlerts)
         {
-            if (!b[i]->seen())
+            for (int i = 0; i < count; ++i)
             {
-                printAlert(*b[i]);
+                if (!b[i]->seen())
+                {
+                    printAlert(*b[i]);
+                }
             }
         }
     }
@@ -3642,6 +3650,43 @@ void exec_getdiscountcodeinfo(autocomplete::ACState& ac)
         });
 }
 
+void exec_gets4transferusage(autocomplete::ACState& s)
+{
+    string from, to;
+    s.extractflagparam("-from", from);
+    s.extractflagparam("-to", to);
+    const bool overallUsage = s.extractflag("-overall");
+
+    client->getS4TransferUsage(from.empty() ? 0 : atoi(from.c_str()),
+                               to.empty() ? 0 : atoi(to.c_str()),
+                               overallUsage,
+                               [](const Error& e,
+                                  std::map<std::string, int64_t>&& daily,
+                                  std::optional<int64_t> used,
+                                  int64_t maximumAllowance)
+                               {
+                                   if (e != API_OK)
+                                   {
+                                       cout << "S4 transfer usage failed: " << errorstring(e)
+                                            << endl;
+                                       return;
+                                   }
+
+                                   for (const auto& [date, bytes]: daily)
+                                   {
+                                       cout << date << ": " << bytes << " bytes" << endl;
+                                   }
+
+                                   if (used)
+                                   {
+                                       cout << "Overall usage: " << *used << " bytes" << endl;
+                                   }
+
+                                   cout << "Maximum transfer allowance: " << maximumAllowance
+                                        << " bytes" << endl;
+                               });
+}
+
 void exec_getprotransferstatelite(autocomplete::ACState&)
 {
     TransferQuotaChecker& checker = client->transferQuotaChecker();
@@ -4631,6 +4676,7 @@ static void exec_fusemountadd(autocomplete::ACState& state)
 
     state.extractflagparam("-name", info.mFlags.mName);
 
+    info.mFlags.mIntegrityMode = state.extractflag("-integrity");
     info.mFlags.mPersistent = state.extractflag("-persistent");
     info.mFlags.mReadOnly = state.extractflag("-read-only");
 
@@ -4726,19 +4772,12 @@ static void exec_fusemountenable(autocomplete::ACState& state)
 
     if (result == MOUNT_SUCCESS)
     {
-        std::cout << "Successfully enabled mount \""
-                  << name 
-                  << "\"."
-                  << std::endl;
+        std::cout << "Successfully enabled mount \"" << name << "\"." << std::endl;
 
         return;
     }
 
-    std::cerr << "Failed to enable mount \""
-              << name 
-              << "\": "
-              << toString(result)
-              << std::endl;
+    std::cerr << "Failed to enable mount \"" << name << "\": " << toString(result) << std::endl;
 }
 
 static void exec_fusemountflags(autocomplete::ACState& state)
@@ -4791,6 +4830,19 @@ static void exec_fusemountflags(autocomplete::ACState& state)
     flags->mReadOnly |= readOnly;
     flags->mReadOnly &= !writable;
 
+    auto integrity = state.extractflag("-integrity");
+    auto noIntegrity = state.extractflag("-no-integrity");
+
+    if (integrity && noIntegrity)
+    {
+        std::cerr << "A mount is either in integrity mode or not." << std::endl;
+
+        return;
+    }
+
+    flags->mIntegrityMode |= integrity;
+    flags->mIntegrityMode &= !noIntegrity;
+
     auto persistent = state.extractflag("-persistent");
     auto transient  = state.extractflag("-transient");
 
@@ -4816,18 +4868,11 @@ static void exec_fusemountflags(autocomplete::ACState& state)
         return;
     }
 
-    std::cout << "Enabled at startup: "
-              << flags->mEnableAtStartup
-              << "\n"
-              << "Name: "
-              << flags->mName
-              << "\n"
-              << "Persistent: "
-              << flags->mPersistent
-              << "\n"
-              << "Read-Only: "
-              << flags->mReadOnly
-              << std::endl;
+    std::cout << "Enabled at startup: " << flags->mEnableAtStartup << "\n"
+              << "Integrity Mode: " << flags->mIntegrityMode << "\n"
+              << "Name: " << flags->mName << "\n"
+              << "Persistent: " << flags->mPersistent << "\n"
+              << "Read-Only: " << flags->mReadOnly << std::endl;
 }
 
 static void exec_fusemountlist(autocomplete::ACState& state)
@@ -4855,30 +4900,16 @@ static void exec_fusemountlist(autocomplete::ACState& state)
         if (sourceNode)
             sourcePath = sourceNode->displaypath();
 
-        std::cout << "Mount #"
-                  << (i + 1)
-                  << ":\n"
-                  << "  Enabled at Startup: "
-                  << (info.mFlags.mEnableAtStartup ? "Yes" : "No")
+        std::cout << "Mount #" << (i + 1) << ":\n"
+                  << "  Enabled at Startup: " << (info.mFlags.mEnableAtStartup ? "Yes" : "No")
                   << "\n"
-                  << "  Enabled: "
-                  << client->mFuseService.enabled(info.name())
-                  << "\n"
-                  << "  Name: \""
-                  << info.name()
-                  << "\"\n"
-                  << "  Read "
-                  << (info.mFlags.mReadOnly ? "Only" : "Write")
-                  << "\n"
-                  << "  Source Handle: "
-                  << toNodeHandle(info.mHandle)
-                  << "\n"
-                  << "  Source Path: "
-                  << sourcePath
-                  << "\n"
-                  << "  Target Path: "
-                  << info.mPath.toPath(true)
-                  << "\n"
+                  << "  Enabled: " << client->mFuseService.enabled(info.name()) << "\n"
+                  << "  Integrity Mode: " << (info.mFlags.mIntegrityMode ? "Yes" : "No") << "\n"
+                  << "  Name: \"" << info.name() << "\"\n"
+                  << "  Read " << (info.mFlags.mReadOnly ? "Only" : "Write") << "\n"
+                  << "  Source Handle: " << toNodeHandle(info.mHandle) << "\n"
+                  << "  Source Path: " << sourcePath << "\n"
+                  << "  Target Path: " << info.mPath.toPath(true) << "\n"
                   << std::endl;
     }
 
@@ -5314,7 +5345,7 @@ static void exec_fileserviceread(autocomplete::ACState& state)
         // Kick off the read.
         void read()
         {
-            mFile.read(*this, mOffset, mLength - mOffset, mReadTag);
+            mFile.read(*this, 0, mOffset, mLength - mOffset, mReadTag);
         }
     }; // Reader
 
@@ -5798,6 +5829,11 @@ autocomplete::ACN autocompleteSyntax()
     p->Add(exec_getprotransferstatelite, sequence(text("getprotransferstatelite")));
     p->Add(exec_getuserdata, text("getuserdata"));
     p->Add(exec_getdiscountcodeinfo, sequence(text("getdiscountcodeinfo"), param("code")));
+    p->Add(exec_gets4transferusage,
+           sequence(text("gets4transferusage"),
+                    opt(sequence(flag("-from"), param("YYYYMMDD"))),
+                    opt(sequence(flag("-to"), param("YYYYMMDD"))),
+                    opt(flag("-overall"))));
 
     p->Add(exec_showattributes, sequence(text("showattributes"), remoteFSPath(client, &cwd)));
 
@@ -5968,8 +6004,8 @@ autocomplete::ACN autocompleteSyntax()
            sequence(text("fuse"),
                     text("mount"),
                     text("add"),
-                    repeat(either(sequence(flag("-name"),
-                                           param("name")),
+                    repeat(either(flag("-integrity"),
+                                  sequence(flag("-name"), param("name")),
                                   flag("-persistent"),
                                   flag("-read-only"))),
                     remoteFSFolder(client, &cwd, "source"),
@@ -5996,8 +6032,9 @@ autocomplete::ACN autocompleteSyntax()
                     param("name"),
                     repeat(either(flag("-disabled-at-startup"),
                                   flag("-enabled-at-startup"),
-                                  sequence(flag("-name"),
-                                           param("name")),
+                                  flag("-integrity"),
+                                  sequence(flag("-name"), param("name")),
+                                  flag("-no-integrity"),
                                   flag("-persistent"),
                                   flag("-read-only"),
                                   flag("-transient"),

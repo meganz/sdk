@@ -1,0 +1,19 @@
+diff --git a/Source/FreeImage/PluginRAS.cpp b/Source/FreeImage/PluginRAS.cpp
+--- a/Source/FreeImage/PluginRAS.cpp
++++ b/Source/FreeImage/PluginRAS.cpp
+@@ -237,6 +237,15 @@ Load(FreeImageIO *io, fi_handle handle, int page, int flags, void *data) {
+ 			throw FI_MSG_ERROR_MAGIC_NUMBER;
+ 		}
+ 
++		// FreeImage_AllocateHeader() takes width and height as int and uses
++		// their absolute value. A value above INT_MAX gives a much smaller dib,
++		// but the loops below still use the header value and write past it.
++		// The 32bpp row buffer is width * 4 bytes in a DWORD, so the width must
++		// also leave room for that.
++		if ((header.width == 0) || (header.width > INT_MAX / 4) || (header.height == 0) || (header.height > INT_MAX)) {
++			throw FI_MSG_ERROR_PARSING;
++		}
++
+ 		// Allocate a new DIB
+ 
+ 		switch(header.depth) {

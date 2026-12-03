@@ -3,6 +3,7 @@
 #include <mega/file_service/application_data.h>
 #include <mega/file_service/file_callbacks.h>
 #include <mega/file_service/file_request_tags.h>
+#include <mega/file_service/file_touch_flags.h>
 #include <mega/file_service/file_touch_request_forward.h>
 
 #include <cstdint>
@@ -31,6 +32,9 @@ struct FileTouchRequest
 
     // What should we set the file's modification time to?
     std::int64_t mModified;
+
+    // Flags controlling this touch's behavior.
+    FileTouchFlags mFlags{0};
 }; // FileTouchRequest
 
 } // file_service

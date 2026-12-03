@@ -838,6 +838,9 @@ bool User::setChanged(attr_t at)
         case ATTR_RECENT_CLEAR_TIMESTAMP:
             changed.recentClearTimestamp = true;
             break;
+        case ATTR_PINNED_ITEMS:
+            changed.pinnedItems = true;
+            break;
         default:
             return false;
     }

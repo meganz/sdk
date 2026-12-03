@@ -58,12 +58,19 @@ struct MEGA_API NewShare
 
     handle pending;
     bool upgrade_pending_to_full;
-    bool have_key, have_auth, remove_key;
+    bool have_key, remove_key;
 
     byte key[SymmCipher::BLOCKSIZE];
-    byte auth[SymmCipher::BLOCKSIZE];
 
-    NewShare(handle, int, handle, accesslevel_t, m_time_t, const byte*, const byte* = NULL, handle = UNDEF, bool = false, bool = false);
+    NewShare(handle,
+             int,
+             handle,
+             accesslevel_t,
+             m_time_t,
+             const byte*,
+             handle = UNDEF,
+             bool = false,
+             bool = false);
 };
 
 } // namespace

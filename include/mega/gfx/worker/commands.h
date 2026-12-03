@@ -20,6 +20,7 @@
 
 #include "mega/gfx/worker/tasks.h"
 #include "mega/log_level.h"
+#include "mega/testhooks.h"
 
 #include <memory>
 
@@ -64,11 +65,36 @@ public:
     }
 };
 
-struct CommandShutDown : public ICommand
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+struct CommandAbort: public ICommand
 {
-    CommandType type() const override { return CommandType::SHUTDOWN; }
+    CommandType type() const override
+    {
+        return CommandType::ABORT;
+    }
 
-    std::string typeStr() const override { return "SHUTDOWN"; };
+    std::string typeStr() const override
+    {
+        return "ABORT";
+    }
+
+    std::string serialize() const override;
+
+    bool unserialize(const std::string& data) override;
+};
+#endif
+
+struct CommandShutDown: public ICommand
+{
+    CommandType type() const override
+    {
+        return CommandType::SHUTDOWN;
+    }
+
+    std::string typeStr() const override
+    {
+        return "SHUTDOWN";
+    };
 
     std::string serialize() const override;
 

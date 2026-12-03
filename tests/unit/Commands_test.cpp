@@ -512,4 +512,345 @@ TEST(Commands, CommandGetUserQuota_parseFailureStillReportsToCompletion)
     EXPECT_EQ(API_EINTERNAL, *completionError);
 }
 
+// Runs procresult(CmdArray) of an account details command on a server reply.
+template<typename CommandType>
+std::shared_ptr<AccountDetails> parseAccountDetailsReply(const char* reply)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto details = std::make_shared<AccountDetails>();
+
+    CommandType command(client.get(), details);
+    command.client = client.get();
+
+    // The framework enters the reply array before calling procresult(CmdArray).
+    JSON json;
+    json.pos = reply;
+    EXPECT_TRUE(json.enterarray());
+    command.procresult(Command::CmdArray, json);
+
+    return details;
+}
+
+TEST(Commands, CommandGetUserTransactions_readsOnlyTheValueOfEachField)
+{
+    // Short values must not pull in the JSON text that follows them.
+    auto details =
+        parseAccountDetailsReply<CommandGetUserTransactions>(R"([["ab",1700000000,2.5,"EU"]])");
+
+    ASSERT_EQ(1u, details->transactions.size());
+    const AccountTransaction& transaction = details->transactions[0];
+    EXPECT_STREQ("ab", transaction.handle);
+    EXPECT_STREQ("EU", transaction.currency);
+    EXPECT_EQ(1700000000, transaction.timestamp);
+    EXPECT_EQ(2.5, transaction.delta);
+}
+
+TEST(Commands, CommandGetUserTransactions_cutsTooLongValues)
+{
+    auto details = parseAccountDetailsReply<CommandGetUserTransactions>(
+        R"([["abcdefghijkLONGER",1700000000,2.5,"EURO"]])");
+
+    ASSERT_EQ(1u, details->transactions.size());
+    EXPECT_STREQ("abcdefghijk", details->transactions[0].handle);
+    EXPECT_STREQ("EUR", details->transactions[0].currency);
+}
+
+TEST(Commands, CommandGetUserTransactions_skipsEntryWithoutCurrency)
+{
+    auto details =
+        parseAccountDetailsReply<CommandGetUserTransactions>(R"([["abcdefghijk",1700000000,2.5]])");
+
+    EXPECT_TRUE(details->transactions.empty());
+}
+
+TEST(Commands, CommandGetUserTransactions_truncatedReplyDoesNotReadPastTheBuffer)
+{
+    // The reply ends right after the first letter of the currency. The buffer has exactly the
+    // reply size, so reading 3 bytes of the currency would go past it.
+    const std::string reply = R"([["abcdefghijk",1700000000,2.5,"E)";
+    auto buffer = std::make_unique<char[]>(reply.size() + 1);
+    std::copy(reply.begin(), reply.end(), buffer.get());
+    buffer[reply.size()] = '\0';
+
+    auto details = parseAccountDetailsReply<CommandGetUserTransactions>(buffer.get());
+
+    EXPECT_TRUE(details->transactions.empty());
+}
+
+TEST(Commands, CommandGetUserPurchases_readsOnlyTheValueOfEachField)
+{
+    auto details =
+        parseAccountDetailsReply<CommandGetUserPurchases>(R"([["ab",1700000000,9.99,"EU",4]])");
+
+    ASSERT_EQ(1u, details->purchases.size());
+    const AccountPurchase& purchase = details->purchases[0];
+    EXPECT_STREQ("ab", purchase.handle);
+    EXPECT_STREQ("EU", purchase.currency);
+    EXPECT_EQ(1700000000, purchase.timestamp);
+    EXPECT_EQ(9.99, purchase.amount);
+    EXPECT_EQ(4, purchase.method);
+}
+
+TEST(Commands, CommandGetUserTransactions_keepsEntryWithEmptyHandle)
+{
+    auto details =
+        parseAccountDetailsReply<CommandGetUserTransactions>(R"([["",1700000000,2.5,"EUR"]])");
+
+    ASSERT_EQ(1u, details->transactions.size());
+    EXPECT_STREQ("", details->transactions[0].handle);
+    EXPECT_STREQ("EUR", details->transactions[0].currency);
+}
+
+TEST(Commands, CommandGetUserSessions_readsOnlyTheValueOfCountry)
+{
+    auto details = parseAccountDetailsReply<CommandGetUserSessions>(
+        R"([[1700000000,1700000001,"agent","1.2.3.4","N",1,"AAAAAAAAAAA",1,"device"]])");
+
+    ASSERT_EQ(1u, details->sessions.size());
+    const AccountSession& session = details->sessions[0];
+    EXPECT_STREQ("N", session.country);
+    EXPECT_EQ(1, session.current);
+    EXPECT_EQ(1, session.alive);
+    EXPECT_EQ("device", session.deviceid);
+}
+
+TEST(Commands, CommandGetUserSessions_emptyCountryStaysEmpty)
+{
+    auto details = parseAccountDetailsReply<CommandGetUserSessions>(
+        R"([[1700000000,1700000001,"agent","1.2.3.4","",1,"AAAAAAAAAAA",1,"device"]])");
+
+    ASSERT_EQ(1u, details->sessions.size());
+    EXPECT_STREQ("", details->sessions[0].country);
+    EXPECT_EQ(1, details->sessions[0].current);
+}
+
+// Runs procresult(CmdObject) of CommandGetUserQuota on a server reply.
+std::shared_ptr<AccountDetails> parseAccountQuotaReply(const char* reply)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto details = std::make_shared<AccountDetails>();
+
+    // storage/transfer/pro all false: this skips the storage sanity checks.
+    CommandGetUserQuota command(client.get(), details, false, false, false, 0);
+    command.client = client.get();
+
+    JSON json;
+    json.pos = reply;
+    EXPECT_TRUE(json.enterobject());
+    command.procresult(Command::CmdObject, json);
+
+    return details;
+}
+
+TEST(Commands, CommandGetUserQuota_balanceReadsOnlyTheValueOfCurrency)
+{
+    auto details = parseAccountQuotaReply(R"({"balance":[[1.5,"E"]]})");
+
+    ASSERT_EQ(1u, details->balances.size());
+    EXPECT_EQ(1.5, details->balances[0].amount);
+    EXPECT_STREQ("E", details->balances[0].currency);
+}
+
+TEST(Commands, CommandGetUserQuota_balanceWithoutCurrencyIsSkipped)
+{
+    auto details = parseAccountQuotaReply(R"({"balance":[[1.5],[2.5,"EUR"]]})");
+
+    ASSERT_EQ(1u, details->balances.size());
+    EXPECT_EQ(2.5, details->balances[0].amount);
+    EXPECT_STREQ("EUR", details->balances[0].currency);
+}
+
+struct S4UsageReply
+{
+    bool parsed = false;
+    std::optional<error> e;
+    std::map<std::string, int64_t> daily;
+    std::optional<int64_t> used;
+    int64_t maximumAllowance = 0;
+};
+
+// Feeds an s4pqu reply to the command and returns what reached the completion.
+S4UsageReply s4UsageReply(const Command::Result& result,
+                          const char* reply,
+                          bool overallUsage = false)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+
+    S4UsageReply out;
+    CommandGetS4TransferUsage command(client.get(),
+                                      0,
+                                      0,
+                                      overallUsage,
+                                      [&out](const Error& e,
+                                             std::map<std::string, int64_t>&& daily,
+                                             std::optional<int64_t> used,
+                                             int64_t maximumAllowance)
+                                      {
+                                          out.e = static_cast<error>(e);
+                                          out.daily = std::move(daily);
+                                          out.used = used;
+                                          out.maximumAllowance = maximumAllowance;
+                                      });
+    command.client = client.get();
+
+    JSON json;
+    json.pos = reply;
+    // The framework enters the reply object before calling procresult(CmdObject).
+    if (result.hasJsonObject() && !json.enterobject())
+        return out;
+
+    out.parsed = command.procresult(result, json);
+    return out;
+}
+
+TEST(Commands, CommandGetS4TransferUsage_parsesDailyUsageAndOverallUsage)
+{
+    const auto r = s4UsageReply(
+        Command::Result(Command::CmdObject),
+        R"({"s4dl":{"20260829":0,"20260830":12345,"20260831":0},"s4xfer":197912092999680,"used":12345})",
+        true);
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_OK}, r.e);
+    const std::map<std::string, int64_t> expected{{"20260829", 0},
+                                                  {"20260830", 12345},
+                                                  {"20260831", 0}};
+    EXPECT_EQ(expected, r.daily);
+    EXPECT_EQ(std::optional<int64_t>{12345}, r.used);
+    EXPECT_EQ(197912092999680, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_usedIsAbsentWhenNotReturned)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject),
+                                R"({"s4dl":{"20261013":42},"unknown":1})");
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_OK}, r.e);
+    EXPECT_EQ((std::map<std::string, int64_t>{{"20261013", 42}}), r.daily);
+    EXPECT_FALSE(r.used.has_value());
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_missingRequestedUsedIsInternalError)
+{
+    const auto r =
+        s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{"20261013":42}})", true);
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_FALSE(r.used.has_value());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_errorReachesCompletion)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdError, Error(API_EACCESS)), "]");
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_EACCESS}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+    EXPECT_FALSE(r.used.has_value());
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_bareOkReplyIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdError, Error(API_OK)), "]", true);
+
+    EXPECT_TRUE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+    EXPECT_FALSE(r.used.has_value());
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_nonObjectReplyIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdItem), "5]");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_nonNumericBytesIsInternalError)
+{
+    const auto r =
+        s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{"20261013":"abc"}})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_negativeDailyBytesIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{"20261013":-5}})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_arrayDailyUsageIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":[]})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_TRUE(r.daily.empty());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_negativeUsedIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{},"used":-1})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_FALSE(r.used.has_value());
+}
+
+TEST(Commands, CommandGetS4TransferUsage_negativeMaximumAllowanceIsInternalError)
+{
+    const auto r = s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{},"s4xfer":-1})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_nonNumericMaximumAllowanceIsInternalError)
+{
+    const auto r =
+        s4UsageReply(Command::Result(Command::CmdObject), R"({"s4dl":{},"s4xfer":"unlimited"})");
+
+    EXPECT_FALSE(r.parsed);
+    EXPECT_EQ(std::optional{API_EINTERNAL}, r.e);
+    EXPECT_EQ(-1, r.maximumAllowance);
+}
+
+TEST(Commands, CommandGetS4TransferUsage_sendsOnlyGivenArguments)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    const auto noop =
+        [](const Error&, std::map<std::string, int64_t>&&, std::optional<int64_t>, int64_t) {};
+
+    CommandGetS4TransferUsage all(client.get(), 20261001, 20261014, true, noop);
+    const std::string allJson = all.getJSON(client.get());
+    EXPECT_NE(std::string::npos, allJson.find(R"("a":"s4pqu")"));
+    EXPECT_NE(std::string::npos, allJson.find(R"("fd":20261001)"));
+    EXPECT_NE(std::string::npos, allJson.find(R"("td":20261014)"));
+    EXPECT_NE(std::string::npos, allJson.find(R"("ou":1)"));
+
+    // 0 dates and no overall usage leave the server defaults (today, no total)
+    CommandGetS4TransferUsage none(client.get(), 0, 0, false, noop);
+    const std::string noneJson = none.getJSON(client.get());
+    EXPECT_EQ(std::string::npos, noneJson.find("\"fd\""));
+    EXPECT_EQ(std::string::npos, noneJson.find("\"td\""));
+    EXPECT_EQ(std::string::npos, noneJson.find("\"ou\""));
+}
+
 } // anonymous

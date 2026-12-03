@@ -7,6 +7,7 @@
 #include <mega/file_service/file_range_forward.h>
 #include <mega/file_service/file_service_context_forward.h>
 #include <mega/file_service/file_structure_mutex.h>
+#include <mega/file_service/file_verification.h>
 #include <mega/types.h>
 
 #include <cstddef>
@@ -78,6 +79,9 @@ class FileInfoContext
     // Serializes operations that alter this file's location.
     mutable FileStructureMutex mStructureMutex;
 
+    // Has this file's content been verified against its node's MAC?
+    FileVerification mVerification;
+
 public:
     FileInfoContext(std::int64_t accessed,
                     common::Activity activity,
@@ -90,7 +94,8 @@ public:
                     std::int64_t modified,
                     std::uint64_t reportedSize,
                     FileServiceContext& service,
-                    std::uint64_t size);
+                    std::uint64_t size,
+                    bool verified);
 
     ~FileInfoContext();
 
@@ -170,6 +175,12 @@ public:
 
     // Release a read lock held on this instance.
     void unlock_shared() const;
+
+    // Update this file's verification state.
+    void verification(FileVerification verification);
+
+    // Has this file's content been verified against its node's MAC?
+    FileVerification verification() const;
 
     // Signal that data has been written to the file.
     void written(const ApplicationData& applicationData,

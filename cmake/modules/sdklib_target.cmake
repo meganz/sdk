@@ -36,6 +36,7 @@ set(SDKLIB_HEADERS
     include/mega/autocomplete.h
     include/mega/serialize64.h
     include/mega/nodemanager.h
+    include/mega/pinned_items.h
     include/mega/setandelement.h
     include/mega/testhooks.h
     include/mega/share.h
@@ -54,6 +55,7 @@ set(SDKLIB_HEADERS
     include/mega/raid.h
     include/mega/raidproxy.h
     include/mega/logging.h
+    include/mega/feature_toggle.h
     include/mega/file.h
     include/mega/sync.h
     include/mega/syncfilter.h
@@ -122,6 +124,7 @@ set(SDKLIB_SOURCES
     src/command.cpp
     src/commands.cpp
     src/db.cpp
+    src/feature_toggle.cpp
     src/file.cpp
     src/fileattributefetch.cpp
     src/filefingerprint.cpp
@@ -140,6 +143,7 @@ set(SDKLIB_SOURCES
     src/megaclientprefs.cpp
     src/node.cpp
     src/pendingcontactrequest.cpp
+    src/pinned_items.cpp
     src/textchat.cpp
     src/proxy.cpp
     src/pubkeyaction.cpp
@@ -372,9 +376,11 @@ target_sources_conditional(SDKlib
     include/mega/wsupload.h
     include/mega/transfer/ws/ws_curl_handles.h
     include/mega/transfer/ws/ws_encryption.h
+    include/mega/transfer/ws/ws_pinned_admission.h
     include/mega/transfer/ws/ws_pool_mgr.h
     include/mega/transfer/ws/ws_quota.h
     include/mega/transfer/ws/ws_quota_types.h
+    include/mega/transfer/ws/ws_restore_policy.h
     include/mega/transfer/ws/ws_upload_file.h
     include/mega/transfer/ws/wsupload_engine.h
     include/mega/transfer/ws/wsupload_internal.h
@@ -387,6 +393,8 @@ target_sources_conditional(SDKlib
     src/transfer/ws/ws_pool.cpp
     src/transfer/ws/ws_pool_mgr.cpp
     src/transfer/ws/ws_quota.cpp
+    src/transfer/ws/ws_pinned_admission.cpp
+    src/transfer/ws/ws_restore_policy.cpp
     src/transfer/ws/ws_upload_file.cpp
     src/megaclient_wsupload.cpp
 )

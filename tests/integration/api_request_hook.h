@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -46,6 +47,11 @@ std::string commandStringArg(const std::string& command, const std::string& argN
  *
  * The hook already in place, if any, is offered every request first and stays in charge of the ones
  * it handles, and is put back on destruction.
+ *
+ * The hook can still be called after this object is destroyed: an SDK thread may have copied it
+ * just before and call the copy afterwards. Whatever the hook captures must stay valid for such a
+ * call, so capture state by value, for instance through a shared_ptr, rather than by reference to
+ * the test's stack.
  */
 class ScopedHttpReqPostHook
 {
@@ -55,12 +61,10 @@ public:
     explicit ScopedHttpReqPostHook(Hook hook);
     ~ScopedHttpReqPostHook();
 
-    // The installed hook holds a pointer to this object.
     ScopedHttpReqPostHook(const ScopedHttpReqPostHook&) = delete;
     ScopedHttpReqPostHook& operator=(const ScopedHttpReqPostHook&) = delete;
 
 private:
-    const Hook mHook;
     Hook mPrev;
 };
 
@@ -100,20 +104,51 @@ public:
     // True once a request has been answered with the error.
     bool fired() const
     {
-        return mFired.load();
+        return mState->fired.load();
     }
 
 private:
+    // Shared with the installed hook, which can still run after this object is gone.
+    struct State
+    {
+        const ::mega::error error;
+        const std::optional<ExtraInfo> extraInfo;
+        const CommandPredicate accept;
+        std::atomic<bool> fired{false};
+    };
+
     ScopedApiErrorInjector(::mega::error e,
                            std::optional<ExtraInfo> extraInfo,
                            CommandPredicate accept);
 
-    bool injectError(::mega::HttpReq* req);
+    static bool injectError(State& state, ::mega::HttpReq* req);
 
-    const ::mega::error mError;
-    const std::optional<ExtraInfo> mExtraInfo;
-    const CommandPredicate mAccept;
-    std::atomic<bool> mFired{false};
+    const std::shared_ptr<State> mState;
+    ScopedHttpReqPostHook mHook;
+};
+
+/**
+ * @class ScopedSc50Counter
+ * @brief Counts the sc50 user-alert catch-up requests one client posts, for as long as it lives.
+ *
+ * The hook is global, so the client is told apart by the logging name its MegaApi was given
+ * (MegaApi::setLoggingName), which prefixes the log name of every request that client sends.
+ */
+class ScopedSc50Counter
+{
+public:
+    explicit ScopedSc50Counter(const std::string& loggingName);
+
+    int count() const
+    {
+        return mCount.load();
+    }
+
+private:
+    bool record(::mega::HttpReq* req);
+
+    const std::string mLogNamePrefix;
+    std::atomic<int> mCount{0};
 
     // Declared last so the hook, which holds a pointer to this object, is uninstalled before the
     // members it uses are destroyed.

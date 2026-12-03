@@ -41,6 +41,36 @@
 
 namespace mega {
 
+namespace
+{
+
+// Reads the next JSON value into a fixed-size text field and always ends it with a zero.
+// The server decides the value length, so a value longer than the field is cut.
+// A value of a different length than the field is logged, because the server should not send it.
+// Returns false and leaves the field empty if there is no value.
+template<size_t N>
+bool readFixedField(JSON& json, const char* name, char (&field)[N])
+{
+    field[0] = '\0';
+
+    string value;
+    if (!json.storeobject(&value))
+    {
+        return false;
+    }
+
+    if (value.size() != N - 1)
+    {
+        LOG_warn << "Unexpected length of " << name << ": " << value.size() << " instead of "
+                 << N - 1;
+    }
+
+    field[value.copy(field, N - 1)] = '\0';
+    return true;
+}
+
+} // namespace
+
 CommandPutFA::CommandPutFA(NodeOrUploadHandle cth,
                            fatype /*ctype*/,
                            bool forceSSL,
@@ -2123,7 +2153,7 @@ CommandSetShare::CommandSetShare(MegaClient* client, std::shared_ptr<Node> n, Us
 
     if (a != ACCESS_UNKNOWN)
     {
-        // TODO: dummy key/handleauth - FIXME: remove when the server allows it
+        // TODO: dummy owner key/handle auth ("ok"/"ha") - FIXME: remove when the server allows it
         memset(key, 0, sizeof key);
         memset(auth, 0, sizeof auth);
         arg("ok", key, sizeof key);
@@ -2357,7 +2387,7 @@ bool CommandPendingKeys::procresult(Result r, JSON& json)
 CommandSetPendingContact::CommandSetPendingContact(MegaClient* client, const char* temail, opcactions_t action, const char* msg, const char* oemail, handle contactLink, Completion completion)
 {
     mSeqtagArray = true;
-    
+
     cmd("upc");
 
     if (oemail != NULL)
@@ -3387,7 +3417,7 @@ bool CommandPurchaseCheckout::procresult(Result r, JSON& json)
 CommandRemoveContact::CommandRemoveContact(MegaClient* client, const char* m, visibility_t show, Completion completion)
 {
     mSeqtagArray = true;
-    
+
     this->email = m ? m : "";
     this->v = show;
 
@@ -4628,6 +4658,7 @@ bool CommandGetUserData::procresult(Result r, JSON& json)
     string s4container, s4containerVersion;
     string devOpt, devOptVersion;
     string rcts, rctsVersion;
+    string pin, pinVersion;
     string lastPurgeAcknowledged, versionLastPurgeAcknowledged;
 
     bool uspw = false;
@@ -5082,6 +5113,12 @@ bool CommandGetUserData::procresult(Result r, JSON& json)
         case makeNameid("*!rcts"):
         {
             parseUserAttribute(json, rcts, rctsVersion);
+            break;
+        }
+
+        case makeNameid("*!pin"):
+        {
+            parseUserAttribute(json, pin, pinVersion);
             break;
         }
 
@@ -5595,6 +5632,11 @@ bool CommandGetUserData::procresult(Result r, JSON& json)
                                                                rcts,
                                                                rctsVersion,
                                                                ATTR_RECENT_CLEAR_TIMESTAMP);
+
+                // "*!pin" comes back with the login response, cache it directly without a separate
+                // `uga`.
+                changes |=
+                    updatePrivateEncryptedUserAttribute(u, pin, pinVersion, ATTR_PINNED_ITEMS);
 
                 if (!lastPurgeAcknowledged.empty() || !versionLastPurgeAcknowledged.empty())
                 {
@@ -6156,20 +6198,13 @@ bool CommandGetUserQuota::procresult(Result r, JSON& json)
             // Balance of your account
                 if (json.enterarray())
                 {
-                    const char* cur;
-                    double amount;
-
                     while (json.enterarray())
                     {
-                        amount = json.getfloat();
-                        cur = json.getvalue();
-                        if (cur)
+                        AccountBalance balance{};
+                        balance.amount = json.getfloat();
+                        if (readFixedField(json, "balance currency", balance.currency))
                         {
-                            size_t t = details->balances.size();
-                            details->balances.resize(t + 1);
-                            details->balances[t].amount = amount;
-                            memcpy(details->balances[t].currency, cur, 3);
-                            details->balances[t].currency[3] = 0;
+                            details->balances.push_back(balance);
                         }
 
                         json.leavearray();
@@ -6652,21 +6687,15 @@ bool CommandGetUserTransactions::procresult(Result, JSON& json)
 
     while (json.enterarray())
     {
-        const char* handle = json.getvalue();
-        m_time_t ts = json.getint();
-        double delta = json.getfloat();
-        const char* cur = json.getvalue();
+        AccountTransaction transaction{};
+        const bool hasHandle = readFixedField(json, "transaction handle", transaction.handle);
+        transaction.timestamp = json.getint();
+        transaction.delta = json.getfloat();
+        const bool hasCurrency = readFixedField(json, "transaction currency", transaction.currency);
 
-        if (handle && (ts > 0) && cur)
+        if (hasHandle && (transaction.timestamp > 0) && hasCurrency)
         {
-            size_t t = details->transactions.size();
-            details->transactions.resize(t + 1);
-            memcpy(details->transactions[t].handle, handle, 11);
-            details->transactions[t].handle[11] = 0;
-            details->transactions[t].timestamp = ts;
-            details->transactions[t].delta = delta;
-            memcpy(details->transactions[t].currency, cur, 3);
-            details->transactions[t].currency[3] = 0;
+            details->transactions.push_back(transaction);
         }
 
         if (!json.leavearray())
@@ -6696,23 +6725,16 @@ bool CommandGetUserPurchases::procresult(Result, JSON& json)
 
     while (json.enterarray())
     {
-        const char* handle = json.getvalue();
-        const m_time_t ts = json.getint();
-        double amount = json.getfloat();
-        const char* cur = json.getvalue();
-        int method = (int)json.getint();
+        AccountPurchase purchase{};
+        const bool hasHandle = readFixedField(json, "purchase handle", purchase.handle);
+        purchase.timestamp = json.getint();
+        purchase.amount = json.getfloat();
+        const bool hasCurrency = readFixedField(json, "purchase currency", purchase.currency);
+        purchase.method = (int)json.getint();
 
-        if (handle && (ts > 0) && cur && (method >= 0))
+        if (hasHandle && (purchase.timestamp > 0) && hasCurrency && (purchase.method >= 0))
         {
-            size_t t = details->purchases.size();
-            details->purchases.resize(t + 1);
-            memcpy(details->purchases[t].handle, handle, 11);
-            details->purchases[t].handle[11] = 0;
-            details->purchases[t].timestamp = ts;
-            details->purchases[t].amount = amount;
-            memcpy(details->purchases[t].currency, cur, 3);
-            details->purchases[t].currency[3] = 0;
-            details->purchases[t].method = method;
+            details->purchases.push_back(purchase);
         }
 
         if (!json.leavearray())
@@ -6750,9 +6772,7 @@ bool CommandGetUserSessions::procresult(Result, JSON& json)
         json.storeobject(&details->sessions[t].useragent);
         json.storeobject(&details->sessions[t].ip);
 
-        const char* country = json.getvalue();
-        memcpy(details->sessions[t].country, country ? country : "\0\0", 2);
-        details->sessions[t].country[2] = 0;
+        readFixedField(json, "session country", details->sessions[t].country);
 
         details->sessions[t].current = (int)json.getint();
 
@@ -7499,17 +7519,12 @@ CommandFetchNodes::CommandFetchNodes(MegaClient* client,
     // End of node versions array
     mFilters.emplace("{[f2", f.first->second);
 
-    // Legacy keys (one by one)
-    mFilters.emplace("{[ok0{", [client](JSON *json)
-    {
-        if (!json->enterobject())
-        {
-            return JSONSplitter::CallbackResult::FAILED;
-        }
-
-        client->readokelement(json);
-        return JSONSplitter::ResultFromBool(json->leaveobject());
-    });
+    // skip legacy keys
+    mFilters.emplace("{[ok0{",
+                     [](JSON* json)
+                     {
+                         return JSONSplitter::ResultFromBool(json->storeobject());
+                     });
 
     // Outgoing shares (one by one)
     f = mFilters.emplace("{[s{", [client](JSON *json)
@@ -7748,11 +7763,6 @@ bool CommandFetchNodes::procresult(Result r, JSON& json)
                     client->app->fetchnodes_result(API_EINTERNAL);
                     return false;
                 }
-                break;
-
-            case makeNameid("ok0"):
-                // outgoing sharekeys
-                client->readok(&json);
                 break;
 
             case makeNameid("s"):
@@ -13711,4 +13721,124 @@ bool CommandDiscountCodeGetInfo::procresult(Command::Result r, JSON& json)
     }
     return true;
 }
+
+CommandGetS4TransferUsage::CommandGetS4TransferUsage(MegaClient* client,
+                                                     int fromDate,
+                                                     int toDate,
+                                                     bool overallUsage,
+                                                     CompletionCallback&& completion):
+    mOverallUsage(overallUsage)
+{
+    assert(completion);
+
+    cmd("s4pqu");
+    // omitted dates default to today on the server
+    if (fromDate)
+        arg("fd", fromDate);
+    if (toDate)
+        arg("td", toDate);
+    if (overallUsage)
+        arg("ou", 1);
+
+    tag = client->reqtag;
+
+    mCompletion = std::move(completion);
+}
+
+bool CommandGetS4TransferUsage::procresult(Result r, JSON& json)
+{
+    if (!r.hasJsonObject())
+    {
+        const Error e = r.wasStrictlyError() ? r.errorOrOK() : Error(API_EINTERNAL);
+        mCompletion(e, {}, std::nullopt, -1);
+        return r.wasErrorOrOK();
+    }
+
+    const auto fail = [this]()
+    {
+        mCompletion(API_EINTERNAL, {}, std::nullopt, -1);
+        return false;
+    };
+
+    const auto parseBytes = [](const std::string& text, int64_t& value)
+    {
+        const auto end = text.data() + text.size();
+        const auto [p, ec] = std::from_chars(text.data(), end, value);
+        return ec == std::errc{} && p == end && value >= 0;
+    };
+
+    std::map<std::string, int64_t> daily;
+    // Total S4 proxy transfer bytes used since the start of the currently active quota period.
+    // Only present when ou is set.
+    std::optional<int64_t> used;
+    // Maximum S4 transfer allowance in bytes, or -1 if the server didn't return it
+    int64_t maximumAllowance{-1};
+    for (;;)
+    {
+        switch (json.getnameid())
+        {
+            case makeNameid("s4dl"):
+            {
+                if (!json.enterobject())
+                {
+                    return fail();
+                }
+
+                std::string date, bytes;
+                while (json.storeKeyValueFromObject(date, bytes))
+                {
+                    int64_t value = 0;
+                    if (!parseBytes(bytes, value))
+                    {
+                        return fail();
+                    }
+
+                    daily[date] = value;
+                }
+                if (!json.leaveobject())
+                {
+                    return fail();
+                }
+                break;
+            }
+
+            case makeNameid("used"):
+            {
+                std::string bytes;
+                int64_t value = 0;
+                if (!json.storeobject(&bytes) || !parseBytes(bytes, value))
+                {
+                    return fail();
+                }
+                used = value;
+                break;
+            }
+
+            case makeNameid("s4xfer"): // maximum S4 transfer allowance
+            {
+                std::string bytes;
+                int64_t value = -1;
+                if (!json.storeobject(&bytes) || !parseBytes(bytes, value))
+                {
+                    return fail();
+                }
+
+                maximumAllowance = value;
+                break;
+            }
+            case EOO:
+                if (mOverallUsage && !used)
+                {
+                    mCompletion(API_EINTERNAL, {}, std::nullopt, -1);
+                    return true; // the reply was consumed.
+                }
+                mCompletion(API_OK, std::move(daily), used, maximumAllowance);
+                return true;
+            default:
+                if (!json.storeobject())
+                    return fail();
+        }
+    }
+}
+
 } // namespace

@@ -64,8 +64,10 @@ SecurityDescriptor& SecurityDescriptor::operator=(const SecurityDescriptor& rhs)
 
 bool SecurityDescriptor::operator==(const SecurityDescriptor& rhs) const
 {
+    // Self-relative descriptors with identical content can differ in layout
+    // so compare their canonical (SDDL) forms.
     if (mDescriptor && rhs.mDescriptor)
-        return EqualSid(mDescriptor.get(), rhs.mDescriptor.get());
+        return toString(*this) == toString(rhs);
 
     return !mDescriptor == !rhs.mDescriptor;
 }
@@ -196,13 +198,17 @@ void SecurityDescriptor::swap(SecurityDescriptor& other)
     swap(mDescriptor, other.mDescriptor);
 }
 
+// Mounted content is the user's decrypted cloud data so the DACLs below are
+// protected (no inheritance) and grant access only to the user running the
+// client: no other local account can read the mount.
 SecurityDescriptor readOnlySecurityDescriptor()
 {
+    auto user = toString(SecurityIdentifier::user());
+
     std::ostringstream ostream;
 
-    ostream << "O:" << toString(SecurityIdentifier::user())
-            << "G:" << toString(SecurityIdentifier::group()) << "D:P"
-            << "(A;;FRFX;;;WD)";
+    ostream << "O:" << user << "G:" << toString(SecurityIdentifier::group()) << "D:P"
+            << "(A;;FRFX;;;" << user << ")";
 
     return SecurityDescriptor::fromString(ostream.str());
 }
@@ -213,9 +219,8 @@ SecurityDescriptor readWriteSecurityDescriptor()
 
     std::ostringstream ostream;
 
-    ostream << "O:" << user << "G:" << toString(SecurityIdentifier::group()) << "D:P"
-            << "(A;;FA;;;" << user << ")"
-            << "(A;;FRFX;;;WD)";
+    ostream << "O:" << user << "G:" << toString(SecurityIdentifier::group()) << "D:P" << "(A;;FA;;;"
+            << user << ")";
 
     return SecurityDescriptor::fromString(ostream.str());
 }

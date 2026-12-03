@@ -3,6 +3,7 @@
 #include <fstream>
 #include <numeric>
 #include <regex>
+#include <sstream>
 
 using namespace std;
 
@@ -98,6 +99,26 @@ int ProcessWithInterceptedOutput::getExitCode()
 int ProcessWithInterceptedOutput::getPid() const
 {
     return mProc ? mProc->getPid() : -1;
+}
+
+std::string ProcessWithInterceptedOutput::exitDescription() const
+{
+    if (!mProc || !mProc->hasStatus())
+    {
+        return "exit status unknown";
+    }
+    if (mProc->hasTerminateBySignal())
+    {
+        return "signal " + std::to_string(mProc->getTerminatingSignal());
+    }
+    ostringstream desc;
+    desc << "exit code " << mProc->getExitCode();
+#ifdef WIN32
+    // A Windows crash is reported as an NTSTATUS in the exit code (0xC0000005 = access
+    // violation), which Process stores in an int: give the reader the raw DWORD too.
+    desc << " (0x" << std::hex << static_cast<unsigned>(mProc->getExitCode()) << ')';
+#endif
+    return desc.str();
 }
 
 void ProcessWithInterceptedOutput::onOutLine(string&& line)
@@ -312,7 +333,8 @@ void GTestProc::onExit()
 
     mStatus = TestStatus::CRASHED;
 
-    string msg("[  FAILED  ] " + mTestName + " CRASHED");
+    // Keep the "] <name> CRASHED" substring intact: scripts/ci/ci_tier1_gate.sh greps for it.
+    string msg("[  FAILED  ] " + mTestName + " CRASHED (" + exitDescription() + ")");
     printToScreen(std::cout, msg);
 
     const string& workerLog = getWorkerLog();

@@ -22,6 +22,7 @@
 #include "mega.h"
 #include "mega/backofftimer.h"
 #include "mega/common/badge.h"
+#include "mega/feature_toggle.h"
 #include "mega/hashcash.h"
 #include "mega/heartbeats.h"
 #include "mega/logging.h"
@@ -456,35 +457,18 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
     // n was no shared or it was shared but sharekey has changed
     if (s->have_key && (!n->sharekey || memcmp(s->key, n->sharekey->key, SymmCipher::KEYLENGTH)))
     {
-        // setting an outbound sharekey requires node authentication
+        // setting an outbound sharekey requires the node to be ours
         // unless coming from a trusted source (the local cache)
         bool auth = true;
 
-        if (s->outgoing > 0)
+        if (s->outgoing > 0 && !checkaccess(n.get(), OWNERPRELOGIN))
         {
-            // Once secure=true, the "ha" for shares are ignored or set to 0, so
-            // comparing against "ha" values is not needed.
-            if (!checkaccess(n.get(), OWNERPRELOGIN))
-            {
-                LOG_warn << "Attempt to create dislocated outbound share foiled: " << toNodeHandle(s->h);
-                auth = false;
-            }
-            else if (!mKeyManager.generation())
-            {
-                byte buf[SymmCipher::KEYLENGTH];
-
-                handleauth(s->h, buf);
-
-                if (memcmp(buf, s->auth, sizeof buf))
-                {
-                    LOG_warn << "Attempt to create forged outbound share foiled: " << toNodeHandle(s->h);
-                    auth = false;
-                }
-            }
+            LOG_warn << "Attempt to create dislocated outbound share foiled: "
+                     << toNodeHandle(s->h);
+            auth = false;
         }
 
-        // if authentication token is received...
-        // and the sharekey can decrypt encrypted node's attributes (if still encrypted)...
+        // if the sharekey can decrypt encrypted node's attributes (if still encrypted)...
         if (auth && n->testShareKey(s->key))
         {
             std::string newShareKey((const char *)s->key, SymmCipher::KEYLENGTH);
@@ -689,8 +673,8 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
             else
             {
                 LOG_debug << "Merging share without peer information.";
-                // Outgoing shares received during fetchnodes are merged in two steps:
-                // 1. From readok(), a NewShare is created with the 'sharekey'
+                // Outgoing shares are merged in two steps:
+                // 1. From ^!keys (KeyManager::loadShareKeys), a NewShare is created with the key
                 // 2. From readoutshares(), a NewShare is created with the 'peer' information
             }
         }
@@ -2656,11 +2640,30 @@ void MegaClient::exec()
             {
                 fc = cit->second;
 
+                const auto failChannel = [this, fc]()
+                {
+                    LOG_warn << "Error getting file attr";
+                    app->notify_network_activity(NetworkActivityChannel::CS,
+                                                 NetworkActivityType::REQUEST_ERROR,
+                                                 API_EFAILED);
+
+                    fc->failed();
+                    fc->timeout.reset();
+                    fc->bt.backoff();
+                    fc->urltime = 0;
+                    fc->req.disconnect();
+                    fc->req.status = REQ_PREPARED;
+                };
+
                 // is this request currently in flight?
                 switch (static_cast<reqstatus_t>(fc->req.status))
                 {
                     case REQ_SUCCESS:
-                        fc->parse(cit->first, true);
+                        if (!fc->parse(cit->first, true))
+                        {
+                            failChannel();
+                            break;
+                        }
 
                         // notify app in case some attributes were not returned, then redispatch
                         fc->failed();
@@ -2679,8 +2682,14 @@ void MegaClient::exec()
                         if (fc->inbytes != fc->req.in.size())
                         {
                             httpio->lock();
-                            fc->parse(cit->first, false);
+                            const bool parsed = fc->parse(cit->first, false);
                             httpio->unlock();
+
+                            if (!parsed)
+                            {
+                                failChannel();
+                                break;
+                            }
 
                             fc->timeout.backoff(100);
 
@@ -2693,17 +2702,8 @@ void MegaClient::exec()
                         // timeout!
                         // fall through
                     case REQ_FAILURE:
-                        LOG_warn << "Error getting file attr";
-                        app->notify_network_activity(NetworkActivityChannel::CS,
-                                                     NetworkActivityType::REQUEST_ERROR,
-                                                     API_EFAILED);
-
-                        fc->failed();
-                        fc->timeout.reset();
-                        fc->bt.backoff();
-                        fc->urltime = 0;
-                        fc->req.disconnect();
-                        fc->req.status = REQ_PREPARED;
+                        failChannel();
+                        break;
                     default:
                         ;
                 }
@@ -3314,98 +3314,118 @@ void MegaClient::exec()
         // handle the request for the last 50 UserAlerts
         if (pendingscUserAlerts)
         {
-            switch (static_cast<reqstatus_t>(pendingscUserAlerts->status))
+            if (!userAlertsEnabled())
             {
-            case REQ_SUCCESS:
-                if (*pendingscUserAlerts->in.c_str() == '{')
-                {
-                    // there should be no User Alerts when logged into folder
-                    assert(!loggedIntoFolder());
+                LOG_debug << "User alerts disabled, dropping sc50 requests";
 
-                    JSON json;
-                    json.begin(pendingscUserAlerts->in.c_str());
-                    json.enterobject();
-                    if (useralerts.procsc_useralert(json))
-                    {
-                        // NULL vector: "notify all elements"
-                        app->useralerts_updated(NULL, int(useralerts.alerts.size())); // there are no 'removed' alerts at this point
-                    }
-                    pendingscUserAlerts.reset();
-                    app->notify_network_activity(NetworkActivityChannel::SC,
-                                                 NetworkActivityType::REQUEST_RECEIVED,
-                                                 API_OK);
-                    break;
-                }
-
-                // fall through
-            case REQ_FAILURE:
-                if (pendingscUserAlerts->httpstatus == 200)
+                pendingscUserAlerts.reset();
+                useralerts.begincatchup = false;
+                useralerts.catchupdone = true;
+            }
+            else if (!useralerts.begincatchup)
+            {
+                // catch-up already abandoned (e.g. discardAll on a quick off/on toggle)
+                LOG_debug << "sc50 catch-up no longer pending, dropping sc50 request";
+                pendingscUserAlerts.reset();
+            }
+            else
+            {
+                switch (static_cast<reqstatus_t>(pendingscUserAlerts->status))
                 {
-                    error e = (error)atoi(pendingscUserAlerts->in.c_str());
-                    if (e == API_EAGAIN || e == API_ERATELIMIT)
-                    {
-                        btsc.backoff();
+                    case REQ_SUCCESS:
+                        if (*pendingscUserAlerts->in.c_str() == '{')
+                        {
+                            JSON json;
+                            json.begin(pendingscUserAlerts->in.c_str());
+                            json.enterobject();
+                            if (useralerts.procsc_useralert(json))
+                            {
+                                // NULL vector: "notify all elements"
+                                app->useralerts_updated(
+                                    NULL,
+                                    int(useralerts.alerts.size())); // there are no 'removed' alerts
+                                                                    // at this point
+                            }
+
+                            pendingscUserAlerts.reset();
+                            app->notify_network_activity(NetworkActivityChannel::SC,
+                                                         NetworkActivityType::REQUEST_RECEIVED,
+                                                         API_OK);
+                            break;
+                        }
+
+                        // fall through
+                    case REQ_FAILURE:
+                        if (pendingscUserAlerts->httpstatus == 200)
+                        {
+                            error e = (error)atoi(pendingscUserAlerts->in.c_str());
+                            if (e == API_EAGAIN || e == API_ERATELIMIT)
+                            {
+                                btsc.backoff();
+                                pendingscUserAlerts.reset();
+                                LOG_warn << "Backing off before retrying useralerts request: "
+                                         << btsc.retryin();
+                                app->notify_network_activity(NetworkActivityChannel::SC,
+                                                             NetworkActivityType::REQUEST_RECEIVED,
+                                                             e);
+                                break;
+                            }
+                            LOG_err << "Unexpected sc response: " << pendingscUserAlerts->in;
+                        }
+
+                        LOG_warn << "Useralerts request failed, continuing without them";
+
+                        if (pendingscUserAlerts->mDnsFailure)
+                        {
+                            app->notify_network_activity(NetworkActivityChannel::SC,
+                                                         NetworkActivityType ::REQUEST_SENT,
+                                                         LOCAL_ENETWORK);
+                        }
+
+                        if (useralerts.begincatchup)
+                        {
+                            useralerts.begincatchup = false;
+                            useralerts.catchupdone = true;
+                        }
                         pendingscUserAlerts.reset();
-                        LOG_warn << "Backing off before retrying useralerts request: "
-                                 << btsc.retryin();
-                        app->notify_network_activity(NetworkActivityChannel::SC,
-                                                     NetworkActivityType::REQUEST_RECEIVED,
-                                                     e);
+                        break;
+
+                    case REQ_INFLIGHT:
+                    {
+                        // Before the response starts, the request timeout is governed by HTTP 103
+                        // heartbeats. Once the response has started, the sc request timeout
+                        // governs.
+                        const bool responseStarted = pendingscUserAlerts->mResponseStarted;
+                        const dstime timeout =
+                            responseStarted ? HttpIO::SCREQUESTTIMEOUT : HttpIO::HEARTBEATTIMEOUT;
+                        if (EVER(pendingscUserAlerts->lastdata) &&
+                            Waiter::ds >= pendingscUserAlerts->lastdata + timeout)
+                        {
+                            LOG_warn << clientname << "sc50 useralerts "
+                                     << (responseStarted ? "request" : "heartbeat") << " timeout ("
+                                     << timeout << " ds). Retry.";
+                            // begincatchup stays set, so the request is re-sent once btsc is armed.
+                            pendingscUserAlerts.reset();
+                            if (responseStarted)
+                            {
+                                btsc.reset(); // Reset as we've already waited the full
+                                              // SCREQUESTTIMEOUT
+                            }
+                            else
+                            {
+                                // Pre-response heartbeat timeout: reconnect with backoff.
+                                btsc.backoff();
+                            }
+                            app->notify_network_activity(NetworkActivityChannel::SC,
+                                                         NetworkActivityType::REQUEST_ERROR,
+                                                         LOCAL_ETIMEOUT);
+                        }
                         break;
                     }
-                    LOG_err << "Unexpected sc response: " << pendingscUserAlerts->in;
+
+                    default:
+                        break;
                 }
-
-                LOG_warn << "Useralerts request failed, continuing without them";
-
-                if (pendingscUserAlerts->mDnsFailure)
-                {
-                    app->notify_network_activity(NetworkActivityChannel::SC,
-                                                 NetworkActivityType ::REQUEST_SENT,
-                                                 LOCAL_ENETWORK);
-                }
-
-                if (useralerts.begincatchup)
-                {
-                    useralerts.begincatchup = false;
-                    useralerts.catchupdone = true;
-                }
-                pendingscUserAlerts.reset();
-                break;
-
-            case REQ_INFLIGHT:
-            {
-                // Before the response starts, the request timeout is governed by HTTP 103
-                // heartbeats. Once the response has started, the sc request timeout governs.
-                const bool responseStarted = pendingscUserAlerts->mResponseStarted;
-                const dstime timeout =
-                    responseStarted ? HttpIO::SCREQUESTTIMEOUT : HttpIO::HEARTBEATTIMEOUT;
-                if (EVER(pendingscUserAlerts->lastdata) &&
-                    Waiter::ds >= pendingscUserAlerts->lastdata + timeout)
-                {
-                    LOG_warn << clientname << "sc50 useralerts "
-                             << (responseStarted ? "request" : "heartbeat") << " timeout ("
-                             << timeout << " ds). Retry.";
-                    // begincatchup stays set, so the request is re-sent once btsc is armed.
-                    pendingscUserAlerts.reset();
-                    if (responseStarted)
-                    {
-                        btsc.reset(); // Reset as we've already waited the full SCREQUESTTIMEOUT
-                    }
-                    else
-                    {
-                        // Pre-response heartbeat timeout: reconnect with backoff.
-                        btsc.backoff();
-                    }
-                    app->notify_network_activity(NetworkActivityChannel::SC,
-                                                 NetworkActivityType::REQUEST_ERROR,
-                                                 LOCAL_ETIMEOUT);
-                }
-                break;
-            }
-
-            default:
-                break;
             }
         }
 
@@ -3414,7 +3434,7 @@ void MegaClient::exec()
 
         if (!pendingsc && !pendingscUserAlerts && scsn.ready() && btsc.armed() && !mBlocked)
         {
-            if (useralerts.begincatchup)
+            if (useralerts.begincatchup && userAlertsEnabled())
             {
                 pendingscUserAlerts.reset(new HttpReq());
                 pendingscUserAlerts->setLogName(clientname + "sc50 ");
@@ -4559,6 +4579,9 @@ void MegaClient::dispatchTransfers()
                     memcpy(nexttransfer->transferkey.data(), keyctriv, SymmCipher::KEYLENGTH);
                     nexttransfer->ctriv = static_cast<int64_t>(
                         MemAccess::get<uint64_t>((const char*)keyctriv + SymmCipher::KEYLENGTH));
+                    LOG_debug << "[Transfer] keygen path=dispatch tag=" << nexttransfer->tag
+                              << " fileno=" << nexttransfer->ws_fileno
+                              << " ws=" << (isWsPut ? 1 : 0);
                 }
                 else
                 {
@@ -5488,6 +5511,7 @@ void MegaClient::locallogout(bool removecaches, [[maybe_unused]] bool keepSyncsC
     mAuthRings.clear();
     mAuthRingsTemp.clear();
     mPendingContactKeys.clear();
+    mPinnedItems.clear();
 
     reportLoggedInChanges();
     mLastLoggedInReportedState = NOTLOGGEDIN;
@@ -5735,7 +5759,7 @@ void MegaClient::sc_procEoo(std::unique_lock<recursive_mutex>& nodeTreeIsChangin
               << " finished.  More to follow: " << insca_notlast;
     mergenewshares(1);
     applykeys();
-    mNewKeyRepository.clear();
+
     // with actionpacket spoonfeeding, just finishing a batch does not mean we
     // are up to date yet - keep going while "ir":1
     if (!statecurrent && !insca_notlast)
@@ -5770,12 +5794,13 @@ void MegaClient::sc_procEoo(std::unique_lock<recursive_mutex>& nodeTreeIsChangin
             fetchnodesAlreadyCompletedThisSession = true;
             WAIT_CLASS::bumpds();
             fnstats.timeToSyncsResumed = Waiter::ds - fnstats.startTime;
-            if (!loggedIntoFolder())
+            if (userAlertsEnabled())
             {
-                // historic user alerts are not supported for public folders
-                // now that we have fetched everything and caught up actionpackets since that state,
-                // our next sc request can be for useralerts
                 useralerts.begincatchup = true;
+            }
+            else if (!loggedIntoFolder())
+            {
+                useralerts.catchupdone = true;
             }
         }
         else
@@ -6124,6 +6149,8 @@ std::shared_ptr<Node> MegaClient::sc_procActionPacketWithoutCommonTags(JSON& jso
                 break;
         }
     }
+
+    DEBUG_TEST_HOOK_ACTION_PACKET_PROCESSED(this, name);
 
     if (!moveOperation)
     {
@@ -7263,10 +7290,9 @@ handle MegaClient::sc_newnodes(JSON& json)
     }
 }
 
-// share requests come in the following flavours:
-// - n/k (set share key) (always symmetric)
+// share requests come in the following flavours (share keys come only from ^!keys):
 // - n/o/u[/okd] (share deletion)
-// - n/o/u/k/r/ts[/ok][/ha] (share addition) (k can be asymmetric)
+// - n/o/u/r/ts (share addition)
 // returns 0 in case of a share addition or error, 1 otherwise
 bool MegaClient::sc_shares(JSON& json)
 {
@@ -7276,12 +7302,7 @@ bool MegaClient::sc_shares(JSON& json)
     handle p = UNDEF;
     handle ou = UNDEF;
     bool upgrade_pending_to_full = false;
-    const char* sk = NULL;
-    const char* ok = NULL;
     bool okremoved = false;
-    byte ha[SymmCipher::BLOCKSIZE];
-    byte sharekey[SymmCipher::BLOCKSIZE];
-    int have_ha = 0;
     accesslevel_t r = ACCESS_UNKNOWN;
     m_time_t ts = 0;
     int outbound;
@@ -7314,16 +7335,8 @@ bool MegaClient::sc_shares(JSON& json)
                 ou = json.gethandle(USERHANDLE);
                 break;
 
-            case makeNameid("ok"): // owner key
-                ok = json.getvalue();
-                break;
-
             case makeNameid("okd"):
                 okremoved = (json.getint() == 1); // owner key removed
-                break;
-
-            case makeNameid("ha"): // outgoing share signature
-                have_ha = Base64::atob(json.getvalue(), ha, sizeof ha) == sizeof ha;
                 break;
 
             case makeNameid("r"): // share access level
@@ -7332,10 +7345,6 @@ bool MegaClient::sc_shares(JSON& json)
 
             case makeNameid("ts"): // share timestamp
                 ts = json.getint();
-                break;
-
-            case makeNameid("k"): // share key
-                sk = json.getvalue();
                 break;
 
             case EOO:
@@ -7359,14 +7368,7 @@ bool MegaClient::sc_shares(JSON& json)
                     return false;
                 }
 
-                // am I the owner of the share? use ok, otherwise k.
-                if (ok && oh == me)
-                {
-                    sk = ok;
-                }
-
-                if (!sk ||
-                    mKeyManager.generation()) // Same logic as below but without using the key
+                if (mKeyManager.generation())
                 {
                     if (!(!ISUNDEF(oh) && (!ISUNDEF(uh) || !ISUNDEF(p))))
                     {
@@ -7438,54 +7440,17 @@ bool MegaClient::sc_shares(JSON& json)
                         }
                     }
 
-                    newshares.push_back(new NewShare(h, outbound,
+                    newshares.push_back(new NewShare(h,
+                                                     outbound,
                                                      outbound ? uh : oh,
-                                                     r, ts, NULL, NULL, p,
+                                                     r,
+                                                     ts,
+                                                     NULL,
+                                                     p,
                                                      upgrade_pending_to_full,
                                                      okremoved));
 
                     return r == ACCESS_UNKNOWN;
-                }
-
-                if (sk)
-                {
-                    if (!decryptkey(sk, sharekey, sizeof sharekey, &key, 1, h))
-                    {
-                        return false;
-                    }
-
-                    if (ISUNDEF(oh) && ISUNDEF(uh))
-                    {
-                        // share key update on inbound share
-                        newshares.push_back(new NewShare(h, 0, UNDEF, ACCESS_UNKNOWN, 0, sharekey));
-                        return true;
-                    }
-
-                    if (!ISUNDEF(oh) && (!ISUNDEF(uh) || !ISUNDEF(p)))
-                    {
-                        if (!outbound && statecurrent && !loggedIntoFolder())
-                        {
-                            User* u = finduser(oh);
-                            // only new shares should be notified (skip permissions changes)
-                            bool newShare = u && u->sharing.find(h) == u->sharing.end();
-                            if (newShare)
-                            {
-                                useralerts.add(new UserAlert::NewShare(h, oh, u->email, ts, useralerts.nextId()));
-                                useralerts.ignoreNextSharedNodesUnder(h);  // no need to alert on nodes already in the new share, which are delivered next
-                            }
-                        }
-
-                        // new share - can be inbound or outbound
-                        newshares.push_back(new NewShare(h, outbound,
-                                                         outbound ? uh : oh,
-                                                         r, ts, sharekey,
-                                                         have_ha ? ha : NULL,
-                                                         p, upgrade_pending_to_full));
-
-                        //Returns false because as this is a new share, the node
-                        //could not have been received yet
-                        return false;
-                    }
                 }
 
                 return false;
@@ -7750,6 +7715,7 @@ void MegaClient::sc_userattr(JSON& json)
                                     case ATTR_DISABLE_VERSIONS:
                                     case ATTR_STORAGE_STATE:
                                     case ATTR_RECENT_CLEAR_TIMESTAMP:
+                                    case ATTR_PINNED_ITEMS:
                                     {
                                         if ((type == ATTR_AUTHRING || type == ATTR_AUTHCU255) &&
                                             mKeyManager.generation())
@@ -7940,8 +7906,7 @@ void MegaClient::sc_ipc(JSON& json)
                         break;
                     }
 
-                    pcr = new PendingContactRequest(p, m, NULL, ts, uts, msg, false);
-                    mappcr(p, unique_ptr<PendingContactRequest>(pcr));
+                    pcr = addpcr(p, m, NULL, ts, uts, msg, false);
                     pcr->autoaccepted = clv != 0;
                 }
                 notifypcr(pcr);
@@ -8025,8 +7990,7 @@ void MegaClient::sc_opc(JSON& json)
                 }
                 else if (ts == uts) // add PCR
                 {
-                    pcr = new PendingContactRequest(p, e, m, ts, uts, msg, true);
-                    mappcr(p, unique_ptr<PendingContactRequest>(pcr));
+                    pcr = addpcr(p, e, m, ts, uts, msg, true);
                 }
                 else    // remind PCR
                 {
@@ -9728,14 +9692,6 @@ std::shared_ptr<Node> MegaClient::sc_deltree(JSON& json, bool& moveOperation)
     }
 }
 
-// generate handle authentication token
-void MegaClient::handleauth(handle h, byte* auth)
-{
-    Base64::btoa((byte*)&h, NODEHANDLE, (char*)auth);
-    memcpy(auth + sizeof h, auth, sizeof h);
-    key.ecb_encrypt(auth);
-}
-
 // make attribute string; add magic number prefix
 void MegaClient::makeattr(SymmCipher* key, string* attrstring, const char* json, int l)
 {
@@ -11024,7 +10980,6 @@ int MegaClient::readnode(JSON* j,
         const char* a = NULL;
         const char* nodeKey = nullptr;
         const char* fa = NULL;
-        const char *sk = NULL;
         accesslevel_t rl = ACCESS_UNKNOWN;
         m_off_t s = NEVER;
         m_time_t ts = -1, sts = -1;
@@ -11078,10 +11033,6 @@ int MegaClient::readnode(JSON* j,
                     // inbound share attributes
                 case makeNameid("r"): // share access level
                     rl = (accesslevel_t)j->getint();
-                    break;
-
-                case makeNameid("sk"): // share key
-                    sk = j->getvalue();
                     break;
 
                 case makeNameid("su"): // sharing user
@@ -11188,8 +11139,6 @@ int MegaClient::readnode(JSON* j,
             }
             else
             {
-                vector<byte> buf(SymmCipher::KEYLENGTH);
-
                 if (!ISUNDEF(su))
                 {
                     if (t != FOLDERNODE)
@@ -11205,20 +11154,6 @@ int MegaClient::readnode(JSON* j,
                     if (warnlevel())
                     {
                         su = UNDEF;
-                    }
-                    else
-                    {
-                        if (!mKeyManager.generation())
-                        {
-                            if (sk)
-                            {
-                                decryptkey(sk, buf.data(), static_cast<int>(buf.size()), &key, 1, h);
-                            }
-                        }
-                        else
-                        {
-                            sk = nullptr;
-                        }
                     }
                 }
 
@@ -11270,11 +11205,7 @@ int MegaClient::readnode(JSON* j,
 
                 if (!ISUNDEF(su))   // node represents an incoming share
                 {
-                    newshares.push_back(new NewShare(h, 0, su, rl, sts, sk ? buf.data() : NULL));
-                    if (sk) // only if the key is valid, add it to the repository
-                    {
-                        mNewKeyRepository[NodeHandle().set6byte(h)] = std::move(buf);
-                    }
+                    newshares.push_back(new NewShare(h, 0, su, rl, sts, NULL));
                 }
                 else if (t == FOLDERNODE && !notify && !loggedIntoFolder() && !ISUNDEF(u) &&
                          u != me) // 'notify' is false only while processing fetchnodes command.
@@ -11389,95 +11320,6 @@ void MegaClient::setkey(SymmCipher* c, const char* newKeyB64)
     }
 }
 
-// read outbound share keys
-void MegaClient::readok(JSON* j)
-{
-    if (j->enterarray())
-    {
-        while (j->enterobject())
-        {
-            readokelement(j);
-        }
-
-        j->leavearray();
-    }
-}
-
-// - h/ha/k (outbound sharekeys, always symmetric)
-void MegaClient::readokelement(JSON* j)
-{
-    handle h = UNDEF;
-    byte ha[SymmCipher::BLOCKSIZE];
-    byte auth[SymmCipher::BLOCKSIZE];
-    int have_ha = 0;
-    const char* shareKey = nullptr;
-
-    for (;;)
-    {
-        switch (j->getnameid())
-        {
-            case makeNameid("h"):
-                h = j->gethandle();
-                break;
-
-            case makeNameid("ha"): // share authentication tag
-                have_ha = Base64::atob(j->getvalue(), ha, sizeof ha) == sizeof ha;
-                break;
-
-            case makeNameid("k"): // share key(s)
-                shareKey = j->getvalue();
-                break;
-
-            case EOO:
-                if (ISUNDEF(h))
-                {
-                    LOG_warn << "Missing outgoing share handle in ok element";
-                    return;
-                }
-
-                if (!mKeyManager.generation())   // client not migrated yet
-                {
-                    if (!shareKey)
-                    {
-                        LOG_warn << "Missing outgoing share key in ok element";
-                        return;
-                    }
-
-                    if (!have_ha)
-                    {
-                        LOG_warn << "Missing outbound share signature";
-                        return;
-                    }
-
-                    vector<byte> buf(SymmCipher::BLOCKSIZE);
-                    if (decryptkey(shareKey, buf.data(), static_cast<int>(buf.size()), &key, 1, h))
-                    {
-                        newshares.push_back(new NewShare(h, 1, UNDEF, ACCESS_UNKNOWN, 0, buf.data(), ha));
-                        if (mNewKeyRepository.find(NodeHandle().set6byte(h)) == mNewKeyRepository.end())
-                        {
-                            handleauth(h, auth);
-                            if (!memcmp(auth, ha, buf.size()))
-                            {
-                                mNewKeyRepository[NodeHandle().set6byte(h)] = std::move(buf);
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    LOG_debug << "Ignoring outgoing share keys from `ok0` (secured client with ^!keys already)";
-                }
-                return;
-
-            default:
-                if (!j->storeobject())
-                {
-                    return;
-                }
-        }
-    }
-}
-
 // read outbound shares and pending shares
 void MegaClient::readoutshares(JSON* j)
 {
@@ -11546,7 +11388,7 @@ void MegaClient::readoutshareelement(JSON* j)
                     return;
                 }
 
-                newshares.push_back(new NewShare(h, 1, uh, r, ts, NULL, NULL, p));
+                newshares.push_back(new NewShare(h, 1, uh, r, ts, NULL, p));
                 return;
 
             default:
@@ -11613,14 +11455,7 @@ void MegaClient::readipc(JSON *j)
                             break;
                         }
 
-                        if (pcrindex[p] != NULL)
-                        {
-                            pcrindex[p]->update(m, NULL, ts, uts, msg, false);
-                        }
-                        else
-                        {
-                            pcrindex[p].reset(new PendingContactRequest(p, m, NULL, ts, uts, msg, false));
-                        }
+                        addpcr(p, m, NULL, ts, uts, msg, false);
 
                         break;
                     default:
@@ -11697,14 +11532,7 @@ void MegaClient::readopc(JSON *j)
                             break;
                         }
 
-                        if (pcrindex[p] != NULL)
-                        {
-                            pcrindex[p]->update(e, m, ts, uts, msg, true);
-                        }
-                        else
-                        {
-                            pcrindex[p].reset(new PendingContactRequest(p, e, m, ts, uts, msg, true));
-                        }
+                        addpcr(p, e, m, ts, uts, msg, true);
 
                         break;
                     default:
@@ -13131,7 +12959,33 @@ std::optional<PendingContactRequest*> MegaClient::findpcr(const string& email)
 
 void MegaClient::mappcr(handle id, unique_ptr<PendingContactRequest>&& pcr)
 {
+    // pcrnotify holds raw pointers, so replacing a queued request dangles them.
+    [[maybe_unused]] const auto existing = pcrindex.find(id);
+    assert(existing == pcrindex.end() || !existing->second || !existing->second->notified);
+
     pcrindex[id] = std::move(pcr);
+}
+
+// Updates an existing request in place: raw pointers to it are held elsewhere.
+PendingContactRequest* MegaClient::addpcr(handle id,
+                                          const char* oemail,
+                                          const char* temail,
+                                          m_time_t ts,
+                                          m_time_t uts,
+                                          const char* msg,
+                                          bool outgoing)
+{
+    auto& pcr = pcrindex[id];
+    if (pcr)
+    {
+        pcr->update(oemail, temail, ts, uts, msg, outgoing);
+        memset(&pcr->changed, 0, sizeof pcr->changed);
+    }
+    else
+    {
+        pcr.reset(new PendingContactRequest(id, oemail, temail, ts, uts, msg, outgoing));
+    }
+    return pcr.get();
 }
 
 bool MegaClient::discardnotifieduser(User *u)
@@ -13756,6 +13610,15 @@ void MegaClient::getDiscountCodeInformation(
     CommandDiscountCodeGetInfo::CompletionCallback completion)
 {
     queueCommand(new CommandDiscountCodeGetInfo(this, code, std::move(completion)));
+}
+
+void MegaClient::getS4TransferUsage(int fromDate,
+                                    int toDate,
+                                    bool overallUsage,
+                                    CommandGetS4TransferUsage::CompletionCallback completion)
+{
+    queueCommand(
+        new CommandGetS4TransferUsage(this, fromDate, toDate, overallUsage, std::move(completion)));
 }
 
 // enumerate Pro account purchase options (not fully implemented)
@@ -15714,7 +15577,7 @@ bool MegaClient::fetchsc(DbTable* stateCacheTable)
 
             case CACHEDALERT:
             {
-                if (loggedIntoFolder())
+                if (!userAlertsEnabled())
                 {
                     stateCacheTable->del(id); // delete record from old DB table 'statecache'
                 }
@@ -17101,6 +16964,69 @@ void MegaClient::initializekeys()
     }
 }
 
+const PinnedItems* MegaClient::pinnedItems()
+{
+    User* const u = ownuser();
+    if (!isClientType(ClientType::DEFAULT) || !u)
+    {
+        // Only a logged-in full client can have pinned items; otherwise, return a settled empty
+        // list rather than an unknown result.
+        mPinnedItems.clear();
+        return &mPinnedItems;
+    }
+
+    // Never fetched before, or a change elsewhere made the cached value stale. Whatever is to
+    // replace it is fetched elsewhere; until it arrives there is no answer to give.
+    const UserAttribute* const attribute = u->getAttribute(ATTR_PINNED_ITEMS);
+    if (!attribute || attribute->isExpired())
+    {
+        mPinnedItems.clear();
+        return nullptr;
+    }
+
+    // The attribute does not exist, so nothing is pinned. Return an empty list, not null.
+    if (attribute->isNotExisting())
+    {
+        mPinnedItems.clear();
+        return &mPinnedItems;
+    }
+
+    // There's already a decoded copy from this version, return it directly.
+    if (mPinnedItems.isDecodedFrom(attribute->version()))
+    {
+        return &mPinnedItems;
+    }
+
+    // The attribute exists but holds no records, return the empty list and also mark the
+    // version so the next call will return directly from the above check.
+    if (attribute->value().empty())
+    {
+        mPinnedItems.clearFrom(attribute->version());
+        return &mPinnedItems;
+    }
+
+    // A version that has not been decoded yet. Decode it now and return it accordingly.
+    const std::unique_ptr<string_map> records{tlv::containerToRecords(attribute->value(), key)};
+    if (!records)
+    {
+        // This value cannot be decoded. Every path that caches a value from the API validates
+        // it first, so it can only have come from the state cache on disk. Expiring it is what
+        // lets a later read, or a write queued behind one, fetch a replacement; the value that
+        // arrives takes the damaged one's place and raises the change itself.
+        LOG_err << "Cannot extract TLV records for " << User::attr2string(ATTR_PINNED_ITEMS);
+        u->setAttributeExpired(ATTR_PINNED_ITEMS);
+        mPinnedItems.clear();
+        return nullptr;
+    }
+
+    if (!mPinnedItems.decodeFrom(*records, attribute->version()))
+    {
+        LOG_warn << "Some pinned items could not be read";
+    }
+
+    return &mPinnedItems;
+}
+
 void MegaClient::loadAuthrings()
 {
     if (User* ownUser = finduser(me))
@@ -17883,7 +17809,6 @@ void MegaClient::purgenodesusersabortsc(bool keepOwnUser)
     }
 
     newshares.clear();
-    mNewKeyRepository.clear();
     usernotify.clear();
     pcrnotify.clear();
     useralerts.clear();
@@ -19742,6 +19667,30 @@ bool MegaClient::startxfer(direction_t d, File* f, TransferDbCommitter& committe
                         }
                     }
                 }
+
+                if (d == PUT && !t->localfilename.empty() && t->ctriv == 0)
+                {
+                    // A prepared upload always carries the random CTR IV generated together
+                    // with its key. IV 0 means no key was ever generated: restart as a fresh
+                    // upload, which gets its own key and IV. Remote-copy transfers, for
+                    // example, are persisted prepared but keyless. This runs after the
+                    // fingerprint check above, so a local file modified meanwhile restarts
+                    // with its current fingerprint.
+                    LOG_warn << "Cached upload has no generated key (CTR IV 0). Restarting upload "
+                                "from scratch: "
+                             << t->localfilename;
+                    t->tempurls.clear();
+                    t->discardedTempUrlsSize = 0;
+                    t->chunkmacs.clear();
+                    t->setProgresscompleted(0);
+                    t->ultoken.reset();
+                    t->pos = 0;
+                    t->ws_fileno = 0;
+                    t->ws_session_url.clear();
+                    t->transferkey.fill(0);
+                    t->localfilename.clear();
+                    transfercacheadd(t, &committer);
+                }
                 LOG_debug << "Transfer resumed";
             }
 
@@ -19773,9 +19722,39 @@ bool MegaClient::startxfer(direction_t d, File* f, TransferDbCommitter& committe
 
             t->skipserialization = donotpersist;
 
-            t->lastaccesstime = currentTime;
+#if defined(MEGASDK_DEBUG_TEST_HOOKS_ENABLED) && defined(MEGA_USE_WSUPLOAD)
+            const m_time_t lastAccessBeforeForTesting = t->lastaccesstime; // 0: new Transfer
+#endif
+            bool keepLastAccess = false;
+#ifdef MEGA_USE_WSUPLOAD
+            // SDK-6775: an upload that kept its WS session URL keeps the time that URL was last
+            // used; the WS engine reads it to decide whether the URL is still worth connecting.
+            keepLastAccess = d == PUT && !t->ws_session_url.empty();
+#endif
+            if (!keepLastAccess)
+            {
+                t->lastaccesstime = currentTime;
+            }
             t->tag = tag;
             f->tag = tag;
+#if defined(MEGASDK_DEBUG_TEST_HOOKS_ENABLED) && defined(MEGA_USE_WSUPLOAD)
+            // SDK-6775 R2a / restart oracle: an upload restored from the transfer cache, its last
+            // access time before and after this point, and a fingerprint of its key and IV (never
+            // the key itself).
+            if (d == PUT && lastAccessBeforeForTesting)
+            {
+                DEBUG_TEST_HOOK_TRANSFER_RESTORED(
+                    t->tag,
+                    lastAccessBeforeForTesting,
+                    t->lastaccesstime,
+                    !t->ws_session_url.empty(),
+                    ws::UploadEngine::keyFpForTesting(t->transferkey.data(),
+                                                      t->transferkey.size(),
+                                                      t->ctriv),
+                    SymmCipher::isZeroKey(t->transferkey.data(), t->transferkey.size()),
+                    t->ctriv == 0);
+            }
+#endif
             t->transfers_it = multi_transfers[d].insert(pair<FileFingerprint*, Transfer*>((FileFingerprint*)t, t));
 
             f->file_it = t->files.insert(t->files.end(), f);
@@ -20430,6 +20409,11 @@ bool MegaClient::loggedIntoWritableFolder() const
     return loggedIntoFolder() && !mFolderLink.mWriteAuth.empty();
 }
 
+bool MegaClient::userAlertsEnabled() const
+{
+    return !loggedIntoFolder() && mFeatureToggle.isEnabled(MegaFeature::FEATURE_USER_ALERT);
+}
+
 std::string MegaClient::getAuthURI(bool supressSID, bool supressAuthKey)
 {
     string auth;
@@ -20490,6 +20474,45 @@ void MegaClient::sendevent(int event, const char *message, int tag, const char *
     reqtag = tag;
     sendevent(event, message, viewId, addJourneyId);
     reqtag = creqtag;
+}
+
+void MegaClient::reportIncompleteUploadMacs(const char* channelName,
+                                            const Transfer& t,
+                                            const chunkmac_map::Coverage& coverage)
+{
+    LOG_warn << "Upload token gate details: size=" << t.size
+             << " firstMissing=" << coverage.firstMissing << " failcount=" << t.failcount
+             << " fileno=" << t.ws_fileno;
+    reportIncompleteUploadMacs(channelName, coverage, t.uploadRestarts, t.restoredFromCache);
+}
+
+void MegaClient::reportIncompleteUploadMacs(const char* channelName,
+                                            const chunkmac_map::Coverage& coverage,
+                                            std::uint32_t restarts,
+                                            bool resumed)
+{
+    std::ostringstream message;
+    message << "Upload token with missing chunk MACs: path=" << channelName
+            << " chunks=" << coverage.chunks << " missing=" << coverage.missing
+            << " runs=" << chunkmac_map::formatChunkRuns(coverage.missingRuns)
+            << " retry=" << restarts << " resume=" << (resumed ? 1 : 0)
+            << " speedLimit=" << (getmaxuploadspeed() > 0 ? 1 : 0);
+    sendMacGapEvent(EVENT_ID_UPLOAD_TOKEN_MISSING_MACS, message.str());
+}
+
+void MegaClient::reportDownloadMacGapMatch(Transfer& t, size_t g1, size_t g2, size_t g3, size_t g4)
+{
+    std::ostringstream message;
+    message << "Download MAC matched with missing chunk MACs: chunks="
+            << t.chunkmacs.coverage(t.size).chunks
+            << " runs=" << chunkmac_map::formatChunkRuns(t.chunkmacs.gapChunkRuns(g1, g2, g3, g4));
+    sendMacGapEvent(EVENT_ID_DOWNLOAD_MAC_GAP_MATCH, message.str());
+}
+
+void MegaClient::sendMacGapEvent(int eventId, const std::string& message)
+{
+    LOG_err << message;
+    sendevent(eventId, message.c_str());
 }
 
 void MegaClient::supportticket(const char *message, int type)

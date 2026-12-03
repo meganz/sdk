@@ -17,6 +17,7 @@
  */
 
 #include "megafs.h"
+#include "sdk_test_utils.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -32,6 +33,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace
@@ -752,6 +755,209 @@ TEST(IsSingleLineFtpResponse, rejectsTextThatIsNotTerminated)
     EXPECT_FALSE(isSingleLineFtpResponse("550 Not Found\r\n", std::string_view{}));
 }
 
+// The whole byte range test below is only as strong as this helper, so pin what it accepts.
+TEST(FindInvalidXmlReference, acceptsOnlyReferencesAParserCouldResolve)
+{
+    using sdk_test::findInvalidXmlReference;
+
+    EXPECT_FALSE(findInvalidXmlReference("no references here").has_value());
+    EXPECT_FALSE(findInvalidXmlReference("&amp;&lt;&gt;&quot;&apos;").has_value());
+    EXPECT_FALSE(findInvalidXmlReference("&#37;&#43;&#9;&#x2B;").has_value());
+
+    EXPECT_TRUE(findInvalidXmlReference("&percnt;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&add;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("a & b").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#x;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#X2B;").has_value()); // Only lower case 'x' is valid.
+
+    // Well formed, but pointing at a character XML bans in any form.
+    EXPECT_TRUE(findInvalidXmlReference("&#0;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#1;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#11;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#x1F;").has_value());
+    EXPECT_TRUE(findInvalidXmlReference("&#xD800;").has_value()); // Lone surrogate.
+    EXPECT_TRUE(findInvalidXmlReference("&#1114112;").has_value()); // Above U+10FFFF.
+}
+
+TEST(EscapeWebDavChar, mapsXmlPredefinedCharacters)
+{
+    EXPECT_EQ(escapewebdavchar('&'), "&amp;");
+    EXPECT_EQ(escapewebdavchar('<'), "&lt;");
+    EXPECT_EQ(escapewebdavchar('>'), "&gt;");
+    EXPECT_EQ(escapewebdavchar('"'), "&quot;");
+    EXPECT_EQ(escapewebdavchar('\''), "&apos;");
+}
+
+TEST(EscapeWebDavChar, mapsSpecialCharactersToNumericReferences)
+{
+    EXPECT_EQ(escapewebdavchar('!'), "&#33;");
+    EXPECT_EQ(escapewebdavchar('='), "&#61;");
+    EXPECT_EQ(escapewebdavchar('%'), "&#37;");
+    EXPECT_EQ(escapewebdavchar('+'), "&#43;");
+}
+
+TEST(EscapeWebDavChar, leavesUnmappedAsciiUnchanged)
+{
+    EXPECT_EQ(escapewebdavchar('a'), "a");
+    EXPECT_EQ(escapewebdavchar('Z'), "Z");
+    EXPECT_EQ(escapewebdavchar('0'), "0");
+    EXPECT_EQ(escapewebdavchar(' '), " ");
+    EXPECT_EQ(escapewebdavchar('-'), "-");
+    EXPECT_EQ(escapewebdavchar('_'), "_");
+    EXPECT_EQ(escapewebdavchar('.'), ".");
+    EXPECT_EQ(escapewebdavchar('/'), "/");
+}
+
+TEST(EscapeWebDavChar, leavesHighBytesUnchanged)
+{
+    // A byte with the high bit set is part of a multibyte UTF-8 sequence and
+    // must be returned verbatim on every platform, whether char is signed
+    // (negative value) or unsigned (>= 0x80).
+    EXPECT_EQ(escapewebdavchar(static_cast<char>(0xC3)), std::string(1, static_cast<char>(0xC3)));
+    EXPECT_EQ(escapewebdavchar(static_cast<char>(0xA9)), std::string(1, static_cast<char>(0xA9)));
+    EXPECT_EQ(escapewebdavchar(static_cast<char>(0x80)), std::string(1, static_cast<char>(0x80)));
+    EXPECT_EQ(escapewebdavchar(static_cast<char>(0xFF)), std::string(1, static_cast<char>(0xFF)));
+}
+
+namespace
+{
+// U+FFFD REPLACEMENT CHARACTER, the stand in for a byte that XML cannot represent at all.
+const std::string kXmlReplacementCharacter = "\xEF\xBF\xBD";
+
+// Returns true for the C0 controls that XML 1.0 does not allow. Tab, LF and CR are the
+// three that it does allow.
+bool isForbiddenInXml(const int byte)
+{
+    return byte < 0x20 && byte != '\t' && byte != '\n' && byte != '\r';
+}
+} // namespace
+
+// The output of escapewebdavchar() goes into <d:displayname> of a PROPFIND response, which
+// is XML with no DTD, and into the HTTP directory listing. Walking the whole byte range
+// stops a later case in the switch from bringing back a named reference like &percnt; or
+// the invalid &add;, which would make a parser drop the entire response.
+TEST(EscapeWebDavChar, emitsNothingAnXmlParserCouldReject)
+{
+    for (int byte = 0; byte <= 0xFF; byte++)
+    {
+        const auto c = static_cast<char>(byte);
+        const std::string escaped = escapewebdavchar(c);
+
+        const auto invalidReference = sdk_test::findInvalidXmlReference(escaped);
+        ASSERT_FALSE(invalidReference.has_value()) << "byte " << byte << " escaped to " << escaped
+                                                   << ": " << invalidReference.value_or("");
+
+        if (escaped == std::string(1, c))
+        {
+            // Emitted verbatim, which is legal for every byte except a forbidden control.
+            EXPECT_FALSE(isForbiddenInXml(byte))
+                << "byte " << byte << " cannot appear in an XML document verbatim";
+            continue;
+        }
+
+        if (escaped == kXmlReplacementCharacter)
+        {
+            EXPECT_TRUE(isForbiddenInXml(byte))
+                << "byte " << byte << " has a representation and must not be replaced";
+            continue;
+        }
+
+        ASSERT_GT(escaped.size(), 2u) << "byte " << byte << " escaped to " << escaped;
+        ASSERT_EQ('&', escaped.front()) << "byte " << byte << " escaped to " << escaped;
+        ASSERT_EQ(';', escaped.back()) << "byte " << byte << " escaped to " << escaped;
+
+        // A numeric reference must mean the byte that it replaces. A typo like "&#38;"
+        // for '%' would rename the node without any warning.
+        if (escaped[1] == '#')
+        {
+            EXPECT_EQ(escaped, "&#" + std::to_string(byte) + ";");
+        }
+    }
+}
+
+TEST(EscapeWebDavChar, keepsTheThreeControlsXmlAllows)
+{
+    // An XML parser turns a literal CR into LF, so only the references carry the real
+    // name across.
+    EXPECT_EQ(escapewebdavchar('\t'), "&#9;");
+    EXPECT_EQ(escapewebdavchar('\n'), "&#10;");
+    EXPECT_EQ(escapewebdavchar('\r'), "&#13;");
+}
+
+TEST(EscapeWebDavChar, replacesControlsXmlCannotRepresent)
+{
+    EXPECT_EQ(escapewebdavchar('\0'), kXmlReplacementCharacter);
+    EXPECT_EQ(escapewebdavchar('\x01'), kXmlReplacementCharacter);
+    EXPECT_EQ(escapewebdavchar('\x0B'), kXmlReplacementCharacter);
+    EXPECT_EQ(escapewebdavchar('\x1F'), kXmlReplacementCharacter);
+
+    // 0x7F is discouraged but legal in XML 1.0, so it is not replaced.
+    EXPECT_EQ(escapewebdavchar('\x7F'), std::string(1, '\x7F'));
+}
+
+TEST(WebDavNameEscape, keepsTheDocumentParseableForAControlCharacterInAName)
+{
+    EXPECT_EQ(webdavnameescape(std::string("a\0b", 3)), "a" + kXmlReplacementCharacter + "b");
+    EXPECT_EQ(webdavnameescape("line1\r\nline2"), "line1&#13;&#10;line2");
+    EXPECT_FALSE(sdk_test::findInvalidXmlReference(webdavnameescape("a\x01b&c")).has_value());
+}
+
+TEST(WebDavNameEscape, leavesPlainNameUnchanged)
+{
+    EXPECT_EQ(webdavnameescape("plain_file-name.txt"), "plain_file-name.txt");
+    EXPECT_EQ(webdavnameescape(""), "");
+}
+
+TEST(WebDavNameEscape, escapesEachSpecialCharacterInPlace)
+{
+    EXPECT_EQ(webdavnameescape("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+    EXPECT_EQ(webdavnameescape("a!b=c"), "a&#33;b&#61;c");
+}
+
+// A node named with % or + must not emit the invalid entities &percnt; or
+// &add;, which are not XML predefined entities and break WebDAV PROPFIND
+// parsing of the whole collection response.
+TEST(WebDavNameEscape, percentAndPlusUseNumericReferences)
+{
+    EXPECT_EQ(webdavnameescape("a+b.txt"), "a&#43;b.txt");
+    EXPECT_EQ(webdavnameescape("100%done"), "100&#37;done");
+
+    const std::string escaped = webdavnameescape("a+b%c=d!e");
+    EXPECT_EQ(escaped.find("&add;"), std::string::npos);
+    EXPECT_EQ(escaped.find("&percnt;"), std::string::npos);
+}
+
+TEST(WebDavNameEscape, passesMultibyteUtf8ThroughUnchanged)
+{
+    // Bytes with the high bit set are UTF-8 lead or continuation bytes. They
+    // must be emitted verbatim on every platform, independent of whether char
+    // is signed or unsigned.
+    EXPECT_EQ(webdavnameescape("caf\xC3\xA9"), "caf\xC3\xA9"); // U+00E9
+    EXPECT_EQ(webdavnameescape("\xE4\xB8\xAD\xE6\x96\x87"),
+              "\xE4\xB8\xAD\xE6\x96\x87"); // CJK "中文"
+}
+
+TEST(WebDavUrlEscape, keepsUnreservedCharacters)
+{
+    EXPECT_EQ(webdavurlescape("abcXYZ0189"), "abcXYZ0189");
+    EXPECT_EQ(webdavurlescape("a-_.~/:b"), "a-_.~/:b");
+    EXPECT_EQ(webdavurlescape(""), "");
+}
+
+TEST(WebDavUrlEscape, percentEncodesReservedCharactersUppercase)
+{
+    EXPECT_EQ(webdavurlescape("a b"), "a%20b");
+    EXPECT_EQ(webdavurlescape("+"), "%2B");
+    EXPECT_EQ(webdavurlescape("%"), "%25");
+    EXPECT_EQ(webdavurlescape("a?b=c&d"), "a%3Fb%3Dc%26d");
+}
+
+TEST(WebDavUrlEscape, percentEncodesUtf8Bytewise)
+{
+    EXPECT_EQ(webdavurlescape("caf\xC3\xA9"), "caf%C3%A9");
+}
+
 TEST(Filesystem, isContainingPathOf)
 {
     using namespace mega;
@@ -1054,6 +1260,26 @@ TEST(JSON, stripWhitespace)
     computed = JSON::stripWhitespace(input);
 
     ASSERT_EQ(computed, expected);
+}
+
+TEST(Utils, isValidYyyymmdd)
+{
+    EXPECT_TRUE(isValidYyyymmdd(20261019));
+    EXPECT_TRUE(isValidYyyymmdd(19700101));
+    EXPECT_TRUE(isValidYyyymmdd(20240229)); // leap year
+    EXPECT_TRUE(isValidYyyymmdd(20000229)); // divisible by 400
+    EXPECT_TRUE(isValidYyyymmdd(20261231));
+
+    EXPECT_FALSE(isValidYyyymmdd(0));
+    EXPECT_FALSE(isValidYyyymmdd(123));
+    EXPECT_FALSE(isValidYyyymmdd(-20261019));
+    EXPECT_FALSE(isValidYyyymmdd(19691231)); // before 1970
+    EXPECT_FALSE(isValidYyyymmdd(20230229)); // not a leap year
+    EXPECT_FALSE(isValidYyyymmdd(19000229)); // divisible by 100, not 400
+    EXPECT_FALSE(isValidYyyymmdd(20261300)); // month 13
+    EXPECT_FALSE(isValidYyyymmdd(20260000)); // month 0
+    EXPECT_FALSE(isValidYyyymmdd(20260431)); // April has 30 days
+    EXPECT_FALSE(isValidYyyymmdd(20261000)); // day 0
 }
 
 TEST(Utils, replace_char)

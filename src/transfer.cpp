@@ -275,7 +275,11 @@ bool Transfer::serialize(string *d) const
     // version. Originally, 0.
     // Version 1 adds expansion flags, which then work in the usual way
     // Version 2 adds extra optional fields for WS resume states
-    cw.serializeu8(2);
+    // Version 3 has the same fields as version 2. It is written only by builds that never merge WS
+    // re-acks at or below the folded chunk-MAC prefix (SDK-6820), so unserialize can tell their
+    // folded MACs from those of older builds. Older builds read version 3 as version 2. The next
+    // format change must use version 4 and keep reading version 3.
+    cw.serializeu8(3);
 
     // 8 expansion flags, in the normal manner. 
     // First flag is for whether downloadFileHandle is present.
@@ -344,6 +348,7 @@ Transfer *Transfer::unserialize(MegaClient *client, string *d, transfer_multimap
     }
 
     unique_ptr<Transfer> t(new Transfer(client, type));
+    t->restoredFromCache = true;
 
     int8_t hasUltoken;  // value 1 was for OLDUPLOADTOKENLEN, but that was from 2016
 
@@ -428,6 +433,24 @@ Transfer *Transfer::unserialize(MegaClient *client, string *d, transfer_multimap
     {
         LOG_debug << "Unserializing paused transfer";
         t->state = TRANSFERSTATE_PAUSED;
+    }
+
+    // A PUT cached by a build older than record version 3 may hold a folded chunk-MAC prefix with
+    // a wrong condensed MAC (SDK-6820) that no later check can see. Restart it from byte 0 as WS
+    // resume expiry does, keeping the transfer key and CTR IV: the re-sent ciphertext is the same.
+    // The fileno stays, so the cache load still reserves it (SDK-6600); without a session URL the
+    // WS engine uploads from byte 0 on a fresh URL. Transfer::failed also drops the fileno, because
+    // a pool of the running engine could take the file again under it; here the process restarted,
+    // so no pool survives, a fresh URL is a fresh server slot, and the completeness gate covers
+    // the rest.
+    if (type == PUT && version < 3 && t->chunkmacs.hasCondensedPrefix())
+    {
+        LOG_warn << "Cached upload restarts from byte 0: folded chunk MACs from an older version";
+        t->chunkmacs.clear();
+        t->ultoken.reset();
+        t->tempurls.clear();
+        t->discardedTempUrlsSize = 0;
+        t->ws_session_url.clear();
     }
 
     m_off_t pCompleted{0};
@@ -608,6 +631,25 @@ void Transfer::failed(const Error& e, TransferDbCommitter& committer, dstime tim
         setProgresscompleted(0);
         ultoken.reset();
         pos = 0;
+        ++uploadRestarts;
+
+#ifdef MEGA_USE_WSUPLOAD
+        // SDK-6795: the chunk MACs and the WS server slot (session URL + fileno) are one unit.
+        // A slot that already holds every byte answers the next re-sent frame with a
+        // completion, so a retry on it would build the node key from the few chunks re-sent
+        // before that. Retire the slot with the MACs: with fileno 0, enqueue claims a fresh
+        // fileno, which is a fresh server slot. Dropping only the URL is not enough, because
+        // an unpinned pool would take the file again under the same fileno. A file the engine
+        // still holds (in-place retry after overquota) keeps its slot; the completeness check
+        // in onComplete covers that case.
+        if (channel == Transfer::Channel::WebSocket &&
+            !(client->wsEngine() && client->wsEngine()->isTracked(*this)))
+        {
+            ws_session_url.clear();
+            ws_fileno = 0;
+            ws_fileno_engine = 0;
+        }
+#endif
 
         if (slot && slot->fa)
         {
@@ -3188,6 +3230,13 @@ void TransferList::movetransfer(transfer_list::iterator it, transfer_list::itera
         transfers[transfer->type].push_back(transfer);
         client->transfercacheadd(transfer, &committer);
         client->app->transfer_update(transfer);
+#ifdef MEGA_USE_WSUPLOAD
+        // SDK-6860: the WS engine keeps its own queue; move the upload to its end too.
+        if (auto* wse = wsEngineForTransfer(transfer))
+        {
+            wse->reposition(*transfer, nullptr);
+        }
+#endif
         return;
     }
 
@@ -3246,11 +3295,22 @@ void TransferList::movetransfer(transfer_list::iterator it, transfer_list::itera
     assert(fit == transfers[transfer->type].end() || fit->transfer->priority != transfer->priority);
 
 #ifdef MEGA_USE_WSUPLOAD
+    // SDK-6860: insert before the first following upload still in the WS queue. A WS upload
+    // leaves it once its bytes are sent, before it leaves this list (its verify, its file
+    // attributes), and a legacy one is never in it; the engine appends a file whose `before` it
+    // does not track.
     Transfer* wsBefore = nullptr;
-    if (transfer->channel == Transfer::Channel::WebSocket && client->wsEngine() &&
-        fit != transfers[transfer->type].end())
+    auto* const wsEngine = client->wsEngine();
+    if (transfer->channel == Transfer::Channel::WebSocket && wsEngine)
     {
-        wsBefore = fit->transfer;
+        for (auto nit = fit; nit != transfers[transfer->type].end(); ++nit)
+        {
+            if (nit->transfer && wsEngine->isTracked(*nit->transfer))
+            {
+                wsBefore = nit->transfer;
+                break;
+            }
+        }
     }
 #endif
 

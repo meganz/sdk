@@ -279,6 +279,7 @@ public:
                             length,
                             offset,
                             std::placeholders::_1),
+                  0,
                   offset,
                   length,
                   StreamReadTag{true});

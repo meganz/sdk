@@ -24,6 +24,7 @@
 #include "mega/logging.h"
 #include "mega/posix/meganet.h"
 #include "mega/testhooks.h"
+#include "mega/transfer/ws/ws_restore_policy.h" // ws::wsUrlHash8 (WS builds)
 #include "mega/utils.h"
 
 #ifdef _WIN32
@@ -174,6 +175,18 @@ SockInfo::~SockInfo()
 #endif
 
 std::mutex CurlHttpIO::curlMutex;
+
+// SDK-6515: guarded by CurlHttpIO::curlMutex, exactly like instanceCount. Set once and never
+// cleared - see CurlHttpIO::keepGlobalStateAlive(). A file-static is safe because exactly one
+// TU compiles this file per platform (UNIX: src/posix/net.cpp; WIN32: src/win32/net.cpp, which
+// only #includes it).
+static bool sKeepCurlGlobalState = false;
+
+void CurlHttpIO::keepGlobalStateAlive()
+{
+    std::lock_guard<std::mutex> g(curlMutex);
+    sKeepCurlGlobalState = true;
+}
 
 // SDK-5360 (Design A): lock callbacks for the process-wide `curlsh` share handle. One mutex
 // per curl_lock_data slot; libcurl passes the slot index, which we bound-check against
@@ -588,7 +601,15 @@ CurlHttpIO::~CurlHttpIO()
     curl_multi_cleanup(curlm[API]);
     curl_multi_cleanup(curlm[GET]);
     curl_multi_cleanup(curlm[PUT]);
-    curl_share_cleanup(curlsh);
+    // SDK-6515: CURLSHE_IN_USE means an easy handle still has CURLOPT_SHARE attached (an
+    // in-flight WS handshake, or a request handle that outlived the multi cleanup above) and
+    // libcurl has left the share allocated; any other non-OK code is a bad share handle. Log it
+    // instead of losing the only trace of that.
+    if (const CURLSHcode shareRc = curl_share_cleanup(curlsh); shareRc != CURLSHE_OK)
+    {
+        LOG_warn << "CurlHttpIO: curl_share_cleanup() returned " << shareRc << " ("
+                 << curl_share_strerror(shareRc) << "): the share handle was not freed";
+    }
 
     closecurlevents(API);
     closecurlevents(GET);
@@ -599,11 +620,21 @@ CurlHttpIO::~CurlHttpIO()
 #endif
 
     curlMutex.lock();
-    if (--instanceCount == 0)
+    const int remainingInstances = --instanceCount;
+    const bool globalCleanupPerformed = (remainingInstances == 0) && !sKeepCurlGlobalState;
+    if (globalCleanupPerformed)
     {
         curl_global_cleanup();
     }
     curlMutex.unlock();
+
+    if (remainingInstances == 0 && !globalCleanupPerformed)
+    {
+        LOG_warn << "CurlHttpIO: last instance destroyed but curl_global_cleanup() skipped: a "
+                    "WS upload engine was leaked at locallogout and its orphaned worker may "
+                    "still call into libcurl (SDK-6515)";
+    }
+    DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(remainingInstances, globalCleanupPerformed);
 
     curl_slist_free_all(contenttypejson);
     curl_slist_free_all(contenttypebinary);
@@ -994,6 +1025,8 @@ void CurlHttpIO::send_request(CurlHttpContext* httpctx)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, httpctx->headers);
         curl_easy_setopt(curl, CURLOPT_ENCODING, "");
         curl_easy_setopt(curl, CURLOPT_SHARE, httpio->curlsh);
+        // Bound the shared DNS cache, including libcurl's negative entries (see meganet.h).
+        curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, CurlHttpIO::kDnsCacheTimeoutSecs);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_data);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void*)req);
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, check_header);
@@ -2516,6 +2549,8 @@ void CurlHttpIO::configureWsEasy(CURL* easy, bool isPostJson)
     const NetConfigSnapshot cfg = netConfigSnapshot();
     // Share the DNS/SSL-session caches (curlsh carries lock callbacks; this runs on pool workers)
     curl_easy_setopt(easy, CURLOPT_SHARE, curlsh);
+    // Bound the shared DNS cache, including libcurl's negative entries (see meganet.h).
+    curl_easy_setopt(easy, CURLOPT_DNS_CACHE_TIMEOUT, kDnsCacheTimeoutSecs);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(easy, CURLOPT_USERAGENT, cfg.useragent.c_str());
@@ -2590,7 +2625,7 @@ ws::WsCurlHandles CurlHttpIO::wsHandshake(const std::string& url,
                                           const std::atomic<bool>* stopFlag)
 {
     LOG_debug << "[CurlHttpIO::wsHandshake] BEGIN [url=" << url << "] [timeoutMs=" << timeoutMs
-              << "] [this = " << this << "]";
+              << "] [this = " << this << "] [urlh=" << ws::wsUrlHash8(url) << "]";
 
 #ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
     bool forceFailure = false;

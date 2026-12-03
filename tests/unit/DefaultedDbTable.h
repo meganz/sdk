@@ -173,6 +173,11 @@ public:
       return 0;
     }
 
+    bool getDirectChildCounts(mega::NodeHandle, bool, bool, mega::DirectChildCounts&) override
+    {
+        return false;
+    }
+
     void updateCounter(mega::NodeHandle, const std::string&) override {}
 
     void updateCounterAndFlags(mega::NodeHandle,

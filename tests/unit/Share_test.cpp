@@ -29,7 +29,6 @@ void checkNewShares(const mega::NewShare& exp, const mega::NewShare& act)
     ASSERT_EQ(exp.ts, act.ts);
     ASSERT_TRUE(std::equal(exp.key, exp.key + mega::SymmCipher::BLOCKSIZE, act.key));
     ASSERT_EQ(exp.have_key, act.have_key);
-    ASSERT_EQ(exp.have_auth, act.have_auth);
     ASSERT_EQ(exp.pending, act.pending);
 }
 
@@ -47,7 +46,7 @@ TEST(Share, serialize_unserialize)
     auto data = d.c_str();
     auto newShare = std::unique_ptr<mega::NewShare>{mega::Share::unserialize(-1, 100, key, &data, d.data() + d.size())};
 
-    const mega::NewShare expectedNewShare{100, -1, user.userhandle, mega::RDONLY, 13, key, NULL, 123};
+    const mega::NewShare expectedNewShare{100, -1, user.userhandle, mega::RDONLY, 13, key, 123};
     checkNewShares(expectedNewShare, *newShare);
 }
 
@@ -66,6 +65,6 @@ TEST(Share, unserialize_32bit)
     auto data = d.c_str();
     auto newShare = std::unique_ptr<mega::NewShare>{mega::Share::unserialize(-1, 100, key, &data, d.data() + d.size())};
 
-    const mega::NewShare expectedNewShare{100, -1, 42, mega::RDONLY, 13, key, NULL, 123};
+    const mega::NewShare expectedNewShare{100, -1, 42, mega::RDONLY, 13, key, 123};
     checkNewShares(expectedNewShare, *newShare);
 }

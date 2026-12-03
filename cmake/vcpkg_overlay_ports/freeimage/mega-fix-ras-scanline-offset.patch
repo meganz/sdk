@@ -1,0 +1,47 @@
+--- a/Source/FreeImage/PluginRAS.cpp
++++ b/Source/FreeImage/PluginRAS.cpp
+@@ -401,20 +401,20 @@
+ 
+ 		fill = (linelength % 2) ? 1 : 0;
+ 
+-		unsigned pitch = FreeImage_GetPitch(dib);
+-
+ 		// Read the image data
++		// The rows are found with FreeImage_GetScanLine(), which computes the
++		// offset in size_t. The unsigned product (height - 1) * pitch wraps
++		// when the dib is larger than 4GB, and the rows are then written
++		// outside the dib.
+ 		
+ 		switch(header.depth) {
+ 			case 1:
+ 			case 8:
+ 			{
+-				bits = FreeImage_GetBits(dib) + (header.height - 1) * pitch;
+-
+ 				for (y = 0; y < header.height; y++) {
+-					ReadData(io, handle, bits, linelength, rle);
++					bits = FreeImage_GetScanLine(dib, (int)(header.height - 1 - y));
+ 
+-					bits -= pitch;
++					ReadData(io, handle, bits, linelength, rle);
+ 
+ 					if (fill) {
+ 						ReadData(io, handle, &fillchar, fill, rle);
+@@ -436,7 +436,7 @@
+ 				}
+ 
+ 				for (y = 0; y < header.height; y++) {
+-					bits = FreeImage_GetBits(dib) + (header.height - 1 - y) * pitch;
++					bits = FreeImage_GetScanLine(dib, (int)(header.height - 1 - y));
+ 
+ 					ReadData(io, handle, buf, header.width * 3, rle);
+ 
+@@ -481,7 +481,7 @@
+ 				}
+ 
+ 				for (y = 0; y < header.height; y++) {
+-					bits = FreeImage_GetBits(dib) + (header.height - 1 - y) * pitch;
++					bits = FreeImage_GetScanLine(dib, (int)(header.height - 1 - y));
+ 
+ 					ReadData(io, handle, buf, header.width * 4, rle);
+ 

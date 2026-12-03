@@ -15,6 +15,7 @@ static void downgrade32(Query& query);
 static void downgrade43(Query& query);
 static void downgrade54(Query& query);
 static void downgrade65(Query& query);
+static void downgrade76(Query& query);
 
 static void upgrade01(Query& query);
 static void upgrade12(Query& query);
@@ -22,6 +23,7 @@ static void upgrade23(Query& query);
 static void upgrade34(Query& query);
 static void upgrade45(Query& query);
 static void upgrade56(Query& query);
+static void upgrade67(Query& query);
 
 const DatabaseVersionVector& DatabaseBuilder::versions() const
 {
@@ -30,7 +32,8 @@ const DatabaseVersionVector& DatabaseBuilder::versions() const
                                                    {&downgrade32, &upgrade23},
                                                    {&downgrade43, &upgrade34},
                                                    {&downgrade54, &upgrade45},
-                                                   {&downgrade65, &upgrade56}}; // versions
+                                                   {&downgrade65, &upgrade56},
+                                                   {&downgrade76, &upgrade67}}; // versions
 
     return versions;
 }
@@ -168,6 +171,68 @@ void downgrade65(Query& query)
             "     , modified "
             "     , null "
             "     , null "
+            "     , removed "
+            "     , reported_size "
+            "     , size "
+            "  from files";
+
+    query.execute();
+
+    query = "drop table files";
+
+    query.execute();
+
+    query = "alter table files_new rename to files";
+
+    query.execute();
+}
+
+void downgrade76(Query& query)
+{
+    // Recreate the files table without the verified column.
+    query = "create table files_new ( "
+            "  accessed integer "
+            "  constraint nn_files_accessed "
+            "             not null, "
+            "  allocated_size integer "
+            "  constraint nn_files_allocated_size "
+            "             not null, "
+            "  dirty integer "
+            "  constraint nn_files_dirty "
+            "             not null, "
+            "  handle integer "
+            "  constraint uq_files_handle "
+            "             unique, "
+            "  id integer "
+            "  constraint nn_files_id "
+            "             not null, "
+            "  modified integer "
+            "  constraint nn_files_modified "
+            "             not null, "
+            "  removed integer "
+            "  constraint nn_files_removed "
+            "             not null, "
+            "  reported_size integer "
+            "  constraint nn_files_reported_size "
+            "             not null, "
+            "  size integer "
+            "  constraint nn_files_size "
+            "             not null, "
+            "  constraint pk_files "
+            "             primary key (id), "
+            "  constraint uq_files_handle "
+            "             unique (handle) "
+            ")";
+
+    query.execute();
+
+    query = "insert into files_new "
+            "select accessed "
+            "     , allocated_size "
+            "     , dirty "
+            "     , handle "
+            "     , id "
+            "     , modified "
             "     , removed "
             "     , reported_size "
             "     , size "
@@ -433,6 +498,18 @@ void upgrade56(Query& query)
     query.execute();
 
     query = "alter table files_new rename to files";
+
+    query.execute();
+}
+
+void upgrade67(Query& query)
+{
+    // Tracks whether a file's content has been verified against its node's MAC.
+    query = "alter table files "
+            "  add column verified integer "
+            "  constraint nn_files_verified "
+            "             not null "
+            "  default 0";
 
     query.execute();
 }

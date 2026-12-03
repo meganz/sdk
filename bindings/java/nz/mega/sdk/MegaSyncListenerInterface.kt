@@ -6,6 +6,22 @@ package nz.mega.sdk
 interface MegaSyncListenerInterface {
 
     /**
+     * @brief This callback will be called when a sync is added
+     *
+     * The SDK calls this when a new sync is configured, and for each saved sync it loads at
+     * login, including one that stays paused. Adding a sync does not call onSyncStateChanged.
+     *
+     * A default no-op is provided so existing listeners do not need to override it.
+     *
+     * The SDK retains the ownership of the sync parameter.
+     * Don't use it after this functions returns.
+     *
+     * @param api MegaApi object that is synchronizing files
+     * @param sync MegaSync object representing a sync
+     */
+    fun onSyncAdded(api: MegaApiJava, sync: MegaSync) {}
+
+    /**
      * @brief This callback will be called when a sync is removed.
      *
      * This entail that the sync is completely removed from cache

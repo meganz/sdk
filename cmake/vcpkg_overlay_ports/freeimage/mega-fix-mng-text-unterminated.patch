@@ -1,0 +1,13 @@
+diff --git a/Source/FreeImage/MNGHelper.cpp b/Source/FreeImage/MNGHelper.cpp
+--- a/Source/FreeImage/MNGHelper.cpp
++++ b/Source/FreeImage/MNGHelper.cpp
+@@ -724,7 +724,8 @@
+ 			}
+ 		}
+ 	}
+-	value = (char*)buffer;
++	// The tEXt value is bounded by the chunk length and need not contain a NUL.
++	value = std::string((char*)buffer, pos);
+ 	free(buffer);
+ 
+ 	key_value_pair[key] = value;

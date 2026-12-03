@@ -88,6 +88,20 @@ public class MegaApiJava {
     public final static int LOG_LEVEL_DEBUG = MegaApi.LOG_LEVEL_DEBUG;
     public final static int LOG_LEVEL_MAX = MegaApi.LOG_LEVEL_MAX;
 
+    // Delivery of user alerts (MegaUserAlert), including the historic alert catch-up request
+    // sent after login. Enabled by default. May be changed at any time and is not reset by
+    // logout. Disabling it discards the alert history held on this device; the removal from the
+    // local cache is persisted with the next local state commit. The discard is asynchronous: if
+    // the feature is re-enabled before it takes effect, nothing is discarded and a pending
+    // catch-up still runs.
+    // The historic alert catch-up only runs if this feature is enabled when fetchNodes completes;
+    // enabling it later only delivers alerts generated afterwards, although a change still being
+    // processed when it is re-enabled (e.g. a node removed from a shared folder) may produce one.
+    // To receive the alert history, enable it before calling fetchNodes. A resumed session
+    // restores its history from the local cache instead, unless it was discarded while this
+    // feature was disabled.
+    public final static int FEATURE_USER_ALERT = MegaApi.FEATURE_USER_ALERT;
+
     public final static int ATTR_TYPE_THUMBNAIL = MegaApi.ATTR_TYPE_THUMBNAIL;
     public final static int ATTR_TYPE_PREVIEW = MegaApi.ATTR_TYPE_PREVIEW;
 
@@ -118,6 +132,7 @@ public class MegaApiJava {
     public final static int USER_ATTR_MY_BACKUPS_FOLDER = MegaApi.USER_ATTR_MY_BACKUPS_FOLDER;
     public final static int USER_ATTR_APPS_PREFS = MegaApi.USER_ATTR_APPS_PREFS;
     public final static int USER_ATTR_CC_PREFS = MegaApi.USER_ATTR_CC_PREFS;
+    public final static int USER_ATTR_PINNED_ITEMS = MegaApi.USER_ATTR_PINNED_ITEMS;
     public final static int USER_ATTR_DEV_OPT = MegaApi.USER_ATTR_DEV_OPT;
     public final static int USER_ATTR_LAST_PURGE_ACKNOWLEDGED =
         MegaApi.USER_ATTR_LAST_PURGE_ACKNOWLEDGED;
@@ -1922,6 +1937,41 @@ public class MegaApiJava {
     }
 
     /**
+     * Enable or disable an SDK feature
+     * <p>
+     * Feature toggles are per MegaApiJava instance and are not persisted between runs of the
+     * app, so this must be called again on every start.
+     * <p>
+     * Features may be changed at any time. The setting is not reset by logout, so it stays
+     * in effect for every session.
+     *
+     * @param feature Feature to change. Valid values are:
+     *                - MegaApiJava.FEATURE_USER_ALERT
+     * @param enabled true to enable the feature, false to disable it
+     * @return MegaError.API_OK if the feature was changed, MegaError.API_EARGS if feature is
+     * not a valid feature
+     */
+    public int setFeatureToggleEnabled(int feature, boolean enabled) {
+        return megaApi.setFeatureToggleEnabled(feature, enabled);
+    }
+
+    /**
+     * Check whether an SDK feature is enabled
+     * <p>
+     * This reports the value configured with {@link #setFeatureToggleEnabled(int, boolean)},
+     * which is not necessarily the behaviour in effect: a feature may additionally be
+     * unavailable for the current session. {@link #FEATURE_USER_ALERT}, for instance, reports
+     * as enabled while logged into a folder link, but user alerts are never generated there.
+     *
+     * @param feature Feature to query. Valid values are:
+     *                - MegaApiJava.FEATURE_USER_ALERT
+     * @return true if the feature is enabled, false if it is disabled or not a valid feature
+     */
+    public boolean isFeatureToggleEnabled(int feature) {
+        return megaApi.isFeatureToggleEnabled(feature);
+    }
+
+    /**
      * Check if the MegaApi object is logged in
      *
      * @return 0 if not logged in, Otherwise, a number > 0
@@ -2199,6 +2249,7 @@ public class MegaApiJava {
      * Command to acknowledge user alerts.
      * <p>
      * Other clients will be notified that alerts to this point have been seen.
+     * While FEATURE_USER_ALERT is disabled this does nothing and finishes with API_OK.
      * <p>
      * The associated request type with this request is MegaRequest::TYPE_USERALERT_ACKNOWLEDGE.
      *
@@ -2213,6 +2264,7 @@ public class MegaApiJava {
      * Command to acknowledge user alerts.
      * <p>
      * Other clients will be notified that alerts to this point have been seen.
+     * While FEATURE_USER_ALERT is disabled this does nothing and finishes with API_OK.
      * <p>
      * The associated request type with this request is MegaRequest::TYPE_USERALERT_ACKNOWLEDGE.
      *
@@ -8108,6 +8160,8 @@ public class MegaApiJava {
      * this function returns 0
      * <p>
      * This function doesn't search recursively, only returns the direct child nodes.
+     * <p>
+     * For more detailed counts, use MegaApiJava::getFolderDirectChildInfo.
      *
      * @param parent Parent node
      * @return Number of child nodes
@@ -8123,6 +8177,8 @@ public class MegaApiJava {
      * this function returns 0
      * <p>
      * This function doesn't search recursively, only returns the direct child files.
+     * <p>
+     * For more detailed counts, use MegaApiJava::getFolderDirectChildInfo.
      *
      * @param parent Parent node
      * @return Number of child files
@@ -8138,12 +8194,36 @@ public class MegaApiJava {
      * this function returns 0
      * <p>
      * This function doesn't search recursively, only returns the direct child folders.
+     * <p>
+     * For more detailed counts, use MegaApiJava::getFolderDirectChildInfo.
      *
      * @param parent Parent node
      * @return Number of child folders
      */
     public int getNumChildFolders(MegaNode parent) {
         return megaApi.getNumChildFolders(parent);
+    }
+
+    /**
+     * Get the number of direct child files and folders of a folder
+     * <p>
+     * Counts are read from the local node database; this function doesn't search recursively.
+     * Check MegaFolderChildInfo::getError before using the counts.
+     * <p>
+     * This call is synchronous and blocks other MegaApi calls while it runs.
+     * <p>
+     * You take the ownership of the returned value
+     *
+     * @param parent            Parent folder
+     * @param excludeSensitives True to skip sensitive children; if the parent inherits
+     *                          sensitivity, all counts are 0
+     * @param queryMimeTypeNum  True to also count files per mimetype, see
+     *                          MegaFolderChildInfo::getNumByMimeType
+     * @return Child counts of the folder. Never null.
+     */
+    public MegaFolderChildInfo getFolderDirectChildInfo(MegaNode parent, boolean excludeSensitives,
+                                                        boolean queryMimeTypeNum) {
+        return megaApi.getFolderDirectChildInfo(parent, excludeSensitives, queryMimeTypeNum);
     }
 
     /**
@@ -8613,7 +8693,7 @@ public class MegaApiJava {
      * <p>
      * You take the ownership of the returned value
      *
-     * @return List of MegaUserAlert objects
+     * @return List of MegaUserAlert objects, empty while FEATURE_USER_ALERT is disabled
      */
     public ArrayList<MegaUserAlert> getUserAlerts() {
         return userAlertListToArray(megaApi.getUserAlerts());
@@ -8622,7 +8702,7 @@ public class MegaApiJava {
     /**
      * Get the number of unread user alerts for the logged in user
      *
-     * @return Number of unread user alerts
+     * @return Number of unread user alerts, 0 while FEATURE_USER_ALERT is disabled
      */
     public int getNumUnreadUserAlerts() {
         return megaApi.getNumUnreadUserAlerts();
@@ -9591,6 +9671,161 @@ public class MegaApiJava {
 
     public void clearRecentActionHistory(long until) {
         megaApi.clearRecentActionHistory(until);
+    }
+
+    /**
+     * Pin a node so it shows on the account's home screen.
+     * <p>
+     * The pinned items are shared by every session of the account and carry the order the user
+     * chose. Pinning a node that is already pinned does nothing and succeeds. While version history
+     * links an old and current file handle, either identifies the same pinned file.
+     * <p>
+     * The associated request type with this request is MegaRequest.TYPE_SET_ATTR_USER.
+     * Valid data in the MegaRequest object received on callbacks:
+     * - MegaRequest::getParamType - Returns MegaApiJava.USER_ATTR_PINNED_ITEMS
+     * - MegaRequest::getNodeHandle - Returns the handle of the node to pin
+     * <p>
+     * On the onRequestFinish error, the error code associated to the MegaError can be:
+     * - MegaError::API_EARGS - nodeHandle is not a valid node handle
+     * - MegaError::API_ENOENT - The handle is not already pinned and the node does not exist
+     * - MegaError::API_ETOOMANY - The maximum number of stored pinned-item records has been
+     *   reached
+     * - MegaError::API_EACCESS - There is no logged-in account
+     * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+     *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, read the pinned items and use the current
+     *   list to decide whether this operation should be retried.
+     *
+     * @param nodeHandle Handle of the node to pin
+     * @param listener   MegaRequestListener to track this request
+     */
+    public void pinNode(long nodeHandle, MegaRequestListenerInterface listener) {
+        megaApi.pinNode(nodeHandle, createDelegateRequestListener(listener));
+    }
+
+    /**
+     * Pin a node so it shows on the account's home screen.
+     *
+     * @param nodeHandle Handle of the node to pin
+     */
+    public void pinNode(long nodeHandle) {
+        megaApi.pinNode(nodeHandle);
+    }
+
+    /**
+     * Unpin a node, leaving the records of the other pinned items intact.
+     * <p>
+     * Unpinning a node that is not pinned does nothing and succeeds. While version history links an
+     * old and current file handle, either identifies the pinned file, and every record identifying
+     * it is removed.
+     * <p>
+     * The associated request type with this request is MegaRequest.TYPE_SET_ATTR_USER.
+     * Valid data in the MegaRequest object received on callbacks:
+     * - MegaRequest::getParamType - Returns MegaApiJava.USER_ATTR_PINNED_ITEMS
+     * - MegaRequest::getNodeHandle - Returns the handle of the node to unpin
+     * <p>
+     * On the onRequestFinish error, the error code associated to the MegaError can be:
+     * - MegaError::API_EARGS - nodeHandle is not a valid node handle
+     * - MegaError::API_EACCESS - There is no logged-in account
+     * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+     *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, read the pinned items and use the current
+     *   list to decide whether this operation should be retried.
+     *
+     * @param nodeHandle Handle of the node to unpin
+     * @param listener   MegaRequestListener to track this request
+     */
+    public void unpinNode(long nodeHandle, MegaRequestListenerInterface listener) {
+        megaApi.unpinNode(nodeHandle, createDelegateRequestListener(listener));
+    }
+
+    /**
+     * Unpin a node, leaving the records of the other pinned items intact.
+     *
+     * @param nodeHandle Handle of the node to unpin
+     */
+    public void unpinNode(long nodeHandle) {
+        megaApi.unpinNode(nodeHandle);
+    }
+
+    /**
+     * Replace the whole set of pinned items.
+     * <p>
+     * This is how the order is changed: the position of each item is the position of its handle in
+     * orderedHandles. A handle naming a file that is already pinned keeps that item's timestamp,
+     * the rest are timestamped now, and handles left out are unpinned, so an empty list removes
+     * every pinned item.
+     * <p>
+     * While version history links an old and current file handle, either matches the same stored
+     * record. Two handles identifying one file count as a repeat and are rejected.
+     * <p>
+     * The associated request type with this request is MegaRequest.TYPE_SET_ATTR_USER.
+     * Valid data in the MegaRequest object received on callbacks:
+     * - MegaRequest::getParamType - Returns MegaApiJava.USER_ATTR_PINNED_ITEMS
+     * - MegaRequest::getMegaHandleList - Returns the requested order
+     * <p>
+     * On the onRequestFinish error, the error code associated to the MegaError can be:
+     * - MegaError::API_EARGS - orderedHandles is null, holds an invalid handle, or holds a
+     *   handle repeated either literally or by naming a file another handle in the list names
+     * - MegaError::API_ENOENT - A handle that names no already pinned file does not
+     *   refer to an existing node
+     * - MegaError::API_ETOOMANY - More handles were given than may be pinned at a time
+     * - MegaError::API_EACCESS - There is no logged-in account
+     * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+     *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+     *   response to MegaUser.CHANGE_TYPE_PINNED_ITEMS, read the pinned items, then reconcile the
+     *   current list and submit a new order if needed. Do not blindly retry the same order because
+     *   it was based on stale state and could discard concurrent changes.
+     *
+     * @param orderedHandles Handles to pin, in the order they should be shown
+     * @param listener       MegaRequestListener to track this request
+     */
+    public void resetPinnedItems(MegaHandleList orderedHandles, MegaRequestListenerInterface listener) {
+        megaApi.resetPinnedItems(orderedHandles, createDelegateRequestListener(listener));
+    }
+
+    /**
+     * Replace the whole set of pinned items.
+     *
+     * @param orderedHandles Handles to pin, in the order they should be shown
+     */
+    public void resetPinnedItems(MegaHandleList orderedHandles) {
+        megaApi.resetPinnedItems(orderedHandles);
+    }
+
+    /**
+     * Read the pinned items, in the order the user chose.
+     * <p>
+     * The SDK keeps a copy in memory, so in the ordinary case the list is already there and no
+     * request is sent to the API. It is not there while a refreshed value is on its way, and then
+     * this waits for it rather than answering that the list is unknown.
+     * <p>
+     * Read the list whenever it is needed - after the fetchNodes completion, in response to a
+     * MegaUser.CHANGE_TYPE_PINNED_ITEMS update, and on onNodesUpdate.
+     * MegaPinnedItem.getMegaNode() and MegaPinnedItem.isAccessible() are snapshots read from the
+     * node tree when the list is built, so a change to the node makes them stale while producing
+     * no MegaUser.CHANGE_TYPE_PINNED_ITEMS of its own - hence the onNodesUpdate case. The node
+     * that getMegaNode() returns is yours; it stays valid after the item is released.
+     * <p>
+     * An empty list means that nothing is pinned.
+     * <p>
+     * The associated request type with this request is MegaRequest.TYPE_GET_ATTR_USER
+     * Valid data in the MegaRequest object received on callbacks:
+     * <ul>
+     * <li>MegaRequest.getParamType() - Returns MegaApiJava.USER_ATTR_PINNED_ITEMS</li>
+     * </ul>
+     * Valid data in the MegaRequest object received in onRequestFinish when the error code is
+     * MegaError.API_OK:
+     * <ul>
+     * <li>MegaRequest.getMegaPinnedItemList() - The pinned items. The list belongs to the
+     * MegaRequest, so hold on to the request while reading it, or pass the list to
+     * MegaApiJava.pinnedItemListToArray to copy the items out of it.</li>
+     * </ul>
+     *
+     * @param listener MegaRequestListener to track this request
+     */
+    public void getPinnedItems(MegaRequestListenerInterface listener) {
+        megaApi.getPinnedItems(createDelegateRequestListener(listener));
     }
 
     /**
@@ -10939,6 +11174,28 @@ public class MegaApiJava {
         ArrayList<MegaUserAlert> result = new ArrayList<>(userAlertList.size());
         for (int i = 0; i < userAlertList.size(); i++) {
             result.add(userAlertList.get(i).copy());
+        }
+
+        return result;
+    }
+
+    /**
+     * Takes the items out of a MegaPinnedItemList, each one independent of the list.
+     * <p>
+     * MegaRequest.getMegaPinnedItemList() borrows from the MegaRequest, so the list it returns
+     * lasts only as long as the request does. Use this to keep the items for longer.
+     *
+     * @param pinnedItemList List received in MegaRequestListenerInterface.onRequestFinish.
+     * @return The pinned items, or null when the list is null.
+     */
+    static public ArrayList<MegaPinnedItem> pinnedItemListToArray(MegaPinnedItemList pinnedItemList) {
+        if (pinnedItemList == null) {
+            return null;
+        }
+
+        ArrayList<MegaPinnedItem> result = new ArrayList<>((int) pinnedItemList.size());
+        for (long i = 0; i < pinnedItemList.size(); i++) {
+            result.add(pinnedItemList.get(i).copy());
         }
 
         return result;
@@ -12631,6 +12888,41 @@ public class MegaApiJava {
      */
     public long getS4Container() {
         return megaApi.getS4Container();
+    }
+
+    /**
+     * @brief Get the per-day S4 transfer usage of the account
+     * <p>
+     * Dates are integers in YYYYMMDD format (UTC). Pass 0 for today.
+     * <p>
+     * The associated request type with this request is MegaRequest::TYPE_GET_S4_TRANSFER_USAGE
+     * Valid data in the MegaRequest object received on callbacks:
+     * - MegaRequest::getFlag - Returns overallUsage
+     * <p>
+     * Valid data in the MegaRequest object received in onRequestFinish when the error code
+     * is MegaError::API_OK:
+     * - MegaRequest::getMegaStringIntegerMap - Returns a map of date (YYYYMMDD) to bytes used
+     * that day. Days with no usage are 0; dates before account creation or after today are omitted.
+     * - MegaRequest::getNumber - Returns the bytes used since the start of the active quota
+     * period, or -1 if overallUsage is false
+     * - MegaRequest::getTotalBytes - Returns the maximum S4 transfer allowance in bytes, or
+     * -1 if the server didn't return it
+     * <p>
+     * On the onRequestFinish error, the error code associated to the MegaError can be:
+     * - MegaError::API_EACCESS - Not logged in, S4 is not enabled, or there is no active
+     * transfer quota
+     * - MegaError::API_EARGS - Invalid dates, fromDate is after toDate, or fromDate is in the
+     * future
+     *
+     * @param fromDate     Start of the range (YYYYMMDD), or 0 for today
+     * @param toDate       End of the range (YYYYMMDD), or 0 for today
+     * @param overallUsage True to also get the usage of the active quota period
+     * @param listener     MegaRequestListener to track this request
+     */
+    public void getS4TransferUsage(int fromDate, int toDate, boolean overallUsage,
+                                   MegaRequestListenerInterface listener) {
+        megaApi.getS4TransferUsage(fromDate, toDate, overallUsage,
+                                   createDelegateRequestListener(listener));
     }
 
     /**

@@ -1,0 +1,53 @@
+diff --git a/Source/FreeImage/MNGHelper.cpp b/Source/FreeImage/MNGHelper.cpp
+--- a/Source/FreeImage/MNGHelper.cpp
++++ b/Source/FreeImage/MNGHelper.cpp
+@@ -1043,24 +1043,34 @@
+ 					break;
+ 
+ 				case pHYs:
+-					// unit is pixels per meter
+-					memcpy(&res_x, &mChunk[0], 4);
+-					mng_SwapLong(&res_x);
+-					memcpy(&res_y, &mChunk[4], 4);
+-					mng_SwapLong(&res_y);
++					// pHYs needs at least 8 bytes. A shorter chunk would overflow the memcpy below.
++					if(mLength >= 8) {
++						// unit is pixels per meter
++						memcpy(&res_x, &mChunk[0], 4);
++						mng_SwapLong(&res_x);
++						memcpy(&res_y, &mChunk[4], 4);
++						mng_SwapLong(&res_y);
++					} else {
++						FreeImage_OutputMessageProc(format_id, "Error while parsing %s chunk: invalid chunk length", mChunkName);
++					}
+ 					break;
+ 
+ 				case bKGD:
+-					memcpy(&bk_red, &mChunk[0], 2);
+-					mng_SwapShort(&bk_red);
+-					rgbBkColor.rgbRed = (BYTE)bk_red;
+-					memcpy(&bk_green, &mChunk[2], 2);
+-					mng_SwapShort(&bk_green);
+-					rgbBkColor.rgbGreen = (BYTE)bk_green;
+-					memcpy(&bk_blue, &mChunk[4], 2);
+-					mng_SwapShort(&bk_blue);
+-					rgbBkColor.rgbBlue = (BYTE)bk_blue;
+-					hasBkColor = TRUE;
++					// This parser only reads the 6-byte RGB form. A shorter chunk would overflow the memcpy below.
++					if(mLength >= 6) {
++						memcpy(&bk_red, &mChunk[0], 2);
++						mng_SwapShort(&bk_red);
++						rgbBkColor.rgbRed = (BYTE)bk_red;
++						memcpy(&bk_green, &mChunk[2], 2);
++						mng_SwapShort(&bk_green);
++						rgbBkColor.rgbGreen = (BYTE)bk_green;
++						memcpy(&bk_blue, &mChunk[4], 2);
++						mng_SwapShort(&bk_blue);
++						rgbBkColor.rgbBlue = (BYTE)bk_blue;
++						hasBkColor = TRUE;
++					} else {
++						FreeImage_OutputMessageProc(format_id, "Error while parsing %s chunk: invalid chunk length", mChunkName);
++					}
+ 					break;
+ 				
+ 				case tEXt:

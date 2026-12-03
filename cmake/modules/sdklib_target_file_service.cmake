@@ -71,6 +71,11 @@ target_sources(SDKlib PRIVATE
                       include/mega/file_service/file_write_event.h
                       include/mega/file_service/file_write_event_forward.h
                       include/mega/file_service/file_write_flags.h
+                      include/mega/file_service/file_fetch_flags.h
+                      include/mega/file_service/file_read_flags.h
+                      include/mega/file_service/file_append_flags.h
+                      include/mega/file_service/file_touch_flags.h
+                      include/mega/file_service/file_verification.h
                       include/mega/file_service/file_write_result.h
                       include/mega/file_service/read_tag.h
                       include/mega/file_service/sink.h

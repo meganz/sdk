@@ -61,6 +61,7 @@ protected:
         mQueries->mAddFile.param(":removed").set(removed);
         mQueries->mAddFile.param(":reported_size").set(reportedSize);
         mQueries->mAddFile.param(":size").set(size);
+        mQueries->mAddFile.param(":verified").set(0);
         mQueries->mAddFile.execute();
     }
 

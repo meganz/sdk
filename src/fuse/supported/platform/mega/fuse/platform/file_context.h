@@ -2,6 +2,7 @@
 
 #include <mega/common/error_or_forward.h>
 #include <mega/file_service/file.h>
+#include <mega/file_service/file_result_forward.h>
 #include <mega/fuse/common/file_inode_forward.h>
 #include <mega/fuse/common/file_open_flag_forward.h>
 #include <mega/fuse/common/ref.h>
@@ -20,6 +21,13 @@ namespace platform
 
 class FileContext: public Context
 {
+    // Must the file's content be verified before it's accessed?
+    //
+    // True when the mount is in integrity mode or the file's name suggests
+    // it's an executable. The file service performs the verification when
+    // the request executes, so it needs no separate step here.
+    bool requiresVerification() const;
+
     // How we actually perform IO operations.
     file_service::File mFile;
 
@@ -28,6 +36,11 @@ class FileContext: public Context
 
     // What inode is this context associated with?
     FileInodeRef mInode;
+
+    // Does this file's name suggest it's an executable?
+    //
+    // Executables are always accessed in integrity mode.
+    bool mVerifiedByName;
 
 public:
     FileContext(fuse::Mount& mount,

@@ -1,0 +1,64 @@
+diff --git a/Source/FreeImage/PSDParser.cpp b/Source/FreeImage/PSDParser.cpp
+--- a/Source/FreeImage/PSDParser.cpp
++++ b/Source/FreeImage/PSDParser.cpp
+@@ -778,12 +778,23 @@
+ 
+ 	if(_dib) {
+ 		FreeImage_Unload(_dib);
++		_dib = NULL;
++	}
++
++	// Reject corrupt Photoshop thumbnail headers. Only the depths FreeImage_Allocate
++	// really supports are let through: for any other value it silently allocates 8bpp
++	// while the copy below still sizes its rows from the depth stored in the file.
++	if (_Width <= 0 || _Height <= 0 ||
++	    (_BitPerPixel != 1 && _BitPerPixel != 4 && _BitPerPixel != 8 &&
++	     _BitPerPixel != 16 && _BitPerPixel != 24 && _BitPerPixel != 32)) {
++		io->seek_proc(handle, iTotalData, SEEK_CUR);
++		return iResourceSize;
+ 	}
+ 
+ 	if(_Format == 1) {
+ 		// kJpegRGB thumbnail image
+ 		_dib = FreeImage_LoadFromHandle(FIF_JPEG, io, handle);
+-		if(isBGR) {
++		if(_dib && isBGR) {
+ 			SwapRedBlue32(_dib);
+ 		}
+ 		// HACK: manually go to end of thumbnail, because (for some reason) LoadFromHandle consumes more bytes then available!
+@@ -791,14 +802,33 @@
+ 	}
+ 	else {
+ 		// kRawRGB thumbnail image
++		// The raw pixels are stored uncompressed inside this resource, so a valid header
++		// cannot describe more data than the block holds, and a stored row cannot be
++		// shorter than the pixels it is supposed to hold.
++		const long long rawLineBytes = ((long long)_Width * _BitPerPixel + 7) / 8;
++		if (_WidthBytes < rawLineBytes || (long long)_WidthBytes * _Height > iTotalData) {
++			io->seek_proc(handle, iTotalData, SEEK_CUR);
++			return iResourceSize;
++		}
+ 		_dib = FreeImage_Allocate(_Width, _Height, _BitPerPixel);
++		if(!_dib) {
++			io->seek_proc(handle, iTotalData, SEEK_CUR);
++			return iResourceSize;
++		}
+ 		BYTE* dst_line_start = FreeImage_GetScanLine(_dib, _Height - 1);//<*** flipped
+ 		BYTE* line_start = new BYTE[_WidthBytes];
+ 		const unsigned dstLineSize = FreeImage_GetPitch(_dib);
+ 		for(unsigned h = 0; h < (unsigned)_Height; ++h, dst_line_start -= dstLineSize) {//<*** flipped
+-			io->read_proc(line_start, _WidthBytes, 1, handle);
++			if(io->read_proc(line_start, _WidthBytes, 1, handle) != 1) {
++				// Truncated resource: never copy the uninitialised buffer into the thumbnail.
++				SAFE_DELETE_ARRAY(line_start);
++				FreeImage_Unload(_dib);
++				_dib = NULL;
++				io->seek_proc(handle, block_end, SEEK_SET);
++				return iResourceSize;
++			}
+ 			iTotalData -= _WidthBytes;
+-			memcpy(dst_line_start, line_start, _Width * _BitPerPixel / 8);
++			memcpy(dst_line_start, line_start, (size_t)rawLineBytes);
+ 		}
+ #if FREEIMAGE_COLORORDER == FREEIMAGE_COLORORDER_BGR
+ 		SwapRedBlue32(_dib);

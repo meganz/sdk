@@ -2,6 +2,7 @@ add_executable(test_unit)
 
 target_sources(test_unit
     PRIVATE
+    ChunkMacFoldTestHelpers.h
     constants.h
     DefaultedDbTable.h
     DefaultedDirAccess.h
@@ -20,11 +21,17 @@ target_sources(test_unit
     canceller_test.cpp
     ChildNodeLookup_test.cpp
     ChunkMacMap_test.cpp
+    ChunkMacMapFoldHang_test.cpp
+    MacModelFuzz_test.cpp
+    TransferCacheMacMarker_test.cpp
+    integrity/MetaMacIntegrity_test.cpp
     Commands_test.cpp
     Crypto_test.cpp
     CurlHttpIoConfig_test.cpp
     cxx20_features_test.cpp
     ExecTimers_test.cpp
+    FeatureToggle_test.cpp
+    FileAttributeFetch_test.cpp
     FileFingerprint_test.cpp
     FileFingerprint_CRC_test.cpp
     File_test.cpp
@@ -43,6 +50,7 @@ target_sources(test_unit
     name_collision_test.cpp
     PayCrypter_test.cpp
     PendingContactRequest_test.cpp
+    PinnedItems_test.cpp
     proxy_test.cpp
     Scoped_timer_test.cpp
     Serialization_test.cpp
@@ -53,6 +61,7 @@ target_sources(test_unit
     TextChat_test.cpp
     TransferQuotaChecker_test.cpp
     Transfer_test.cpp
+    TransferKey_test.cpp
     Transferstats_test.cpp
     User_test.cpp
     user_attributes_test.cpp
@@ -71,6 +80,7 @@ target_sources(test_unit
     Sqlite_test.cpp
     SqliteLexicographicListing_test.cpp
     DateSection_test.cpp
+    DirectChildCountsDb_test.cpp
     SqliteNodesPerf_test.cpp
     SqliteDateSectionsPerf_test.cpp
     async_mutex_tests.cpp
@@ -82,11 +92,15 @@ target_sources(test_unit
     SharedMemoryZone_test.cpp
     sc_streaming_parser_test.cpp
     TestHooks_test.cpp
+    DnsNegativeCache_test.cpp
     WsHandshakeCancel_test.cpp
     WsUpload_test.cpp
     WsUploadFileno_test.cpp
     WsUploadFilenoSeed_test.cpp
+    WsUploadReorder_test.cpp
     WsQuota_test.cpp
+    WsRestorePolicy_test.cpp
+    WsPinnedAdmission_test.cpp
     MediaTs_test.cpp
     MediaTs_db_test.cpp
     NodeComparator_test.cpp
@@ -116,6 +130,9 @@ target_sources_conditional(test_unit
 
 # Load File Service test sources.
 include(file_service/file_service.cmake)
+
+# Load FUSE test sources.
+include(fuse/fuse.cmake)
 
 # Link with SDKlib
 target_link_libraries(test_unit PRIVATE

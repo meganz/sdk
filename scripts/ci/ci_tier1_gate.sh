@@ -11,7 +11,12 @@
 # Usage: ci_tier1_gate.sh <build_dir> [out_dir]
 #   build_dir: CMake build tree containing tests/integration/test_integration and
 #              environment2.txt (copied from a KEEP dir; builds do not produce it).
-#   out_dir:   where to write logs + verdict (default: ./ci_tier1_gate_<timestamp>).
+#   out_dir:   where to write logs + verdict (default: ./ci_tier1_gate_<timestamp>). Every
+#              run_cell cell leaves <label>.log (console) and <label>.rc. Direct-form cells also
+#              leave <label>.<pid_dir>.sdklog (the SDK log, where the WS leak-path oracles live)
+#              and <label>.xml (gtest). The --INSTANCES cell leaves <label>.workers/ (one SDK
+#              log per worker) instead: the parent runner writes no gtest XML and keeps its
+#              aggregated log in the build dir, so neither is archived.
 #
 # Rules enforced (BENCHMARKS.md "Hard rules"):
 #   HR58 — every cell must pass or SKIP under DEFAULT env; a default-env failure is never an
@@ -23,7 +28,10 @@ set -u
 BUILD_DIR="${1:?usage: ci_tier1_gate.sh <build_dir> [out_dir]}"
 OUT_DIR="${2:-./ci_tier1_gate_$(date +%Y%m%d_%H%M%S)}"
 BIN_DIR="$BUILD_DIR/tests/integration"
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" || { echo "GATE: cannot create out dir $OUT_DIR"; exit 250; }
+# Absolute: the script cd's into BIN_DIR before writing. `cd --` + >/dev/null keep a CDPATH echo
+# out of the substitution; a failed cd must not leave OUT_DIR empty (= filesystem root).
+OUT_DIR="$(cd -- "$OUT_DIR" >/dev/null && pwd)" || { echo "GATE: cannot resolve out dir"; exit 250; }
 FAIL=0
 
 cd "$BIN_DIR" || { echo "GATE: no such dir $BIN_DIR"; exit 250; }
@@ -48,9 +56,31 @@ run_cell() { # label timeout_s args...
   echo "GATE: [$label] $*"
   # S15 (Goal-0 cell-7 committed-defect repair): without --kill-after a SIGTERM-ignoring
   # wedge runs unbounded wall-clock even though the verdict is already FAIL.
-  timeout --kill-after=60 "$tmo" ./test_integration --CI "$UA" "$@" > "$OUT_DIR/$label.log" 2>&1
+  # SDK-6515: the leak path's two product-side oracles (the "intentionally leaking the engine"
+  # line and the "curl_global_cleanup() skipped" warning) are written to the SDK log under
+  # $WORKSPACE/pid_<pid>/, never to stdout. Snapshot the pid dirs and archive the run's log(s)
+  # next to the console, plus (direct form only) gtest's XML for per-test durations: the
+  # parallel runner forwards unknown args verbatim to every one-test worker
+  # (tests/gtest_common.cpp getArgsForWorker), so all workers would write the same XML path
+  # while the parent writes none.
+  local -a xmlarg=("--gtest_output=xml:$OUT_DIR/$label.xml")
+  local a; for a in "$@"; do case "$a" in --INSTANCES:*) xmlarg=();; esac; done
+  local before after newdir newdirs
+  before=$(ls -d "$WORKSPACE"/pid_* 2>/dev/null | sort)
+  timeout --kill-after=60 "$tmo" ./test_integration --CI "$UA" ${xmlarg[@]+"${xmlarg[@]}"} "$@" \
+    > "$OUT_DIR/$label.log" 2>&1
   local rc=$?
   echo "rc=$rc" > "$OUT_DIR/$label.rc"
+  after=$(ls -d "$WORKSPACE"/pid_* 2>/dev/null | sort)
+  newdirs=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after"))
+  [ -n "$newdirs" ] || echo "GATE: [$label] WARNING: no new pid dir under $WORKSPACE (pid reuse?) - SDK log not archived"
+  while IFS= read -r newdir; do
+    [ -n "$newdir" ] || continue
+    [ -f "$newdir/test_integration.log" ] && cp "$newdir/test_integration.log" "$OUT_DIR/$label.$(basename "$newdir").sdklog"
+    if ls "$newdir"/test_integration.*.log >/dev/null 2>&1; then # --INSTANCES form: per-worker logs
+      mkdir -p "$OUT_DIR/$label.workers" && cp "$newdir"/test_integration.*.log "$OUT_DIR/$label.workers/"
+    fi
+  done <<< "$newdirs"
   # A skip-ending run must exit 0; CRASHED must never appear (fabricated-verdict guard);
   # GTestLogger must never label a kSkip part "Failure".
   if grep -qE "\] .* CRASHED" "$OUT_DIR/$label.log"; then

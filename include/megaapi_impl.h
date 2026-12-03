@@ -1393,6 +1393,114 @@ private:
     vector<MegaBackupInfoPrivate> mBackups;
 };
 
+class MegaPinnedItemPrivate: public MegaPinnedItem
+{
+public:
+    // `node` is the node the item stands for, owned from here on, and null only when there is no
+    // such node in the tree at all. The handle is taken from it, so that getNodeHandle() and
+    // getMegaNode() always name the same node; with no node there is nothing to take it from, so
+    // the handle the record holds is reported instead, and that is what removes the record.
+    // `accessible` is whether the user can still reach it, which is a separate question: a node
+    // in the rubbish bin is reported but is not accessible.
+    MegaPinnedItemPrivate(const PinnedItem& item, std::unique_ptr<MegaNode> node, bool accessible):
+        mHandle(node ? node->getHandle() : item.handle.as8byte()),
+        mTs(item.ts),
+        mPosition(static_cast<int>(item.position)),
+        mAccessible(accessible),
+        mNode(std::move(node))
+    {}
+
+    // Deep copies the node, so that a copy outlives the item it was taken from, as documented.
+    MegaPinnedItemPrivate(const MegaPinnedItemPrivate& other):
+        MegaPinnedItem(other),
+        mHandle(other.mHandle),
+        mTs(other.mTs),
+        mPosition(other.mPosition),
+        mAccessible(other.mAccessible),
+        mNode(other.mNode ? other.mNode->copy() : nullptr)
+    {}
+
+    MegaPinnedItemPrivate& operator=(const MegaPinnedItemPrivate& other)
+    {
+        if (this != &other)
+        {
+            mHandle = other.mHandle;
+            mTs = other.mTs;
+            mPosition = other.mPosition;
+            mAccessible = other.mAccessible;
+            mNode.reset(other.mNode ? other.mNode->copy() : nullptr);
+        }
+        return *this;
+    }
+
+    MegaPinnedItemPrivate(MegaPinnedItemPrivate&&) noexcept = default;
+    MegaPinnedItemPrivate& operator=(MegaPinnedItemPrivate&&) noexcept = default;
+
+    MegaPinnedItemPrivate* copy() const override
+    {
+        return new MegaPinnedItemPrivate(*this);
+    }
+
+    MegaHandle getNodeHandle() const override
+    {
+        return mHandle;
+    }
+
+    int64_t getTimestamp() const override
+    {
+        return mTs;
+    }
+
+    int getPosition() const override
+    {
+        return mPosition;
+    }
+
+    bool isAccessible() const override
+    {
+        return mAccessible;
+    }
+
+    // A copy, so that the caller owns it: the bindings hand this node to code that outlives the
+    // item it came from, and a borrowed pointer would dangle there.
+    MegaNode* getMegaNode() const override
+    {
+        return mNode ? mNode->copy() : nullptr;
+    }
+
+private:
+    MegaHandle mHandle;
+    int64_t mTs;
+    int mPosition;
+    bool mAccessible;
+    std::unique_ptr<MegaNode> mNode;
+};
+
+class MegaPinnedItemListPrivate: public MegaPinnedItemList
+{
+public:
+    explicit MegaPinnedItemListPrivate(vector<MegaPinnedItemPrivate> items):
+        mItems(std::move(items))
+    {}
+
+    MegaPinnedItemListPrivate* copy() const override
+    {
+        return new MegaPinnedItemListPrivate(*this);
+    }
+
+    const MegaPinnedItem* get(unsigned i) const override
+    {
+        return i < size() ? &mItems[i] : nullptr;
+    }
+
+    unsigned size() const override
+    {
+        return static_cast<unsigned>(mItems.size());
+    }
+
+private:
+    vector<MegaPinnedItemPrivate> mItems;
+};
 
 class MegaSetPrivate : public MegaSet
 {
@@ -2106,6 +2214,29 @@ protected:
     long long versionsSize;
 };
 
+class MegaFolderChildInfoPrivate: public MegaFolderChildInfo
+{
+public:
+    MegaFolderChildInfoPrivate(const DirectChildCounts& counts, bool queryMimeTypeNum, int error);
+
+    MegaFolderChildInfo* copy() const override;
+
+    int getTotalNum() const override;
+
+    int getNumFolders() const override;
+
+    int getNumFiles() const override;
+
+    int getNumByMimeType(int mimeType) const override;
+
+    int getError() const override;
+
+private:
+    DirectChildCounts mCounts;
+    bool mQueryMimeTypeNum = false;
+    int mError = API_OK;
+};
+
 class MegaTimeZoneDetailsPrivate : public MegaTimeZoneDetails
 {
 public:
@@ -2451,6 +2582,9 @@ class MegaRequestPrivate : public MegaRequest
         MegaBackupInfoList* getMegaBackupInfoList() const override;
         void setMegaBackupInfoList(std::unique_ptr<MegaBackupInfoList> bkps);
 
+        MegaPinnedItemList* getMegaPinnedItemList() const override;
+        void setMegaPinnedItemList(std::unique_ptr<MegaPinnedItemList> items);
+
         MegaVpnRegionList* getMegaVpnRegionsDetailed() const override;
         void setMegaVpnRegionsDetailed(MegaVpnRegionList* vpnRegions);
 
@@ -2538,6 +2672,7 @@ class MegaRequestPrivate : public MegaRequest
         unique_ptr<MegaSetElementList> mMegaSetElementList;
         unique_ptr<MegaIntegerList> mMegaIntegerList;
         unique_ptr<MegaBackupInfoList> mMegaBackupInfoList;
+        unique_ptr<MegaPinnedItemList> mMegaPinnedItemList;
         unique_ptr<MegaVpnRegionList> mMegaVpnRegions;
         unique_ptr<MegaVpnCredentials> mMegaVpnCredentials;
         unique_ptr<MegaNetworkConnectivityTestResults> mNetworkConnectivityTestResults;
@@ -4523,6 +4658,8 @@ class MegaApiImpl : public MegaApp
         bool areCredentialsVerified(MegaUser *user);
         void verifyCredentials(MegaUser *user, MegaRequestListener *listener = NULL);
         void resetCredentials(MegaUser* user, MegaRequestListener* listener = NULL);
+        int setFeatureToggleEnabled(int feature, bool enabled);
+        bool isFeatureToggleEnabled(int feature);
         void setLogExtraForModules(bool networking, bool syncs);
         static void setLogLevel(int logLevel);
         static void setMaxPayloadLogSize(size_t maxSize);
@@ -4616,6 +4753,10 @@ class MegaApiImpl : public MegaApp
         void setNodeS4(MegaNode* node, const char* value, MegaRequestListener* listener = NULL);
         bool isS4Enabled();
         MegaHandle getS4Container();
+        void getS4TransferUsage(int fromDate,
+                                int toDate,
+                                bool overallUsage,
+                                MegaRequestListener* listener = NULL);
         void setNodeLabel(MegaNode *node, int label, MegaRequestListener *listener = NULL);
         void setNodeFavourite(MegaNode *node, bool fav, MegaRequestListener *listener = NULL);
         void getFavourites(MegaNode* node, int count, MegaRequestListener* listener = nullptr);
@@ -4887,6 +5028,7 @@ class MegaApiImpl : public MegaApp
 
     private:
         bool nodeInRubbishCheck(handle) const;
+
         error checkCreateFolderPrecons(const char* name,
                                        std::shared_ptr<Node> parent,
                                        MegaRequestPrivate* request);
@@ -4895,6 +5037,75 @@ class MegaApiImpl : public MegaApp
                               const char* comment,
                               const bool transferFeedback,
                               const int transferType);
+
+        // Adapt an app-initiated request to the shared write queue.
+        void queuePinnedItemsRequest(PinnedItemsOp op,
+                                     MegaHandle nodeHandle,
+                                     const MegaHandleList* orderedHandles,
+                                     MegaRequestListener* listener);
+
+        // Public requests and internal migrations share the same read-modify-write queue.
+        struct PinnedItemsWrite
+        {
+            PinnedItemsOp op;
+            std::vector<NodeHandle> handles = {};
+            int tag = 0; // public request tag, or 0 for an internal migration
+            std::function<void(Error)> completion = {}; // empty for an internal migration
+        };
+
+        void queuePinnedItemsWrite(PinnedItemsWrite write);
+        void nextPinnedItemsWrite();
+        void startPinnedItemsWrite(const std::shared_ptr<PinnedItemsWrite>& write);
+        error applyPinnedItemsChange(const PinnedItemsWrite& write, string_map& records) const;
+        void updatePinnedItemsAttribute(const std::shared_ptr<PinnedItemsWrite>& write,
+                                        const string_map& records);
+        void completePinnedItemsWrite(const std::shared_ptr<PinnedItemsWrite>& write, Error e);
+
+        // The live pinned-items request at this tag, or null once it is gone.
+        MegaRequestPrivate* pinnedItemsRequestByTag(int tag) const;
+
+        // What a pinned handle amounts to right now. `node` is null only when the node is gone
+        // from the tree; `accessible` is false when it is there but out of the user's reach.
+        struct ResolvedPinnedNode
+        {
+            std::shared_ptr<Node> node;
+            bool accessible = false;
+        };
+
+        // Resolve a pinned handle against the node tree. Assumes sdkMutex is held.
+        ResolvedPinnedNode resolvePinnedNode(NodeHandle h) const;
+
+        // The list a read answers with, or null when the items are not known. Assumes sdkMutex is
+        // held. Reports each file once, as the write path stores it. Sets `resolveHandles` when a
+        // pinned file has been overwritten and the caller should queue an internal migration.
+        std::unique_ptr<MegaPinnedItemList> buildPinnedItemList(bool& resolveHandles);
+
+        // Answer a listener-based read from what is in memory. False when there is nothing to
+        // answer with yet, leaving the request untouched.
+        bool completePinnedItemsRead(MegaRequestPrivate* request);
+
+        // Ask for the record naming `gone` to name `took` instead.
+        void queuePinnedItemsReplaceHandle(NodeHandle gone, NodeHandle took);
+
+        // Move a pin record over to the node that replaced the one it named, for an overwrite
+        // this client performed.
+        void updatePinnedItemsForReplacedNodes(const vector<NewNode>& nn);
+
+        // Queue the operations instead of running them together. Each operation reads the
+        // attribute, changes it and writes it back, so a later operation must start from what the
+        // earlier one stored. resetPinnedItemsState() drops it when the session ends.
+        struct PinnedItemsWriteQueue
+        {
+            std::shared_ptr<PinnedItemsWrite> active;
+            std::deque<PinnedItemsWrite> waiting;
+            bool draining = false;
+        };
+        PinnedItemsWriteQueue mPinnedItemsWriteQueue;
+
+        // Attribute version for which a handle resolution was last queued.
+        std::string mPinnedItemsResolveVersion;
+
+        void resetPinnedItemsState();
 
     public:
 #ifdef ENABLE_SYNC
@@ -4993,6 +5204,9 @@ class MegaApiImpl : public MegaApp
 		int getNumChildren(MegaNode* parent);
 		int getNumChildFiles(MegaNode* parent);
         int getNumChildFolders(MegaNode* parent);
+        MegaFolderChildInfo* getFolderDirectChildInfo(MegaNode* parent,
+                                                      bool excludeSensitives,
+                                                      bool queryMimeTypeNum);
         MegaNodeList* getChildren(const MegaSearchFilter* filter, int order, CancelToken cancelToken, const MegaSearchPage* searchPage);
         MegaNodeList* listChildNodesLexicographically(
             const handle parenthandle,
@@ -5110,6 +5324,12 @@ public:
                                  MegaRequestListener* listener = nullptr);
 
         void clearRecentActionHistory(MegaTimeStamp until, MegaRequestListener* listener = nullptr);
+
+        void pinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
+        void unpinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
+        void resetPinnedItems(const MegaHandleList* orderedHandles,
+                              MegaRequestListener* listener = NULL);
+        void getPinnedItems(MegaRequestListener* listener);
 
         MegaNodeList* search(const MegaSearchFilter* filter, int order, CancelToken cancelToken, const MegaSearchPage* searchPage);
 
@@ -7490,6 +7710,8 @@ public:
 
     bool getEnableAtStartup() const override;
 
+    bool getIntegrityMode() const override;
+
     const fuse::MountFlags& getFlags() const;
 
     const char* getName() const override;
@@ -7499,6 +7721,8 @@ public:
     bool getReadOnly() const override;
 
     void setEnableAtStartup(bool enable) override;
+
+    void setIntegrityMode(bool enable) override;
 
     void setName(const char* name) override;
 

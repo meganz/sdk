@@ -45,9 +45,18 @@ MountDB::Queries::Queries(Database& mDatabase):
     mSetMountFlagsByName(mDatabase.query()),
     mSetMountStartupStateByName(mDatabase.query())
 {
-    mAddMount = "insert into mounts values ( "
+    mAddMount = "insert into mounts ( "
+                "  enable_at_startup, "
+                "  id, "
+                "  integrity_mode, "
+                "  name, "
+                "  path, "
+                "  persistent, "
+                "  read_only "
+                ") values ( "
                 "  :enable_at_startup, "
                 "  :id, "
+                "  :integrity_mode, "
                 "  :name, "
                 "  :path, "
                 "  :persistent, "
@@ -57,6 +66,7 @@ MountDB::Queries::Queries(Database& mDatabase):
     mGetMountByName = "select * from mounts where name = :name";
 
     mGetMountFlagsByName = "select enable_at_startup "
+                           "     , integrity_mode "
                            "     , name "
                            "     , persistent "
                            "     , read_only "
@@ -85,6 +95,7 @@ MountDB::Queries::Queries(Database& mDatabase):
 
     mSetMountFlagsByName = "update mounts "
                            "   set enable_at_startup = :enable_at_startup "
+                           "     , integrity_mode = :integrity_mode "
                            "     , name = :name "
                            "     , persistent = :persistent "
                            "     , read_only = :read_only "

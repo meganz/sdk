@@ -452,9 +452,63 @@ extern m_time_t m_mktime_UTC(const struct tm *src);
  */
 extern time_t stringToTimestamp(string stime, date_time_format_t format);
 
+/**
+ * @brief Returns true if y is a leap year in the Gregorian calendar
+ */
+bool isLeapYear(int y);
+
+/**
+ * @brief Returns the number of days in month mo (1-12) of year y, or 0 if mo is out of range
+ */
+int daysInMonth(int y, int mo);
+
+/**
+ * @brief Checks that a date in YYYYMMDD form is a real calendar date
+ *
+ * Only the format is checked (year 1970-9999, month 1-12, day valid for that month,
+ * leap years included), not whether the date is in the past or future.
+ *
+ * @param date Date as an integer, e.g. 20261019
+ * @return true if the date is valid, e.g. 20240229; false for 20230229, 20261399 or 123
+ */
+bool isValidYyyymmdd(int date);
+
 std::string rfc1123_datetime(time_t time);
+
+/**
+ * @brief Percent encodes a value for use in a URL, byte by byte.
+ *
+ * Every byte outside the ASCII letters, the ASCII digits and the characters - _ . ~ / :
+ * is percent encoded, so a multibyte UTF-8 sequence becomes one escape per byte. The set
+ * is pure ASCII, so it does not change with the locale or with the sign of char.
+ *
+ * The characters / and : are kept as they are. This escapes a whole URL and not a single
+ * path segment.
+ */
 std::string webdavurlescape(const std::string& value);
+
+/**
+ * @brief Escapes one byte of a node name for the WebDAV PROPFIND response and for the HTTP
+ * directory listing.
+ *
+ * The result must be valid both in XML without a DTD and in HTML. Only the five XML
+ * predefined entities, which are \&amp; \&lt; \&gt; \&quot; and \&apos;, and numeric
+ * character references may ever be emitted. Do not add a named reference like \&percnt;
+ * or the invalid \&add;. XML does not predefine them, so a client drops the whole PROPFIND
+ * response and not only the name that carries them.
+ *
+ * XML cannot hold a C0 control other than tab, LF and CR in any form. Such a byte is
+ * replaced by U+FFFD instead of being escaped. This is the only case where the escaped name
+ * no longer means the original byte. The href from webdavurlescape() still keeps it.
+ *
+ * A byte that needs no escaping is returned as it is. This includes every byte of a
+ * multibyte UTF-8 sequence, so the output does not depend on the sign of char.
+ */
 std::string escapewebdavchar(const char c);
+
+/**
+ * @brief Applies escapewebdavchar() to every byte of a node name.
+ */
 std::string webdavnameescape(const std::string& value);
 
 /**
@@ -601,7 +655,65 @@ class chunkmac_map
 
     m_off_t progresscontiguous{0};
 
+    // Where updateMacsmacProgress last reported a blocked fold, so that each blocked state is
+    // logged once rather than on every merge. -1: none.
+    m_off_t mFoldBlockedAt = -1;
+
+    // Which upload merge entry point runs the shared merge loop.
+    enum class UploadMerge
+    {
+        Http, // finishedUploadChunks: no entry at or below the condensed key (debug-checked)
+        Ws, // finishedWsUploadChunks: entries at or below the condensed key are ignored
+        Testing, // finishedUploadChunksForTesting: no check, no filter, no log
+    };
+
+    // Marks each entry of `macs` finished and stores it in this map, as the given entry point
+    // does. Returns the number of ignored entries (UploadMerge::Ws only).
+    size_t mergeFinishedUploadChunks(chunkmac_map& macs, UploadMerge mode);
+
 public:
+    // Chunk-MAC coverage of [0, fileSize): the condensed prefix plus one finished entry per
+    // remaining chunk. macsmac() folds whatever entries exist, so a node key must only be built
+    // from full coverage (SDK-6795).
+    struct Coverage
+    {
+        size_t chunks = 0; // chunks in [0, fileSize)
+        size_t missing = 0; // chunks without a finished MAC
+        m_off_t firstMissing = -1; // start of the first such chunk, -1 if none
+        // Missing chunks grouped into runs: (index of the first chunk, number of chunks).
+        std::vector<std::pair<size_t, size_t>> missingRuns;
+    };
+
+    // "start+len,start+len,..." for event payloads; at most maxRuns runs, then ",...(+N)".
+    static std::string formatChunkRuns(const std::vector<std::pair<size_t, size_t>>& runs,
+                                       size_t maxRuns = 8);
+
+    // The chunks that macsmac_gaps(g1, g2, g3, g4) leaves out, as runs of chunk indexes
+    // (the gap bounds count map entries, so they are not chunk indexes themselves).
+    std::vector<std::pair<size_t, size_t>> gapChunkRuns(size_t g1, size_t g2, size_t g3, size_t g4);
+
+    // Which entries count. An upload needs the storage server's confirmation of each chunk
+    // (finished). A background media upload only has the MACs computed when the app encrypted its
+    // portions: encryption works on whole chunks, which are never marked finished there.
+    enum class MacsNeeded
+    {
+        Confirmed,
+        Computed,
+    };
+
+    Coverage coverage(m_off_t fileSize, MacsNeeded needed = MacsNeeded::Confirmed) const;
+
+    bool coversWholeFile(m_off_t fileSize) const
+    {
+        return !coverage(fileSize).missing;
+    }
+
+    // True once a prefix of the chunk MACs is folded into the condensed entry.
+    bool hasCondensedPrefix() const
+    {
+        return macsmacSoFarPos >= 0;
+    }
+
     int64_t macsmac(SymmCipher *cipher);
     int64_t macsmac_gaps(SymmCipher *cipher, size_t g1, size_t g2, size_t g3, size_t g4);
     void serialize(string& d) const;
@@ -611,12 +723,25 @@ public:
     m_off_t expandUnprocessedPiece(m_off_t pos, m_off_t npos, m_off_t fileSize, m_off_t maxReqSize);
     m_off_t hasUnfinishedGap(m_off_t fileSize);
     void finishedUploadChunks(chunkmac_map& macs);
+    // WS upload merge. A WS upload can re-send chunks whose MACs this map already folded into the
+    // condensed prefix (resume, gap re-queue, restart from byte 0). Entries with a key at or below
+    // the condensed key are ignored: a re-sent chunk has the same transfer key, CTR IV, offset and
+    // bytes (the unchanged-file checks at restore and completion guarantee the bytes), so its MAC
+    // is the one already folded, and merging it would break the fold. Returns the number of
+    // ignored entries.
+    size_t finishedWsUploadChunks(chunkmac_map& macs);
     bool finishedAt(m_off_t pos);
     m_off_t updateContiguousProgress(m_off_t fileSize);
     void updateMacsmacProgress(SymmCipher *cipher);
     void copyEntriesTo(chunkmac_map& other);
     m_off_t copyEntriesToUntilRaidlineBeforePos(m_off_t maxPos, chunkmac_map& other);
     void copyEntryTo(m_off_t pos, chunkmac_map& other);
+    // SDK-6795 integrity tests only: removes the MAC of the chunk starting at pos, as an incomplete
+    // merge would. False for a position inside the condensed prefix or without a MAC.
+    bool dropChunkMacForTesting(m_off_t pos);
+    // SDK-6820 tests only: merges `macs` as finished entries like finishedUploadChunks, without
+    // its debug checks, so a test can build the stale below-fold states the fold loop repairs.
+    void finishedUploadChunksForTesting(chunkmac_map& macs);
     void debugLogOuputMacs();
 
     void ctr_encrypt(m_off_t chunkid, SymmCipher *cipher, byte *chunkstart, unsigned chunksize, m_off_t startpos, int64_t ctriv, bool finishesChunk);
@@ -632,6 +757,7 @@ public:
     {
         mMacMap.clear();
         macsmacSoFarPos = -1;
+        mFoldBlockedAt = -1;
         setProgressContiguous(0);
     }
 };

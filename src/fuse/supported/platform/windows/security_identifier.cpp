@@ -120,7 +120,10 @@ void SecurityIdentifier::swap(SecurityIdentifier& other)
 
 SecurityIdentifier SecurityIdentifier::user()
 {
-    auto identifier = platform::get(TokenOwner);
+    // TokenUser rather than TokenOwner: an elevated administrator's default
+    // owner is BUILTIN\Administrators, which the user's unelevated processes
+    // only hold as a deny-only SID.
+    auto identifier = platform::get(TokenUser);
 
     if (!identifier)
         throw FUSEErrorF("Couldn't retrieve user security identifier: %u", GetLastError());
@@ -149,8 +152,8 @@ std::string toString(const SecurityIdentifier& identifier)
 
 LocalPtr<void> get(TOKEN_INFORMATION_CLASS type)
 {
-    // Sanity.
-    assert(type == TokenOwner || type == TokenPrimaryGroup);
+    // Sanity: TOKEN_USER and TOKEN_PRIMARY_GROUP both begin with a PSID.
+    assert(type == TokenUser || type == TokenPrimaryGroup);
 
     // Get our hands on this process's handle.
     auto handle = GetCurrentProcess();

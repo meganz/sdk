@@ -1,0 +1,15 @@
+diff --git a/src/lib/OpenEXRCore/internal_dwa_simd.h b/src/lib/OpenEXRCore/internal_dwa_simd.h
+--- a/src/lib/OpenEXRCore/internal_dwa_simd.h
++++ b/src/lib/OpenEXRCore/internal_dwa_simd.h
+@@ -35,7 +35,10 @@
+ #    define IMF_HAVE_NEON_AARCH64 1
+ #endif
+
+-#if defined(_M_ARM64) || defined(_M_ARM64EC)
++// The MSVC v142 toolset (VS 2019, _MSC_VER 19.2x) ships an arm64_neon.h without the
++// float16x8_t vector type used by the NEON f16->f32 conversion below. Only enable the
++// NEON paths on MSVC toolsets that provide it (v143 and newer).
++#if (defined(_M_ARM64) || defined(_M_ARM64EC)) && (!defined(_MSC_VER) || _MSC_VER >= 1930)
+ #    define IMF_HAVE_NEON_WINDOWS_ARM64 1
+ #endif
+

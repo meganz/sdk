@@ -91,8 +91,10 @@ void FileAttributeFetchChannel::dispatch()
 }
 
 // communicate received file attributes to the application
-void FileAttributeFetchChannel::parse(int /*fac*/, bool final)
+bool FileAttributeFetchChannel::parse(int /*fac*/, bool final)
 {
+    constexpr uint32_t maxAttributeLength = 16 * 1048576;
+
 #pragma pack(push,1)
     // structure of data on the wire
     // do not read fields directly
@@ -112,15 +114,28 @@ void FileAttributeFetchChannel::parse(int /*fac*/, bool final)
     // attributes are CBC-encrypted with the file's key
     for (;;)
     {
-        if (ptr == endptr) break;
+        if (ptr == endptr)
+            break;
 
-        if (ptr + sizeof(FaHeader) > endptr || ptr + sizeof(FaHeader) + (falen = ((FaHeader*)ptr)->len) > endptr)
+        // Compare lengths, not pointers. On 32-bit builds a big "len" from the server makes
+        // "ptr + sizeof(FaHeader) + len" wrap around.
+        const auto available = static_cast<size_t>(endptr - ptr);
+        if (available >= sizeof(FaHeader))
         {
-            if (final || falen > 16*1048576)
+            falen = ((FaHeader*)ptr)->len;
+
+            // Check before waiting for more data: otherwise a slow server could keep the
+            // request alive and the buffer growing for as long as it likes.
+            if (falen > maxAttributeLength)
             {
-                break;
+                LOG_err << "File attribute length over the limit: " << falen;
+                return false;
             }
-            else
+        }
+
+        if (available < sizeof(FaHeader) || falen > available - sizeof(FaHeader))
+        {
+            if (!final)
             {
                 req.purge(static_cast<size_t>(ptr - req.data()));
             }
@@ -159,6 +174,8 @@ void FileAttributeFetchChannel::parse(int /*fac*/, bool final)
 
         ptr += falen;
     }
+
+    return true;
 }
 
 // notify the application of the request failure and remove records no longer needed

@@ -10,3 +10,8 @@ else()
 	set(VCPKG_LIBRARY_LINKAGE static)
 endif()
 
+
+if(PORT STREQUAL "curl")
+    # curl >= 8.20 disables NTLM by default, keep proxy authentication parity with 8.14.1.
+    list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS -DCURL_ENABLE_NTLM=ON)
+endif()

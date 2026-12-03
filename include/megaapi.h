@@ -109,6 +109,8 @@ class MegaTransferList;
 class MegaFolderInfo;
 class MegaTimeZoneDetails;
 class MegaPushNotificationSettings;
+class MegaPinnedItem;
+class MegaPinnedItemList;
 class MegaBackgroundMediaUpload;
 class MegaCancelToken;
 class MegaUploadOptions;
@@ -1917,6 +1919,153 @@ public:
     virtual ~MegaBackupInfoList() = default;
 };
 
+/**
+ * @brief Represents a node that the user pinned
+ *
+ * Pinned items are stored per account and shared by all its sessions, so that an app can show the
+ * same handful of nodes on its home screen wherever the user signs in. Use MegaApi::pinNode,
+ * MegaApi::unpinNode, MegaApi::resetPinnedItems and MegaApi::getPinnedItems to manage them.
+ *
+ * Objects of this class aren't live, they are snapshots taken when the object was created.
+ */
+class MegaPinnedItem
+{
+public:
+    virtual ~MegaPinnedItem();
+
+    /**
+     * @brief Creates a copy of this MegaPinnedItem object
+     *
+     * The resulting object is fully independent of the source MegaPinnedItem, so it will be valid
+     * after the original object is deleted.
+     *
+     * You are the owner of the returned object
+     *
+     * @return Copy of the MegaPinnedItem object
+     */
+    virtual MegaPinnedItem* copy() const;
+
+    /**
+     * @brief Returns the handle of the pinned node
+     *
+     * This is the handle of the node MegaPinnedItem::getMegaNode returns, so the two always name
+     * the same node. When an overwrite has turned the pinned node into a previous file version,
+     * that is the current version of the file rather than the node the item was pinned with.
+     *
+     * When no such node is left in the account, and MegaPinnedItem::getMegaNode is therefore
+     * null, this is the handle the record holds. Pass it to MegaApi::unpinNode to remove a record
+     * whose node is gone.
+     */
+    virtual MegaHandle getNodeHandle() const;
+
+    /**
+     * @brief Returns when the node was pinned, in seconds since the epoch
+     *
+     * Zero when the stored record carried no readable timestamp.
+     */
+    virtual int64_t getTimestamp() const;
+
+    /**
+     * @brief Returns the position of this item in the order chosen by the user, counting from 0
+     *
+     * This is also the position of the item in the MegaPinnedItemList it came from.
+     */
+    virtual int getPosition() const;
+
+    /**
+     * @brief Returns whether the pinned node can still be reached
+     *
+     * Pinned items are not tied to the lifetime of their nodes, so a record outlives the removal
+     * of its node and the revocation of the incoming share it lived in. This returns false in
+     * those cases, as well as when the node is in the rubbish bin or the share holding it no
+     * longer gives read access, so that the app can show the item as unavailable. Removing it is
+     * left to the user. Read-only shares remain accessible.
+     *
+     * False does not mean MegaPinnedItem::getMegaNode is null: a node that is out of reach but
+     * still in the account, such as one in the rubbish bin, is still reported there.
+     *
+     * This is evaluated when MegaApi::getPinnedItems is called, so an item can become accessible
+     * again, for instance when the node is restored from the rubbish bin or the share is
+     * reinstated.
+     */
+    virtual bool isAccessible() const;
+
+    /**
+     * @brief Returns the pinned node, so that the app does not have to look it up
+     *
+     * Null only when there is no such node left in the account: it was deleted for good, or the
+     * incoming share holding it was revoked and its nodes purged. A node that merely cannot be
+     * reached is still returned, with MegaPinnedItem::isAccessible false, so that the app can
+     * label an unavailable item.
+     *
+     * If an overwrite turns the pinned node into a previous file version, this follows the version
+     * chain and returns the current version, which is the node MegaPinnedItem::getNodeHandle
+     * names as well. Either handle identifies the pinned file while the version chain remains in
+     * the account. The SDK also tries to store the current handle, so that the record can survive
+     * the removal of the version it was made with; that attempt is made in the background and can
+     * fail. Should two records end up naming one file, they are reported as one item and merged
+     * into one record by the next write.
+     *
+     * It is a snapshot taken when the list was built and does not follow later changes to the
+     * node.
+     *
+     * You take the ownership of the returned value
+     *
+     * @return The pinned node, or null if no such node is left in the account
+     */
+    virtual MegaNode* getMegaNode() const;
+
+protected:
+    MegaPinnedItem();
+};
+
+/**
+ * @brief List of MegaPinnedItem objects
+ *
+ * A MegaPinnedItemList has the ownership of the MegaPinnedItem objects that it contains, so they
+ * will be valid only until the MegaPinnedItemList is deleted. If you want to retain a
+ * MegaPinnedItem returned by a MegaPinnedItemList, use MegaPinnedItem::copy.
+ *
+ * Items are ordered by the position the user chose for them.
+ *
+ * Objects of this class are immutable.
+ */
+class MegaPinnedItemList
+{
+public:
+    virtual ~MegaPinnedItemList();
+
+    /**
+     * @brief Returns the MegaPinnedItem at the position i in the MegaPinnedItemList
+     *
+     * The MegaPinnedItemList retains the ownership of any returned MegaPinnedItem. It will be
+     * valid only until the MegaPinnedItemList is deleted. If you want to retain a MegaPinnedItem
+     * returned by this function, use MegaPinnedItem::copy.
+     *
+     * If the index is >= the size of the list, this function returns null.
+     *
+     * @param i Position of the instance that we want to get from the list
+     * @return Instance at position i in the list
+     */
+    virtual const MegaPinnedItem* get(unsigned int i) const;
+
+    /**
+     * @brief Returns the number of MegaPinnedItem instances in the list
+     */
+    virtual unsigned int size() const;
+
+    /**
+     * @brief Creates a copy of this MegaPinnedItemList object
+     *
+     * You are the owner of the returned object
+     *
+     * @return Copy of the MegaPinnedItemList object
+     */
+    virtual MegaPinnedItemList* copy() const;
+
+protected:
+    MegaPinnedItemList();
+};
 
 /**
  * @brief Represents a Set in MEGA
@@ -2386,6 +2535,7 @@ class MegaUser
          */
         virtual int64_t getTimestamp();
 
+        // clang-format off
         enum : uint64_t
         {
             CHANGE_TYPE_AUTHRING                    = 0x01,
@@ -2419,9 +2569,12 @@ class MegaUser
             CHANGE_TYPE_COOKIE_SETTINGS             = 0x10000000,
             CHANGE_TYPE_NO_CALLKIT                  = 0x20000000,
             CHANGE_APPS_PREFS                       = 0x40000000,
-            CHANGE_CC_PREFS = 0x80000000,
-            CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP = 0x100000000ULL,
+            CHANGE_CC_PREFS                         = 0x80000000,
+            CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP      = 0x100000000ULL,
+            CHANGE_TYPE_PINNED_ITEMS                = 0x200000000ULL,
         };
+
+        // clang-format on
 
         /**
          * @brief Returns true if this user has an specific change
@@ -2532,6 +2685,9 @@ class MegaUser
          * - MegaUser::CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP = 0x100000000
          * Check if the timestamp for clearing recent actions history has changed
          *
+         * - MegaUser::CHANGE_TYPE_PINNED_ITEMS = 0x200000000
+         * Check if the pinned-items attribute has changed or its cached value was invalidated
+         *
          * @return true if this user has an specific change
          */
         virtual bool hasChanged(uint64_t changeType);
@@ -2633,7 +2789,9 @@ class MegaUser
          * - MegaUser::CHANGE_CC_PREFS       = 0x80000000
          * Check if content consumption prefs have changed
          *
-         * Check if backup names have changed         */
+         * - MegaUser::CHANGE_TYPE_PINNED_ITEMS = 0x200000000
+         * Check if the pinned-items attribute has changed or its cached value was invalidated
+         */
         virtual uint64_t getChanges();
 
         /**
@@ -5658,7 +5816,8 @@ class MegaRequest
             TYPE_FILE_SERVICE_RECLAIM = 212,
             TYPE_QUERY_PRO_TRANSFER_QUOTA_STATE_LITE = 213,
             TYPE_ESTIMATE_FREE_TRANSFER_QUOTA_STATE = 214,
-            TOTAL_OF_REQUEST_TYPES = 215,
+            TYPE_GET_S4_TRANSFER_USAGE = 215,
+            TOTAL_OF_REQUEST_TYPES = 216,
         };
 
         virtual ~MegaRequest();
@@ -6090,6 +6249,8 @@ class MegaRequest
          * considered
          * - MegaApi::estimateFreeTransferQuotaState - Returns the transfer quota state, as one
          * of the MegaApi::TRANSFER_QUOTA_STATE_* values
+         * - MegaApi::getS4TransferUsage - Returns the S4 transfer bytes used since the start of
+         * the active quota period, or -1 if overallUsage is false
          *
          * @return Number related to this request
          */
@@ -6133,6 +6294,7 @@ class MegaRequest
          * displayed
          * - MegaApi::getRecentActionsAsync - Returns true if exclude sensitives
          * - MegaApi::getRecentActionById - Returns true if exclude sensitives
+         * - MegaApi::getS4TransferUsage - Returns true if the overall usage was requested
          *
          * @return Flag related to the request
          */
@@ -6145,11 +6307,14 @@ class MegaRequest
         virtual long long getTransferredBytes() const;
 
         /**
-         * @brief Returns the number of bytes that the SDK will have to transfer to finish the request
+         * @brief Returns the number of bytes that the SDK will have to transfer to finish the
+         * request
          *
          * In addition, this value is also valid for these requests:
          * - MegaApi::setScheduledCopy - Returns the backup type
          * - MegaApi::updateBackup - Returns the backup type
+         * - MegaApi::getS4TransferUsage - Returns the maximum S4 transfer allowance in bytes,
+         * or -1 if the server didn't return it
          *
          * @return Number of bytes that the SDK will have to transfer to finish the request
          */
@@ -6426,6 +6591,11 @@ class MegaRequest
          * - MegaApi::importPasswordsFromFile - A map with problematic content as key and error code
          * as value
          *
+         * This value is valid for these requests in onRequestFinish when the
+         * error code is MegaError::API_OK:
+         * - MegaApi::getS4TransferUsage - A map with the date (YYYYMMDD) as key and the S4
+         * transfer bytes used that day as value
+         *
          * @return Map with string as key and integer as value
          */
         virtual MegaStringIntegerMap* getMegaStringIntegerMap() const;
@@ -6518,6 +6688,20 @@ class MegaRequest
          * @return list of all backups
          */
         virtual MegaBackupInfoList* getMegaBackupInfoList() const;
+
+        /**
+         * @brief Returns the pinned items, in the order chosen by the user
+         *
+         * The SDK retains the ownership of the returned value. It will be valid until the
+         * MegaRequest object is deleted, so use MegaPinnedItemList::copy to keep it past the
+         * MegaRequestListener::onRequestFinish that reported it.
+         *
+         * This value is valid for these requests:
+         * - MegaApi::getPinnedItems
+         *
+         * @return List of pinned items
+         */
+        virtual MegaPinnedItemList* getMegaPinnedItemList() const;
 
 #ifdef ENABLE_SYNC
         /**
@@ -7676,6 +7860,66 @@ public:
      * @return Total size of file versions inside the folder
      */
     virtual long long getVersionsSize() const;
+};
+
+/**
+ * @brief Counts of the direct children of a folder
+ *
+ * Objects of this class are returned by MegaApi::getFolderDirectChildInfo.
+ */
+class MegaFolderChildInfo
+{
+public:
+    virtual ~MegaFolderChildInfo();
+
+    /**
+     * @brief Creates a copy of this MegaFolderChildInfo object
+     *
+     * The caller takes ownership of the returned object.
+     *
+     * @return Copy of the MegaFolderChildInfo object
+     */
+    virtual MegaFolderChildInfo* copy() const;
+
+    /**
+     * @brief Number of direct child files and folders
+     */
+    virtual int getTotalNum() const;
+
+    /**
+     * @brief Number of direct child files
+     */
+    virtual int getNumFiles() const;
+
+    /**
+     * @brief Number of direct child folders
+     */
+    virtual int getNumFolders() const;
+
+    /**
+     * @brief Number of direct child files of the given category
+     *
+     * @param mimeType One of MegaApi::FILE_TYPE_*, except FILE_TYPE_DEFAULT
+     * @return The count, or -1 if mimetype counts weren't requested, or mimeType is
+     * FILE_TYPE_DEFAULT or out of range. Use getNumFiles() for the total number of files.
+     */
+    virtual int getNumByMimeType(int mimeType) const;
+
+    /**
+     * @brief Result of the query that produced this object
+     *
+     * Possible values:
+     *  - MegaError::API_OK: counts are valid
+     *  - MegaError::API_EARGS: parent is NULL or not a folder
+     *  - MegaError::API_ENOENT: parent node not found
+     *  - MegaError::API_EREAD: local database query failed
+     *
+     * When not API_OK, getTotalNum, getNumFiles and getNumFolders return 0, and
+     * getNumByMimeType returns 0 if mimetype counts were requested, otherwise -1.
+     *
+     * @return Error code of the query
+     */
+    virtual int getError() const;
 };
 
 /**
@@ -12143,6 +12387,7 @@ class MegaApi
                 52, // private - encrypted - byte array - non-versioned
             USER_ATTR_LAST_PURGE_ACKNOWLEDGED =
                 53, // private - non-encrypted - char array - non-versioned
+            USER_ATTR_PINNED_ITEMS = 54, // private - encrypted - byte array (TLV) - versioned
         };
 
         enum {
@@ -12348,6 +12593,35 @@ class MegaApi
             TRANSFER_STATS_UPLOAD = 1,
             TRANSFER_STATS_BOTH = 2,
             TRANSFER_STATS_MAX = TRANSFER_STATS_BOTH,
+        };
+
+        /**
+         * @brief SDK features that can be turned on or off with
+         * MegaApi::setFeatureToggleEnabled.
+         */
+        enum
+        {
+            /**
+             * Delivery of user alerts (MegaUserAlert), including the historic alert catch-up
+             * request sent after login. Enabled by default.
+             *
+             * It may be changed at any time and is NOT reset by logout. While it is off, no
+             * MegaGlobalListener::onUserAlertsUpdate is fired, and the alerts held in memory and
+             * cached on this device are discarded; the removal from the local cache is persisted
+             * with the next local state commit. The discard happens asynchronously: if the
+             * feature is re-enabled before it takes effect, nothing is discarded and a pending
+             * catch-up still runs.
+             *
+             * The historic alert catch-up only runs if this feature is enabled when
+             * MegaApi::fetchNodes completes. Enabling it after that point, including after it was
+             * disabled mid-session, never runs the catch-up: only alerts generated afterwards are
+             * delivered, although a change still being processed when it is re-enabled (e.g. a
+             * node removed from a shared folder) may produce one. To receive the alert history,
+             * enable it before calling MegaApi::fetchNodes. A resumed session restores its history
+             * from the local cache instead, unless it was discarded while this feature was
+             * disabled.
+             */
+            FEATURE_USER_ALERT = 0,
         };
 
         /**
@@ -14197,16 +14471,17 @@ class MegaApi
         void setPSA(int id, MegaRequestListener *listener = NULL);
 
         /**
-        * @brief Command to acknowledge user alerts.
-        *
-        * Other clients will be notified that alerts to this point have been seen.
-        *
-        * The associated request type with this request is MegaRequest::TYPE_USERALERT_ACKNOWLEDGE.
-        *
-        * @param listener MegaRequestListener to track this request
-        *
-        * @see MegaApi::getUserAlerts
-        */
+         * @brief Command to acknowledge user alerts.
+         *
+         * Other clients will be notified that alerts to this point have been seen.
+         * While MegaApi::FEATURE_USER_ALERT is disabled this does nothing and finishes with API_OK.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_USERALERT_ACKNOWLEDGE.
+         *
+         * @param listener MegaRequestListener to track this request
+         *
+         * @see MegaApi::getUserAlerts
+         */
         void acknowledgeUserAlerts(MegaRequestListener *listener = NULL);
 
         /**
@@ -14425,6 +14700,44 @@ class MegaApi
          * @param listener MegaRequestListener to track this request
          */
         void resetCredentials(MegaUser *user, MegaRequestListener *listener = NULL);
+
+        /**
+         * @brief Enable or disable an SDK feature
+         *
+         * Feature toggles are per MegaApi instance and are not persisted between runs of the
+         * app, so this must be called again on every start.
+         *
+         * Features may be changed at any time. The setting is not reset by MegaApi::logout,
+         * so it stays in effect for every session.
+         *
+         * @param feature Feature to change. Valid values are:
+         * - MegaApi::FEATURE_USER_ALERT
+         *
+         * @param enabled True to enable the feature, false to disable it
+         *
+         * @return
+         * - MegaError::API_OK if the feature was changed
+         * - MegaError::API_EARGS if \c feature is not a valid feature
+         */
+        int setFeatureToggleEnabled(int feature, bool enabled);
+
+        /**
+         * @brief Check whether an SDK feature is enabled
+         *
+         * This reports the value configured with MegaApi::setFeatureToggleEnabled, which is
+         * not necessarily the behaviour in effect: a feature may additionally be unavailable
+         * for the current session. MegaApi::FEATURE_USER_ALERT, for instance, reports as
+         * enabled while logged into a folder link, but user alerts are never generated there.
+         *
+         * This may be called at any time.
+         *
+         * @param feature Feature to query. Valid values are:
+         * - MegaApi::FEATURE_USER_ALERT
+         *
+         * @return True if the feature is enabled. False if it is disabled, or if \c feature
+         * is not a valid feature.
+         */
+        bool isFeatureToggleEnabled(int feature);
 
         /**
          * @brief Set the active log level
@@ -16212,6 +16525,41 @@ class MegaApi
          * @return The node's handle, or INVALID_HANDLE if not set.
          */
         MegaHandle getS4Container();
+
+        /**
+         * @brief Get the per-day S4 transfer usage of the account
+         *
+         * Dates are integers in YYYYMMDD format (UTC). Pass 0 for today.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_GET_S4_TRANSFER_USAGE
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getFlag - Returns overallUsage
+         *
+         * Valid data in the MegaRequest object received in onRequestFinish when the error code
+         * is MegaError::API_OK:
+         * - MegaRequest::getMegaStringIntegerMap - Returns a map of date (YYYYMMDD) to bytes used
+         * that day. Days with no usage are 0; dates before account creation or after today are
+         * omitted.
+         * - MegaRequest::getNumber - Returns the bytes used since the start of the active quota
+         * period, or -1 if overallUsage is false
+         * - MegaRequest::getTotalBytes - Returns the maximum S4 transfer allowance in bytes, or
+         * -1 if the server didn't return it
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EACCESS - Not logged in, S4 is not enabled, or there is no active
+         * transfer quota
+         * - MegaError::API_EARGS - Invalid dates, fromDate is after toDate, or fromDate is in the
+         * future
+         *
+         * @param fromDate Start of the range (YYYYMMDD), or 0 for today
+         * @param toDate End of the range (YYYYMMDD), or 0 for today
+         * @param overallUsage True to also get the usage of the active quota period
+         * @param listener MegaRequestListener to track this request
+         */
+        void getS4TransferUsage(int fromDate,
+                                int toDate,
+                                bool overallUsage,
+                                MegaRequestListener* listener = NULL);
 
         /**
          * @brief Set node label as a node attribute.
@@ -20106,6 +20454,8 @@ class MegaApi
          *
          * This function doesn't search recursively, only returns the direct child nodes.
          *
+         * For more detailed counts, use MegaApi::getFolderDirectChildInfo.
+         *
          * @param parent Parent node
          * @return Number of child nodes
          */
@@ -20118,6 +20468,8 @@ class MegaApi
          * this function returns 0
          *
          * This function doesn't search recursively, only returns the direct child files.
+         *
+         * For more detailed counts, use MegaApi::getFolderDirectChildInfo.
          *
          * @param parent Parent node
          * @return Number of child files
@@ -20132,10 +20484,33 @@ class MegaApi
          *
          * This function doesn't search recursively, only returns the direct child folders.
          *
+         * For more detailed counts, use MegaApi::getFolderDirectChildInfo.
+         *
          * @param parent Parent node
          * @return Number of child folders
          */
         int getNumChildFolders(MegaNode* parent);
+
+        /**
+         * @brief Get the number of direct child files and folders of a folder
+         *
+         * Counts are read from the local node database; this function doesn't search recursively.
+         * Check MegaFolderChildInfo::getError before using the counts.
+         *
+         * This call is synchronous and blocks other MegaApi calls while it runs.
+         *
+         * The caller takes ownership of the returned value.
+         *
+         * @param parent Parent folder
+         * @param excludeSensitives True to skip sensitive children; if the parent inherits
+         * sensitivity, all counts are 0
+         * @param queryMimeTypeNum True to also count files per mimetype, see
+         * MegaFolderChildInfo::getNumByMimeType
+         * @return Child counts of the folder. Never NULL.
+         */
+        MegaFolderChildInfo* getFolderDirectChildInfo(MegaNode* parent,
+                                                      bool excludeSensitives,
+                                                      bool queryMimeTypeNum);
 
         /**
          * @brief Get all children of a MegaNode
@@ -20620,18 +20995,19 @@ class MegaApi
         MegaUser* getContact(const char *user);
 
         /**
-        * @brief Get all MegaUserAlerts for the logged in user
-        *
-        * You take the ownership of the returned value
-        *
-        * @return List of MegaUserAlert objects
-        */
+         * @brief Get all MegaUserAlerts for the logged in user
+         *
+         * You take the ownership of the returned value
+         *
+         * @return List of MegaUserAlert objects, empty while MegaApi::FEATURE_USER_ALERT is
+         * disabled
+         */
         MegaUserAlertList* getUserAlerts();
 
         /**
          * @brief Get the number of unread user alerts for the logged in user
          *
-         * @return Number of unread user alerts
+         * @return Number of unread user alerts, 0 while MegaApi::FEATURE_USER_ALERT is disabled
          */
         int getNumUnreadUserAlerts();
 
@@ -21874,6 +22250,153 @@ class MegaApi
         void clearRecentActionHistory(MegaTimeStamp until, MegaRequestListener* listener = nullptr);
 
         /**
+         * @brief Pin a node
+         *
+         * Pinned items are stored in the MegaApi::USER_ATTR_PINNED_ITEMS user attribute, so they
+         * are shared by every session of the account. Changes are reported to the originating and
+         * other sessions through MegaListener::onUsersUpdate or MegaGlobalListener::onUsersUpdate
+         * with MegaUser::CHANGE_TYPE_PINNED_ITEMS.
+         *
+         * A new item is appended after the ones already pinned. Pinning a node that is already
+         * pinned succeeds without writing anything and leaves the existing order untouched.
+         *
+         * While version history links an old and current file handle, either identifies the same
+         * pinned file, so pinning it again is still a no-op.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_SET_ATTR_USER.
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getParamType - Returns MegaApi::USER_ATTR_PINNED_ITEMS
+         * - MegaRequest::getNodeHandle - Returns the handle of the node to pin
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EARGS - @p nodeHandle is not a valid node handle
+         * - MegaError::API_ENOENT - The handle is not already pinned and the node does not exist
+         * - MegaError::API_ETOOMANY - The maximum number of stored pinned-item records has been
+         *   reached
+         * - MegaError::API_EACCESS - There is no logged-in account
+         * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+         *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+         *   response to MegaUser::CHANGE_TYPE_PINNED_ITEMS, call MegaApi::getPinnedItems and use
+         *   the current list to decide whether this operation should be retried.
+         *
+         * @param nodeHandle Handle of the node to pin
+         * @param listener MegaRequestListener to track this request
+         */
+        void pinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
+
+        /**
+         * @brief Unpin a node
+         *
+         * The records of the other pinned items are left intact. Unpinning a node that is not
+         * pinned succeeds without writing anything.
+         *
+         * While version history links them, the handle from MegaPinnedItem::getMegaNode works as
+         * well as MegaPinnedItem::getNodeHandle. Should more than one record identify that file,
+         * all of them are removed.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_SET_ATTR_USER.
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getParamType - Returns MegaApi::USER_ATTR_PINNED_ITEMS
+         * - MegaRequest::getNodeHandle - Returns the handle of the node to unpin
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EARGS - @p nodeHandle is not a valid node handle
+         * - MegaError::API_EACCESS - There is no logged-in account
+         * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+         *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+         *   response to MegaUser::CHANGE_TYPE_PINNED_ITEMS, call MegaApi::getPinnedItems and use
+         *   the current list to decide whether this operation should be retried.
+         *
+         * @param nodeHandle Handle of the node to unpin
+         * @param listener MegaRequestListener to track this request
+         */
+        void unpinNode(MegaHandle nodeHandle, MegaRequestListener* listener = NULL);
+
+        /**
+         * @brief Replace the whole set of pinned items
+         *
+         * This is how the order is changed: the position of each item is the position of its
+         * handle in @p orderedHandles. A handle naming a file that is already pinned keeps that
+         * item's timestamp; the rest are timestamped now. Handles left out are unpinned, so an
+         * empty list removes every pinned item.
+         *
+         * While version history links them, the handle from MegaPinnedItem::getMegaNode matches the
+         * same record as MegaPinnedItem::getNodeHandle. Two handles identifying one file count as a
+         * repeat and are rejected.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_SET_ATTR_USER.
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getParamType - Returns MegaApi::USER_ATTR_PINNED_ITEMS
+         * - MegaRequest::getMegaHandleList - Returns the requested order
+         *
+         * A handle naming a file that is already pinned is kept even when its node is no longer
+         * reachable, so that a list holding an inaccessible item can be reordered without losing
+         * it. Any other handle must refer to a node that exists.
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EARGS - @p orderedHandles is null, or contains an invalid handle, or a
+         * handle repeated either literally or by naming a file another handle in the list names
+         * - MegaError::API_ENOENT - A handle that names no already pinned file does not refer to
+         *   an existing node
+         * - MegaError::API_ETOOMANY - More handles were given than may be pinned at a time
+         * - MegaError::API_EACCESS - There is no logged-in account
+         * - MegaError::API_EEXPIRED - The cached pinned-items version was stale, so this request
+         *   stored nothing. The SDK will asynchronously refresh the attribute from the API. In
+         *   response to MegaUser::CHANGE_TYPE_PINNED_ITEMS, call MegaApi::getPinnedItems, then
+         *   reconcile the current list and submit a new order if needed. Do not blindly retry the
+         *   same order because it was based on stale state and could discard concurrent changes.
+         *
+         * @param orderedHandles Handles to pin, in the order they should be shown
+         * @param listener MegaRequestListener to track this request
+         */
+        void resetPinnedItems(const MegaHandleList* orderedHandles,
+                              MegaRequestListener* listener = NULL);
+
+        /**
+         * @brief Returns the pinned items, in the order chosen by the user
+         *
+         * The SDK keeps a copy in memory, so in the ordinary case the list is already there and
+         * no request is sent to the API. It is not there while a refreshed value is on its way,
+         * and then this waits for it rather than answering that the list is unknown.
+         *
+         * Read the list whenever you need it:
+         *
+         * - to fill it the first time, no earlier than the MegaApi::fetchNodes completion. No
+         *   notification precedes that, so do not wait for one;
+         * - in response to MegaListener::onUsersUpdate or MegaGlobalListener::onUsersUpdate
+         *   carrying MegaUser::CHANGE_TYPE_PINNED_ITEMS;
+         * - on MegaListener::onNodesUpdate or MegaGlobalListener::onNodesUpdate. The node each
+         *   item stands for is read from the node tree when the list is built, so
+         *   MegaPinnedItem::getMegaNode and MegaPinnedItem::isAccessible are snapshots that a
+         *   change to the node makes stale. Such a change produces <b>no</b>
+         *   MegaUser::CHANGE_TYPE_PINNED_ITEMS of its own.
+         *
+         * This reports the list as it stands when the request runs, not later changes to it, so
+         * read it again on each of the updates above.
+         *
+         * An empty list means that nothing is pinned.
+         *
+         * When a stored handle names an older version of its file, the SDK may asynchronously
+         * update the attribute with the current handle. This does not affect the list reported
+         * here. A successful update is reported through MegaUser::CHANGE_TYPE_PINNED_ITEMS.
+         *
+         * The associated request type with this request is MegaRequest::TYPE_GET_ATTR_USER
+         * Valid data in the MegaRequest object received on callbacks:
+         * - MegaRequest::getParamType - Returns the value MegaApi::USER_ATTR_PINNED_ITEMS
+         *
+         * Valid data in the MegaRequest object received in onRequestFinish when the error code
+         * is MegaError::API_OK:
+         * - MegaRequest::getMegaPinnedItemList - Returns the list of pinned items. The request
+         * owns it, so use MegaPinnedItemList::copy to keep it past the callback.
+         *
+         * On the onRequestFinish error, the error code associated to the MegaError can be:
+         * - MegaError::API_EACCESS - There is no logged-in account
+         *
+         * @param listener MegaRequestListener to track this request
+         */
+        void getPinnedItems(MegaRequestListener* listener);
+
+        /**
          * @brief Process a node tree using a MegaTreeProcessor implementation
          * @param node The parent node of the tree to explore
          * @param processor MegaTreeProcessor that will receive callbacks for every node in the tree
@@ -22614,8 +23137,9 @@ class MegaApi
          * The node representing the file will be created in the cloud, with all the suitable
          * attributes and file attributes attached.
          *
-         * The associated request type with this request is MegaRequest::TYPE_COMPLETE_BACKGROUND_UPLOAD
-         * Valid data in the MegaRequest object received on callbacks:
+         * The associated request type with this request is
+         * MegaRequest::TYPE_COMPLETE_BACKGROUND_UPLOAD Valid data in the MegaRequest object
+         * received on callbacks:
          * - MegaRequest::getMegaBackgroundMediaUploadPtr() - Returns the provided state
          * - MegaRequest::getPassword - Returns the original fingerprint
          * - MegaRequest::getNewPassword - Returns the fingerprint
@@ -22628,14 +23152,21 @@ class MegaApi
          * - MegaRequest::getNodeHandle - Returns the handle of the uploaded node
          * - MegaRequest::getFlag - True if target folder (\c parent) was overriden
          *
+         * The request fails with MegaError::API_EINCOMPLETE, and no node is created, if \c state
+         * does not hold the MAC of every chunk of the file: every portion of the file must have
+         * been encrypted with MegaBackgroundMediaUpload::encryptFile through this state (or a
+         * state serialized after the last portion was encrypted).
+         *
          * @param state The MegaBackgroundMediaUpload object tracking this upload
          * @param utf8Name The leaf name of the file, utf-8 encoded
          * @param parent The folder node under which this new file should appear
-         * @param fingerprint The fingerprint for the uploaded file (use MegaApi::getFingerprint to generate this)
+         * @param fingerprint The fingerprint for the uploaded file (use MegaApi::getFingerprint to
+         * generate this)
          * @param fingerprintoriginal If the file uploaded is modified from the original,
          *        pass the fingerprint of the original file here, otherwise NULL.
-         * @param string64UploadToken The token returned from the upload of the last portion of the file,
-         *        which is exactly 36 binary bytes, converted to a base 64 string with MegaApi::binaryToString64.
+         * @param string64UploadToken The token returned from the upload of the last portion of the
+         * file, which is exactly 36 binary bytes, converted to a base 64 string with
+         * MegaApi::binaryToString64.
          * @param listener MegaRequestListener to track this request
          */
         void backgroundMediaUploadComplete(MegaBackgroundMediaUpload* state, const char *utf8Name, MegaNode *parent,
@@ -29418,6 +29949,17 @@ public:
 
     /**
      * @brief
+     * Query whether the mount is in integrity mode.
+     *
+     * @return
+     * True if the mount is in integrity mode.
+     *
+     * @see setIntegrityMode
+     */
+    virtual bool getIntegrityMode() const = 0;
+
+    /**
+     * @brief
      * Retrives a mount's name.
      *
      * @return
@@ -29456,6 +29998,36 @@ public:
      * a single session.
      */
     virtual void setEnableAtStartup(bool enable) = 0;
+
+    /**
+     * @brief
+     * Specify whether the mount is in integrity mode.
+     *
+     * By default (false), reading a file through a mount downloads only the
+     * ranges being read and returns data as soon as it arrives. Data served
+     * this way is decrypted but its integrity is not verified.
+     *
+     * In integrity mode, a read or write proceeds only once the entire file
+     * is present locally and its content has been verified against the MAC
+     * stored in the file's node key. A file that fails verification cannot
+     * be read or written through the mount and the operation fails with an
+     * I/O error; its cached content is discarded so that the next access
+     * downloads the file again and checks it afresh. Files with local
+     * modifications that haven't been flushed to the cloud yet are exempt:
+     * their content no longer matches the node's and is served as is.
+     *
+     * Files whose names look like executables (for instance .exe, .msi,
+     * .sh, .dmg or .apk) are always accessed in integrity mode regardless
+     * of this flag.
+     *
+     * Changing this flag on an enabled mount takes effect on the next
+     * operation performed on every file, including files that are already
+     * open.
+     *
+     * @param enable
+     * True if the mount should be in integrity mode.
+     */
+    virtual void setIntegrityMode(bool enable) = 0;
 
     /**
      * @brief

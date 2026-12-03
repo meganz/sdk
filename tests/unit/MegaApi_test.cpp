@@ -16,6 +16,8 @@
  * program.
  */
 
+#include "utils.h"
+
 #include <gtest/gtest.h>
 #include <mega/mediafileattribute.h>
 #include <mega/types.h>
@@ -836,6 +838,69 @@ TEST(MegaNodePrivate, getShortformat_known_format_returns_index)
     EXPECT_EQ(node.getShortformat(), 5);
 }
 
+// Another client can store a custom attribute whose name is empty, as the bare key "_"
+TEST(MegaNodePrivate, customAttrWithEmptyNameIsSkippedAndNodeCanBeCopied)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = mt::makeNode(*client, FILENODE, NodeHandle().set6byte(1));
+    node->attrs.map[AttrMap::string2nameid("_")] = "empty name";
+    node->attrs.map[AttrMap::string2nameid("_foo")] = "bar";
+
+    auto megaNode = makeUniqueFrom(MegaNodePrivate::fromNode(node.get()));
+    ASSERT_TRUE(megaNode);
+    auto copy = makeUniqueFrom(megaNode->copy());
+
+    auto names = makeUniqueFrom(megaNode->getCustomAttrNames());
+    ASSERT_EQ(names->size(), 1);
+    EXPECT_STREQ(names->get(0), "foo");
+
+    auto copyNames = makeUniqueFrom(copy->getCustomAttrNames());
+    ASSERT_EQ(copyNames->size(), 1);
+    EXPECT_STREQ(copy->getCustomAttr("foo"), "bar");
+}
+
+TEST(MegaNodePrivate, onlyCustomAttrWithEmptyNameMeansNoCustomAttrs)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = mt::makeNode(*client, FILENODE, NodeHandle().set6byte(1));
+    node->attrs.map[AttrMap::string2nameid("_")] = "empty name";
+
+    auto megaNode = makeUniqueFrom(MegaNodePrivate::fromNode(node.get()));
+    ASSERT_TRUE(megaNode);
+    EXPECT_FALSE(megaNode->hasCustomAttrs());
+
+    auto copy = makeUniqueFrom(megaNode->copy());
+    EXPECT_FALSE(copy->hasCustomAttrs());
+}
+
+// Where char is signed, a non-ASCII name gets a nameid that does not convert back to the same
+// nameid. Where char is unsigned, the name works. In both cases every listed name must be readable
+TEST(MegaNodePrivate, everyListedCustomAttrNameCanBeRead)
+{
+    MegaApp app;
+    auto client = mt::makeClient(app);
+    auto node = mt::makeNode(*client, FILENODE, NodeHandle().set6byte(1));
+    // The attributes as they come from the API, after the "MEGA{" prefix
+    node->attrs.fromjson("\"_a\xc3\xa9\":\"non-ASCII name\",\"_foo\":\"bar\"}");
+
+    auto megaNode = makeUniqueFrom(MegaNodePrivate::fromNode(node.get()));
+    ASSERT_TRUE(megaNode);
+    auto copy = makeUniqueFrom(megaNode->copy());
+
+    for (MegaNode* n: {megaNode.get(), copy.get()})
+    {
+        auto names = makeUniqueFrom(n->getCustomAttrNames());
+        for (int i = 0; i < names->size(); i++)
+        {
+            EXPECT_NE(n->getCustomAttr(names->get(i)), nullptr)
+                << "Listed name cannot be read: " << Utils::stringToHex(names->get(i));
+        }
+        EXPECT_STREQ(n->getCustomAttr("foo"), "bar");
+    }
+}
+
 // mediats is 0 for anything that is not a photo / video / audio file, so a
 // mediats date-section grouping is only meaningful over a media category. This
 // pins the partition the groupAllNodesByDate gate depends on.
@@ -1087,4 +1152,120 @@ TEST(MegaApi, MegaDownloadItemList_gettersAreBoundsChecked)
     EXPECT_EQ(1, items->size());
     EXPECT_EQ(nullptr, items->getNode(0));
     EXPECT_STREQ("/dest/", items->getLocalPath(0));
+}
+
+namespace
+{
+DirectChildCounts mixedCounts(bool queryMimeTypeNum)
+{
+    DirectChildCounts counts;
+
+    counts.folders = 2;
+    counts.files = 66;
+    if (queryMimeTypeNum)
+    {
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_PHOTO)] = 1;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_AUDIO)] = 2;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_VIDEO)] = 3;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_DOCUMENT)] = 4;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_PDF)] = 5;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_PRESENTATION)] = 6;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_ARCHIVE)] = 7;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_PROGRAM)] = 8;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_MISC)] = 9;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_SPREADSHEET)] = 10;
+        counts.filesByMimetype[static_cast<size_t>(MIME_TYPE_OTHERS)] = 11;
+    }
+
+    return counts;
+}
+} // namespace
+
+TEST(MegaApi, MegaFolderChildInfo_getNumByMimeType)
+{
+    const MegaFolderChildInfoPrivate info(mixedCounts(true), true, API_OK);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), 1);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_AUDIO), 2);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_VIDEO), 3);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_DOCUMENT), 4);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PDF), 5);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PRESENTATION), 6);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_ARCHIVE), 7);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PROGRAM), 8);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_MISC), 9);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_SPREADSHEET), 10);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_OTHERS), 11);
+    // DOCUMENT + PDF + PRESENTATION + SPREADSHEET
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_ALL_DOCS), 25);
+    // PHOTO + VIDEO
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_ALL_VISUAL_MEDIA), 4);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_DEFAULT), -1);
+}
+
+TEST(MegaApi, MegaFolderChildInfo_getNumByMimeType_outOfRange)
+{
+    const MegaFolderChildInfoPrivate info(mixedCounts(true), true, API_OK);
+    EXPECT_EQ(info.getNumByMimeType(-1), -1);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_LAST + 1), -1);
+}
+
+TEST(MegaApi, MegaFolderChildInfo_getNumByMimeType_notQueried)
+{
+    const MegaFolderChildInfoPrivate info(mixedCounts(false), false, API_OK);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), -1);
+    EXPECT_EQ(info.getNumByMimeType(MegaApi::FILE_TYPE_DEFAULT), -1);
+    EXPECT_EQ(info.getNumFiles(), 66);
+    EXPECT_EQ(info.getTotalNum(), 68);
+}
+
+TEST(MegaApi, MegaFolderChildInfo_copy)
+{
+    const MegaFolderChildInfoPrivate info(mixedCounts(true), true, API_OK);
+    std::unique_ptr<MegaFolderChildInfo> copy(info.copy());
+    ASSERT_NE(copy, nullptr);
+    EXPECT_EQ(copy->getNumFolders(), 2);
+    EXPECT_EQ(copy->getNumFiles(), 66);
+    EXPECT_EQ(copy->getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), 1);
+}
+
+TEST(MegaApi, MegaFolderChildInfo_getError)
+{
+    EXPECT_EQ(MegaFolderChildInfoPrivate(mixedCounts(true), true, API_OK).getError(),
+              MegaError::API_OK);
+
+    const MegaFolderChildInfoPrivate failed(DirectChildCounts{}, true, API_EREAD);
+    EXPECT_EQ(failed.getError(), MegaError::API_EREAD);
+    EXPECT_EQ(failed.getTotalNum(), 0);
+    // failure keeps the request flag, so mimetype counts read 0, not -1
+    EXPECT_EQ(failed.getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), 0);
+
+    const MegaFolderChildInfoPrivate failedNotQueried(DirectChildCounts{}, false, API_EREAD);
+    EXPECT_EQ(failedNotQueried.getTotalNum(), 0);
+    EXPECT_EQ(failedNotQueried.getNumByMimeType(MegaApi::FILE_TYPE_PHOTO), -1);
+
+    std::unique_ptr<MegaFolderChildInfo> copy(failed.copy());
+    EXPECT_EQ(copy->getError(), MegaError::API_EREAD);
+}
+
+// SDK-6515: MegaApi::strdup allocates with new[], so every buffer MegaProxy owns must be freed
+// with delete[]. Each setter replaces a buffer and the destructor frees the last ones, so this
+// covers all six frees. A mismatch is reported only by ASAN (alloc_dealloc_mismatch, on by default
+// on Linux); without ASAN the test only checks the getters.
+TEST(MegaApi, MegaProxy_settersAndDestructorFreeStrdupBuffers)
+{
+    MegaProxy proxy;
+    proxy.setProxyType(MegaProxy::PROXY_CUSTOM);
+    proxy.setProxyURL("http://127.0.0.1:3128");
+    proxy.setProxyURL("http://127.0.0.1:8080");
+    proxy.setCredentials("user1", "pass1");
+    proxy.setCredentials("user2", "pass2");
+
+    EXPECT_EQ(proxy.getProxyType(), MegaProxy::PROXY_CUSTOM);
+    ASSERT_NE(proxy.getProxyURL(), nullptr);
+    EXPECT_STREQ(proxy.getProxyURL(), "http://127.0.0.1:8080");
+    EXPECT_TRUE(proxy.credentialsNeeded());
+    ASSERT_NE(proxy.getUsername(), nullptr);
+    EXPECT_STREQ(proxy.getUsername(), "user2");
+    ASSERT_NE(proxy.getPassword(), nullptr);
+    EXPECT_STREQ(proxy.getPassword(), "pass2");
 }

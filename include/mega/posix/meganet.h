@@ -273,6 +273,29 @@ public:
     CurlHttpIO();
     ~CurlHttpIO();
 
+    // SDK-6515: pin libcurl's process-global state so no ~CurlHttpIO ever calls
+    // curl_global_cleanup() again. Call it before abandoning anything that still owns a live
+    // CURL* handle: the WS upload engine leaked at locallogout keeps an orphaned worker that
+    // destroys its libcurl handles when it unblocks, while curl_global_cleanup() tears the TLS
+    // backend down under it - on Schannel it NULLs Curl_pSecFn, and on Windows it also calls
+    // WSACleanup(). On Windows/Schannel that worker is typically blocked inside curl_ws_send(),
+    // which returns only once the whole frame is in the socket (with no deadline for a
+    // connected CONNECT_ONLY handle on curl >= 8.17), so the orphan may outlive every
+    // CurlHttpIO; the WS handshake itself is cancellable (SDK-6476 / SDK-6565). The leaked
+    // manager thread keeps pumping its own CURLM as well.
+    // Sticky and idempotent; acquires curlMutex, which a concurrent CurlHttpIO ctor holds
+    // across curl_global_init(). It pins process-global state only: curlsh is still freed by
+    // ~CurlHttpIO. The orphan's existing handle is safe because wsHandshake() detaches
+    // CURLOPT_SHARE from every handle it hands to a worker, and libcurl never frees a share
+    // while any easy handle still has it attached (libcurl returns CURLSHE_IN_USE from
+    // curl_share_cleanup() and leaves it allocated; ~CurlHttpIO logs that case). What keeps a
+    // leaked worker from attaching a NEW handle to the freed share is not this pin but the stop
+    // checks at the top of WsConn::connectWS() (client.wsEngine() is null once the engine is
+    // released, and the pool is stopping), which it reaches through a MegaClient& that may
+    // itself be destroyed by then: that residual belongs to the leaked-engine lifecycle
+    // follow-up, not to SDK-6515.
+    static void keepGlobalStateAlive();
+
 #ifdef WIN32
     HANDLE mSocketsWaitEvent;
     bool mSocketsWaitEvent_curl_call_needed = false;
@@ -312,6 +335,18 @@ public:
     static constexpr const char* kWsHandshakeCancelledErr =
         "handshake cancelled: WS engine stopping";
 #endif
+
+    // Lifetime (seconds) of libcurl's in-memory DNS cache entries, applied through
+    // CURLOPT_DNS_CACHE_TIMEOUT to every easy handle that shares curlsh.
+    //
+    // libcurl >= 8.16 also caches FAILED name resolves, for HALF this period, and curlsh lives
+    // for the whole CurlHttpIO lifetime (disconnect() only rebuilds the multi handles). With the
+    // libcurl default of 60 s a lookup that failed while the device was offline keeps failing
+    // from the cache for up to 30 s after connectivity is back, so transfers and API retries
+    // recover ~30 s late after a network drop. 10 s bounds that to 5 s, inside the reconnect
+    // backoff jitter, while parallel connections to one host still share a single lookup.
+    // Never 0 (disables the cache) nor -1 (negative entries never expire, curl issue #22975).
+    static constexpr long kDnsCacheTimeoutSecs = 10;
 
 private:
     static int instanceCount;

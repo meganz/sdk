@@ -198,6 +198,17 @@ bool UploadEngine::Impl::applyRefreshResultForInstance(
     std::lock_guard<std::mutex> g(uploadMutex);
     if (mInstanceId != id)
         return false;
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // SDK-6775 USC-B: a test may rewrite the size classes of a successful reply, or drop it (the
+    // reply then takes the failure path below).
+    if (e == API_OK)
+    {
+        bool dropUscReply = false;
+        DEBUG_TEST_HOOK_WS_USC_SIZE_CLASSES(urls, dropUscReply);
+        if (dropUscReply)
+            e = API_EAGAIN;
+    }
+#endif
     if (e == API_OK)
     {
         poolMgr.mRefreshFailCount = 0;
@@ -289,9 +300,9 @@ void UploadEngine::enqueue(Transfer& t)
     pImpl->enqueue(t);
 }
 
-void UploadEngine::reposition(Transfer& t, Transfer* before)
+void UploadEngine::reposition(Transfer& t, Transfer* before, const bool restartScan)
 {
-    pImpl->reposition(t, before);
+    pImpl->reposition(t, before, restartScan);
 }
 
 void UploadEngine::pause(Transfer& t)
@@ -327,6 +338,11 @@ void UploadEngine::markFailed(Transfer& t, const dstime retryUntil)
 bool UploadEngine::isUploading(Transfer& t) const
 {
     return pImpl->isUploading(t);
+}
+
+bool UploadEngine::isTracked(const Transfer& t) const
+{
+    return pImpl->isTracked(t);
 }
 
 bool UploadEngine::drainConfirmedChunkMacs(Transfer& t, std::vector<chunkmac_map>& out)
@@ -366,14 +382,65 @@ UploadEngine::BenchThrottleSnapshot UploadEngine::getAndResetBenchThrottleStats(
     return pImpl->getAndResetBenchThrottleStats();
 }
 
+#ifndef NDEBUG // == MEGASDK_DEBUG_TEST_HOOKS_ENABLED (testhooks.h)
+UploadEngine::RestoreSnapshotForTesting UploadEngine::getRestoreSnapshotForTesting() const
+{
+    return pImpl->getRestoreSnapshotForTesting();
+}
+
+void UploadEngine::resetHighWaterMarksForTesting()
+{
+    pImpl->resetHighWaterMarksForTesting();
+}
+
+bool UploadEngine::forceRefreshPoolsForTesting()
+{
+    return pImpl->forceRefreshPoolsForTesting();
+}
+
+void UploadEngine::restartEngineForTesting()
+{
+    pImpl->restartEngineForTesting();
+}
+#endif
+
 bool UploadEngine::isTrackedForTesting(const Transfer& t) const
 {
-    return pImpl->isTrackedForTesting(t);
+    return pImpl->isTracked(t);
 }
 
 std::uintptr_t UploadEngine::getFilePoolIdForTesting(Transfer& t) const
 {
     return pImpl->getFilePoolIdForTesting(t);
+}
+
+bool UploadEngine::applyConfirmedChunkMacForTesting(Transfer& t,
+                                                    m_off_t pos,
+                                                    const chunkmac_map& macs)
+{
+    std::lock_guard<std::mutex> g(pImpl->uploadMutex);
+    const auto it = pImpl->files.find(&t);
+    if (it == pImpl->files.end() || !it->second)
+    {
+        return false;
+    }
+    chunkmac_map update = macs;
+    ChunkFingerprintMacUpdate(pos, std::move(update)).apply(pos, *it->second);
+    return true;
+}
+
+m_off_t UploadEngine::headPosForTesting(Transfer& t) const
+{
+    std::lock_guard<std::mutex> g(pImpl->uploadMutex);
+    const auto it = pImpl->files.find(&t);
+    return (it == pImpl->files.end() || !it->second) ? -1 : it->second->headPos();
+}
+
+Transfer* UploadEngine::nextEligibleForTesting(const m_off_t min, const m_off_t max)
+{
+    std::lock_guard<std::mutex> g(pImpl->uploadMutex);
+    WsUploadFile* const f = pImpl->nextEligible(min, max, nullptr, nullptr);
+    return f ? &f->transfer() : nullptr;
 }
 
 void UploadEngine::kick()

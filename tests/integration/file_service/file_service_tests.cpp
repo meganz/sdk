@@ -17,9 +17,11 @@
 #include <mega/common/utility.h>
 #include <mega/file_service/application_data.h>
 #include <mega/file_service/file.h>
+#include <mega/file_service/file_append_flags.h>
 #include <mega/file_service/file_event.h>
 #include <mega/file_service/file_event_observer_result.h>
 #include <mega/file_service/file_event_vector.h>
+#include <mega/file_service/file_fetch_flags.h>
 #include <mega/file_service/file_flush_event.h>
 #include <mega/file_service/file_id.h>
 #include <mega/file_service/file_id_vector.h>
@@ -29,6 +31,7 @@
 #include <mega/file_service/file_range_set.h>
 #include <mega/file_service/file_range_tree_utilities.h>
 #include <mega/file_service/file_range_vector.h>
+#include <mega/file_service/file_read_flags.h>
 #include <mega/file_service/file_read_result.h>
 #include <mega/file_service/file_remove_event.h>
 #include <mega/file_service/file_result.h>
@@ -39,9 +42,13 @@
 #include <mega/file_service/file_service_result_or.h>
 #include <mega/file_service/file_stream_result.h>
 #include <mega/file_service/file_touch_event.h>
+#include <mega/file_service/file_touch_flags.h>
 #include <mega/file_service/file_truncate_event.h>
+#include <mega/file_service/file_truncate_flags.h>
 #include <mega/file_service/file_truncate_result.h>
+#include <mega/file_service/file_verification.h>
 #include <mega/file_service/file_write_event.h>
+#include <mega/file_service/file_write_flags.h>
 #include <mega/file_service/file_write_result.h>
 #include <mega/file_service/logging.h>
 #include <mega/file_service/source.h>
@@ -60,6 +67,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sdk_test_data_provider.h>
 #include <variant>
@@ -312,6 +320,12 @@ static auto append(const ApplicationData& applicationData,
                    File file,
                    std::uint64_t length) -> std::future<FileResultOr<FileWriteResult>>;
 
+// As above but the file's content is verified before it's modified.
+static auto appendVerified(const ApplicationData& applicationData,
+                           const void* buffer,
+                           File file,
+                           std::uint64_t length) -> std::future<FileResultOr<FileWriteResult>>;
+
 // Compare content.
 static bool compare(const std::string& computed,
                     const std::string& expected,
@@ -330,6 +344,9 @@ auto execute(Function&& function, Parameters&&... arguments)
 // Fetch all of a file's content from the cloud.
 static auto fetch(File file) -> std::future<FileResult>;
 
+// Fetch all of a file's content from the cloud and verify its MAC.
+static auto fetchVerified(File file) -> std::future<FileResult>;
+
 // Wait until all fetches have been completed.
 static auto fetchBarrier(File file) -> std::future<FileResult>;
 
@@ -347,6 +364,11 @@ static auto readOnce(File file,
                      std::uint64_t offset,
                      std::uint64_t length,
                      ReadTag readTag) -> std::future<FileResultOr<std::string>>;
+
+// As readOnce(...) but the file's content is verified before it's read.
+static auto readVerified(File file,
+                         std::uint64_t offset,
+                         std::uint64_t length) -> std::future<FileResultOr<std::string>>;
 
 // Reclaim a file's storage.
 static auto reclaim(File file) -> std::future<FileResultOr<std::uint64_t>>;
@@ -381,8 +403,16 @@ static auto touch(const ApplicationData& applicationData,
                   File file,
                   std::int64_t modified) -> std::future<FileResult>;
 
+// As above but the file's content is verified before it's modified.
+static auto touchVerified(const ApplicationData& applicationData,
+                          File file,
+                          std::int64_t modified) -> std::future<FileResult>;
+
 // Convert a vector of ranges into a set of ranges.
 static FileRangeSet toSet(const FileRangeVector& ranges);
+
+// Check whether a file has been marked as verified in the service's database.
+static bool verifiedInDatabase(const LocalPath& databasePath, FileID id);
 
 // Truncate the specified file to a particular size.
 static auto truncate(const ApplicationData& applicationData,
@@ -1417,6 +1447,7 @@ TEST_F(FileServiceTests, file_destroyed_on_client_thread_during_read_callback_su
                                            result.errorOr(FILE_SUCCESS),
                                            std::placeholders::_1));
             },
+            0,
             0,
             mFileContent.size(),
             StreamReadTag{true});
@@ -2980,6 +3011,1136 @@ TEST_F(FileServiceTests, read_large_follow_ups_from_two_streams_succeeds)
 
 #endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
 
+TEST_F(FileServiceTests, fetch_verified_succeeds)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Nothing has been verified yet.
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Fetch and verify the file's content.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+
+    // The file's content should be entirely on disk and verified.
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, mFileContent.size())));
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+    ASSERT_FALSE(file->info().dirty());
+
+    // And it should be readable.
+    auto result = execute(read, *file, 0, mFileContent.size(), NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, mFileContent);
+}
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+TEST_F(FileServiceTests, fetch_verified_empty_file_succeeds)
+{
+    // Upload an empty file.
+    auto handle = mClient->upload(std::string(), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Record what the verified fetch downloads.
+    const auto scopedRecording = scopedPartialDownloadRecord();
+
+    // Empty files have nothing to verify.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+    ASSERT_TRUE(PartialDownloadRecorder::instance().snapshot().empty());
+}
+
+TEST_F(FileServiceTests, fetch_verified_second_time_downloads_nothing)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Fetch and verify the file's content.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // A second verified fetch shouldn't need to download anything.
+    const auto scopedRecording = scopedPartialDownloadRecord();
+
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_TRUE(PartialDownloadRecorder::instance().snapshot().empty());
+}
+
+TEST_F(FileServiceTests, fetch_verified_downloads_only_gaps)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Download exactly what's asked for and never merge gaps.
+    mClient->fileService().serviceOptions(
+        [&]()
+        {
+            auto options = DefaultOptions;
+            options.mMaximumGapDistance = 0;
+            options.mMinimumRangeSize = 0;
+            return options;
+        }());
+
+    // Cache a couple of ranges.
+    auto result0 = execute(read, *file, 256_KiB, 256_KiB, StreamReadTag{true});
+    ASSERT_EQ(result0.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+
+    auto result1 = execute(read, *file, 768_KiB, 128_KiB, StreamReadTag{true});
+    ASSERT_EQ(result1.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+
+    ASSERT_THAT(file->ranges(),
+                ElementsAre(FileRange(256_KiB, 512_KiB), FileRange(768_KiB, 896_KiB)));
+
+    // Record what the verified fetch downloads.
+    const auto scopedRecording = scopedPartialDownloadRecord();
+
+    // Fetch and verify the file's content.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, 1_MiB)));
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Only the gaps should have been downloaded.
+    std::vector<PartialDownloadRecorder::Call> expected = {{mFileHandle, 256_KiB, 0},
+                                                           {mFileHandle, 256_KiB, 512_KiB},
+                                                           {mFileHandle, 128_KiB, 896_KiB}};
+
+    ASSERT_THAT(PartialDownloadRecorder::instance().snapshot(),
+                UnorderedElementsAreArray(expected));
+}
+
+TEST_F(FileServiceTests, fetch_verified_coalesces_concurrent_requests)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Slow the download so all of our requests are in flight together.
+    mClient->setDownloadSpeed(262144);
+
+    // Record what the verified fetches download.
+    const auto scopedRecording = scopedPartialDownloadRecord();
+
+    // Issue several verified fetches at once.
+    auto waiter0 = fetchVerified(*file);
+    auto waiter1 = fetchVerified(*file);
+    auto waiter2 = fetchVerified(*file);
+
+    // All of them should succeed.
+    for (auto* waiter: {&waiter0, &waiter1, &waiter2})
+    {
+        ASSERT_NE(waiter->wait_for(mDefaultTimeout), timeout);
+        ASSERT_EQ(waiter->get(), FILE_SUCCESS);
+    }
+
+    // Restore the client's download speed.
+    mClient->setDownloadSpeed(0);
+
+    // They should have shared a single download.
+    ASSERT_THAT(PartialDownloadRecorder::instance().snapshot(),
+                ElementsAre(PartialDownloadRecorder::Call{mFileHandle, mFileContent.size(), 0}));
+
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+}
+
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+TEST_F(FileServiceTests, fetch_verified_skips_verification_when_dirty)
+{
+    // Upload content so we have a file we can safely modify.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Modify the file locally.
+    auto content = randomBytes(4_KiB);
+
+    ASSERT_EQ(execute(write, ApplicationData(), content.data(), *file, 0, 0, 4_KiB), FILE_SUCCESS);
+    ASSERT_TRUE(file->info().dirty());
+
+    // Modified content can't be verified: the fetch completes without verifying.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, 512_KiB)));
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+}
+
+TEST_F(FileServiceTests, fetch_verified_reset_by_write)
+{
+    // Upload content so we have a file we can safely modify.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Fetch and verify the file's content.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Writing to the file alters its content.
+    auto content = randomBytes(4_KiB);
+
+    ASSERT_EQ(execute(write, ApplicationData(), content.data(), *file, 0, 0, 4_KiB), FILE_SUCCESS);
+
+    ASSERT_TRUE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Modified content can't be verified: the fetch completes without verifying.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+}
+
+TEST_F(FileServiceTests, fetch_verified_reset_by_truncate)
+{
+    // Upload content so we have a file we can safely modify.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Fetch and verify the file's content.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Truncating the file alters its content.
+    auto result = execute(truncate, ApplicationData(), *file, 0, 256_KiB);
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+
+    ASSERT_TRUE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Modified content can't be verified: the fetch completes without verifying.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+}
+
+TEST_F(FileServiceTests, fetch_verified_reset_by_touch)
+{
+    // Upload content so we have a file we can safely modify.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Fetch and verify the file's content.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Touching the file marks it as modified.
+    ASSERT_EQ(execute(touch, ApplicationData(), *file, now() + 5), FILE_SUCCESS);
+
+    ASSERT_TRUE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Modified content can't be verified: the fetch completes without verifying.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+}
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+TEST_F(FileServiceTests, fetch_verified_reverifies_after_reclaim)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Fetch and verify the file's content.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Reclaim the file's storage.
+    auto reclaimed = execute(reclaim, *file);
+    ASSERT_EQ(reclaimed.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+
+    // Content that's no longer on disk can't be considered verified.
+    ASSERT_TRUE(file->ranges().empty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // The content must be fetched and verified again.
+    const auto scopedRecording = scopedPartialDownloadRecord();
+
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+
+    ASSERT_FALSE(PartialDownloadRecorder::instance().snapshot().empty());
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, mFileContent.size())));
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+}
+
+TEST_F(FileServiceTests, fetch_verified_after_flush_is_verified)
+{
+    // Upload content so we have a file we can safely modify.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Modify the file locally.
+    auto content = randomBytes(128_KiB);
+
+    ASSERT_EQ(execute(write, ApplicationData(), content.data(), *file, 0, 128_KiB, 128_KiB),
+              FILE_SUCCESS);
+    ASSERT_TRUE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Flush our modifications to the cloud.
+    ASSERT_EQ(execute(flush, *file, false), FILE_SUCCESS);
+    ASSERT_FALSE(file->info().dirty());
+
+    // The uploaded content is exactly what the new node's MAC covers.
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Make sure our updated file's in the cloud.
+    auto newHandle = file->info().handle();
+
+    ASSERT_NE(newHandle, *handle);
+
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            return mClient->get(newHandle);
+        },
+        mDefaultTimeout));
+
+    // Accessing the file needs neither a download nor a verification.
+    {
+        const auto scopedRecording = scopedPartialDownloadRecord();
+
+        ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+        ASSERT_TRUE(PartialDownloadRecorder::instance().snapshot().empty());
+    }
+
+    // Drop the file's content so it must be verified against the new node's key.
+    auto reclaimed = execute(reclaim, *file);
+    ASSERT_EQ(reclaimed.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // And the content we get back is what we flushed.
+    auto result = execute(read, *file, 128_KiB, 128_KiB, NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, content);
+}
+
+TEST_F(FileServiceTests, fetch_verified_state_persists)
+{
+    // Create a new client.
+    auto client = CreateClient("file_service_" + randomName());
+    ASSERT_TRUE(client);
+
+    // Log the client in.
+    ASSERT_EQ(client->login(1), API_OK);
+
+    // Retrieve public link for our test file.
+    auto link = mClient->getPublicLink(mFileHandle);
+    ASSERT_EQ(link.errorOr(API_OK), API_OK);
+
+    // Add mClient's test file to client.
+    auto id = client->fileAdd(*link);
+    ASSERT_EQ(id.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    client->fileService().serviceOptions(DefaultOptions);
+
+    {
+        // Open the file.
+        auto file = client->fileOpen(*id);
+        ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+        // Fetch and verify the file's content.
+        ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+        ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+    }
+
+    // Where is the service storing its database?
+    const auto databasePath = client->fileService().databasePath();
+    ASSERT_EQ(databasePath.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Save the client's session.
+    auto sessionToken = client->sessionToken();
+    ASSERT_EQ(sessionToken.errorOr(API_OK), API_OK);
+
+    // Log out the client, keeping its cache.
+    ASSERT_EQ(client->logout(true), API_OK);
+
+    // The verification should have been persisted.
+    ASSERT_TRUE(verifiedInDatabase(*databasePath, *id));
+
+    // Log the client back in, resuming the prior session.
+    ASSERT_EQ(client->login(*sessionToken), API_OK);
+
+    // The file should be remembered as verified.
+    {
+        auto file = client->fileOpen(*id);
+        ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+        ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+        // So accessing it needs neither a download nor a verification.
+        const auto scopedRecording = scopedPartialDownloadRecord();
+
+        ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+        ASSERT_TRUE(PartialDownloadRecorder::instance().snapshot().empty());
+    }
+
+    // Log the client out for real this time.
+    ASSERT_EQ(client->logout(false), API_OK);
+}
+
+TEST_F(FileServiceTests, fetch_verified_fails_on_mac_mismatch)
+{
+    // Get a public link for our test directory.
+    auto link = mClient->getPublicLink(mRootHandle);
+    ASSERT_EQ(link.errorOr(API_OK), API_OK);
+
+    // Create a client responsible for accessing our test directory.
+    auto client = CreateClient("file_service_" + randomName());
+    ASSERT_TRUE(client);
+
+    // Log the client into our test directory.
+    ASSERT_EQ(client->login(*link), API_OK);
+
+    // Retrieve our file's key data.
+    auto keyData = client->keyData(mFileHandle, true);
+    ASSERT_EQ(keyData.errorOr(API_OK), API_OK);
+
+    // Log out of the test directory.
+    ASSERT_EQ(client->logout(false), API_OK);
+
+    // Log client into a account distinct from mClient.
+    ASSERT_EQ(client->login(1), API_OK);
+
+    // Corrupt the MAC stored in the key without disturbing the key or IV.
+    //
+    // The first sixteen bytes of a node key are the AES key XORed with the
+    // IV and MAC so a bit flipped in the MAC must also be flipped in the
+    // corresponding key byte for decryption to remain intact.
+    auto corrupted = *keyData;
+
+    ASSERT_EQ(corrupted.mKeyAndIV.size(), static_cast<std::size_t>(FILENODEKEYLENGTH));
+
+    corrupted.mKeyAndIV[8] ^= 0x01;
+    corrupted.mKeyAndIV[24] ^= 0x01;
+
+    // Add the file to the client using our corrupted key.
+    auto id = client->fileService().add(mFileHandle, corrupted, mFileContent.size());
+    ASSERT_EQ(id.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    client->fileService().serviceOptions(DefaultOptions);
+
+    {
+        // Open the file.
+        auto file = client->fileOpen(*id);
+        ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+        // Verification should fail and the content we can't trust be discarded.
+        ASSERT_EQ(execute(fetchVerified, *file), FILE_INTEGRITY_FAILURE);
+        ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+        // The reclaim runs once the fetch has released the file.
+        ASSERT_TRUE(waitFor(
+            [&]()
+            {
+                return file->ranges().empty();
+            },
+            mDefaultTimeout));
+
+        // A further verified fetch downloads the file again and fails again.
+        const auto scopedRecording = scopedPartialDownloadRecord();
+
+        ASSERT_EQ(execute(fetchVerified, *file), FILE_INTEGRITY_FAILURE);
+        ASSERT_FALSE(PartialDownloadRecorder::instance().snapshot().empty());
+        ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+    }
+
+    // Where is the service storing its database?
+    const auto databasePath = client->fileService().databasePath();
+    ASSERT_EQ(databasePath.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Save the client's session.
+    auto sessionToken = client->sessionToken();
+    ASSERT_EQ(sessionToken.errorOr(API_OK), API_OK);
+
+    // Log out the client, keeping its cache.
+    ASSERT_EQ(client->logout(true), API_OK);
+
+    // Nothing has been persisted as verified.
+    ASSERT_FALSE(verifiedInDatabase(*databasePath, *id));
+
+    // Log the client back in, resuming the prior session.
+    ASSERT_EQ(client->login(*sessionToken), API_OK);
+
+    // The file is checked again on its next access.
+    {
+        auto file = client->fileOpen(*id);
+        ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+        ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+        ASSERT_EQ(execute(fetchVerified, *file), FILE_INTEGRITY_FAILURE);
+    }
+
+    // Log the client out for real this time.
+    ASSERT_EQ(client->logout(false), API_OK);
+}
+
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+TEST_F(FileServiceTests, fetch_verified_recovers_from_corrupted_cache)
+{
+    // Upload content so we have a file whose cache we can safely corrupt.
+    auto content = randomBytes(512_KiB);
+    auto handle = mClient->upload(content, randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Cache the whole file without verifying it.
+    ASSERT_EQ(execute(fetch, *file), FILE_SUCCESS);
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, content.size())));
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Corrupt a byte of the cached content behind the service's back.
+    const auto path = mClient->fileService().userFilePath(file->info().id());
+    ASSERT_EQ(path.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    {
+        std::fstream stream(Path(*path).path(), std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(stream);
+
+        const char byte = static_cast<char>(~content[4096]);
+
+        stream.seekp(4096);
+        stream.write(&byte, 1);
+        ASSERT_TRUE(stream);
+    }
+
+    // Verification fails and the corrupted content is discarded.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_INTEGRITY_FAILURE);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            return file->ranges().empty();
+        },
+        mDefaultTimeout));
+
+    // The next verified fetch downloads the file again and succeeds.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    auto result = execute(read, *file, 0, content.size(), NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, content);
+}
+
+TEST_F(FileServiceTests, fetch_verified_new_version_starts_unverified)
+{
+    // Upload a file and verify its content.
+    auto name = randomName();
+    auto content0 = randomBytes(512_KiB);
+
+    auto handle0 = mClient->upload(content0, name, mRootHandle);
+    ASSERT_EQ(handle0.errorOr(API_OK), API_OK);
+
+    auto file0 = mClient->fileOpen(*handle0);
+    ASSERT_EQ(file0.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    ASSERT_EQ(execute(fetchVerified, *file0), FILE_SUCCESS);
+    ASSERT_EQ(file0->info().verification(), FileVerification::VERIFIED);
+
+    // Upload a new version of the file.
+    auto content1 = randomBytes(512_KiB);
+
+    auto handle1 = mClient->upload(content1, name, mRootHandle);
+    ASSERT_EQ(handle1.errorOr(API_OK), API_OK);
+    ASSERT_NE(*handle1, *handle0);
+
+    // The new version is a distinct file that starts out unverified.
+    auto file1 = mClient->fileOpen(*handle1);
+    ASSERT_EQ(file1.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    ASSERT_NE(file1->info().id(), file0->info().id());
+    ASSERT_EQ(file1->info().verification(), FileVerification::UNVERIFIED);
+
+    // Its content is fetched and verified against the new node's key.
+    ASSERT_EQ(execute(fetchVerified, *file1), FILE_SUCCESS);
+    ASSERT_EQ(file1->info().verification(), FileVerification::VERIFIED);
+
+    auto result = execute(read, *file1, 0, 512_KiB, NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, content1);
+
+    // The previous version is untouched.
+    ASSERT_FALSE(file0->info().removed());
+    ASSERT_EQ(file0->info().verification(), FileVerification::VERIFIED);
+
+    result = execute(read, *file0, 0, 512_KiB, NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, content0);
+}
+
+TEST_F(FileServiceTests, read_verified_fetches_and_verifies_first)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Nothing has been verified yet.
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Read a little of the file, requiring its content to be verified first.
+    auto result = execute(readVerified, *file, 0, 4_KiB);
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_FALSE(result->empty());
+    ASSERT_TRUE(compare(*result, mFileContent, 0, result->size()));
+
+    // The whole file was fetched and verified before the read was served.
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, mFileContent.size())));
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+    ASSERT_FALSE(file->info().dirty());
+}
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+TEST_F(FileServiceTests, read_verified_reverifies_after_reclaim)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Fetch and verify the file's content.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // Discard the content, as a reclaim running between the fetch and a
+    // read would.
+    auto reclaimed = execute(reclaim, *file);
+    ASSERT_EQ(reclaimed.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_TRUE(file->ranges().empty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // A verified read finds the file unverified when it executes and has the
+    // content fetched and verified again rather than streaming it.
+    const auto scopedRecording = scopedPartialDownloadRecord();
+
+    auto result = execute(readVerified, *file, 0, 4_KiB);
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_FALSE(result->empty());
+    ASSERT_TRUE(compare(*result, mFileContent, 0, result->size()));
+
+    ASSERT_FALSE(PartialDownloadRecorder::instance().snapshot().empty());
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, mFileContent.size())));
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+}
+
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+TEST_F(FileServiceTests, read_verified_fails_on_mac_mismatch)
+{
+    // Get a public link for our test directory.
+    auto link = mClient->getPublicLink(mRootHandle);
+    ASSERT_EQ(link.errorOr(API_OK), API_OK);
+
+    // Create a client responsible for accessing our test directory.
+    auto client = CreateClient("file_service_" + randomName());
+    ASSERT_TRUE(client);
+
+    // Log the client into our test directory.
+    ASSERT_EQ(client->login(*link), API_OK);
+
+    // Retrieve our file's key data.
+    auto keyData = client->keyData(mFileHandle, true);
+    ASSERT_EQ(keyData.errorOr(API_OK), API_OK);
+
+    // Log out of the test directory.
+    ASSERT_EQ(client->logout(false), API_OK);
+
+    // Log client into a account distinct from mClient.
+    ASSERT_EQ(client->login(1), API_OK);
+
+    // Corrupt the MAC stored in the key without disturbing the key or IV.
+    auto corrupted = *keyData;
+    ASSERT_EQ(corrupted.mKeyAndIV.size(), static_cast<std::size_t>(FILENODEKEYLENGTH));
+    corrupted.mKeyAndIV[8] ^= 0x01;
+    corrupted.mKeyAndIV[24] ^= 0x01;
+
+    // Add the file to the client using our corrupted key.
+    auto id = client->fileService().add(mFileHandle, corrupted, mFileContent.size());
+    ASSERT_EQ(id.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    client->fileService().serviceOptions(DefaultOptions);
+
+    {
+        // Open the file.
+        auto file = client->fileOpen(*id);
+        ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+        // The read fails rather than serving content that can't be trusted.
+        auto result = execute(readVerified, *file, 0, 4_KiB);
+        ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_INTEGRITY_FAILURE);
+        ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+        // And the content is discarded once the fetch has released the file.
+        ASSERT_TRUE(waitFor(
+            [&]()
+            {
+                return file->ranges().empty();
+            },
+            mDefaultTimeout));
+    }
+
+    // Save the client's session.
+    auto sessionToken = client->sessionToken();
+    ASSERT_EQ(sessionToken.errorOr(API_OK), API_OK);
+
+    // Log out the client, keeping its cache.
+    ASSERT_EQ(client->logout(true), API_OK);
+
+    // Log the client back in, resuming the prior session.
+    ASSERT_EQ(client->login(*sessionToken), API_OK);
+
+    // Log the client out for real this time.
+    ASSERT_EQ(client->logout(false), API_OK);
+}
+
+TEST_F(FileServiceTests, write_verified_fetches_and_verifies_first)
+{
+    // Upload content so we have a file we can safely modify.
+    auto content = randomBytes(512_KiB);
+
+    auto handle = mClient->upload(content, randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Overwrite the start of the file, requiring its content to be verified first.
+    auto data = randomBytes(4_KiB);
+
+    ASSERT_EQ(
+        execute(write, ApplicationData(), data.data(), *file, FILE_WRITE_FLAG_VERIFY, 0, 4_KiB),
+        FILE_SUCCESS);
+
+    // The whole file was fetched before the write landed on it.
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, 512_KiB)));
+    ASSERT_TRUE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // And the content reflects both.
+    content.replace(0, 4_KiB, data);
+
+    auto result = execute(read, *file, 0, 512_KiB, NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, content);
+}
+
+TEST_F(FileServiceTests, append_verified_fetches_and_verifies_first)
+{
+    // Upload content so we have a file we can safely modify.
+    auto content = randomBytes(512_KiB);
+
+    auto handle = mClient->upload(content, randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Append to the file, requiring its content to be verified first.
+    auto data = randomBytes(4_KiB);
+
+    auto appended = execute(appendVerified, ApplicationData(), data.data(), *file, 4_KiB);
+    ASSERT_EQ(appended.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(appended->mOffset, 512_KiB);
+    ASSERT_EQ(appended->mLength, 4_KiB);
+
+    // The whole file was fetched before the data was appended to it.
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, 516_KiB)));
+    ASSERT_EQ(file->info().size(), 516_KiB);
+    ASSERT_TRUE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // And the content reflects both.
+    content.append(data);
+
+    auto result = execute(read, *file, 0, 516_KiB, NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, content);
+}
+
+TEST_F(FileServiceTests, truncate_verified_fetches_and_verifies_first)
+{
+    // Upload content so we have a file we can safely modify.
+    auto content = randomBytes(512_KiB);
+
+    auto handle = mClient->upload(content, randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Shrink the file, requiring its content to be verified first.
+    auto truncated =
+        execute(truncate, ApplicationData(), *file, FILE_TRUNCATE_FLAG_VERIFY, 256_KiB);
+    ASSERT_EQ(truncated.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(truncated->mNewSize, 256_KiB);
+    ASSERT_EQ(truncated->mOldSize, 512_KiB);
+
+    // The whole file was fetched before it was truncated.
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, 256_KiB)));
+    ASSERT_EQ(file->info().size(), 256_KiB);
+    ASSERT_TRUE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // And the content is what remains of the original.
+    auto result = execute(read, *file, 0, 256_KiB, NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, content.substr(0, 256_KiB));
+}
+
+TEST_F(FileServiceTests, touch_verified_fetches_and_verifies_first)
+{
+    // Upload content so we have a file we can safely modify.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Touch the file, requiring its content to be verified first.
+    const auto modified = now() + 5;
+
+    ASSERT_EQ(execute(touchVerified, ApplicationData(), *file, modified), FILE_SUCCESS);
+
+    // The whole file was fetched and verified before the touch landed on it.
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, 512_KiB)));
+    ASSERT_EQ(file->info().modified(), modified);
+    ASSERT_TRUE(file->info().dirty());
+}
+
+TEST_F(FileServiceTests, touch_verified_fails_on_corrupted_cache)
+{
+    // Upload content so we have a file whose cache we can safely corrupt.
+    auto content = randomBytes(512_KiB);
+
+    auto handle = mClient->upload(content, randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Cache the whole file without verifying it.
+    ASSERT_EQ(execute(fetch, *file), FILE_SUCCESS);
+    ASSERT_THAT(file->ranges(), ElementsAre(FileRange(0, content.size())));
+
+    // Corrupt a byte of the cached content behind the service's back.
+    const auto path = mClient->fileService().userFilePath(file->info().id());
+    ASSERT_EQ(path.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    {
+        std::fstream stream(Path(*path).path(), std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(stream);
+
+        const char byte = static_cast<char>(~content[4096]);
+
+        stream.seekp(4096);
+        stream.write(&byte, 1);
+        ASSERT_TRUE(stream);
+    }
+
+    // The touch fails rather than modifying content that can't be trusted.
+    const auto modified = file->info().modified();
+
+    ASSERT_EQ(execute(touchVerified, ApplicationData(), *file, modified + 5),
+              FILE_INTEGRITY_FAILURE);
+
+    // The file is untouched, still clean, and its content has been discarded.
+    ASSERT_EQ(file->info().modified(), modified);
+    ASSERT_FALSE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            return file->ranges().empty();
+        },
+        mDefaultTimeout));
+}
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+TEST_F(FileServiceTests, fetch_verified_blocks_write_until_verified)
+{
+    // Upload content so we have a file we can safely modify.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Hold the file's download so the verified fetch stays in progress.
+    ScopedHeldDownloads hold{{0}};
+
+    // Begin a verified fetch.
+    auto waiter0 = fetchVerified(*file);
+
+    // Try and modify the file while the fetch is in progress.
+    auto content = randomBytes(4_KiB);
+    auto waiter1 = write(ApplicationData(), content.data(), *file, 0, 0, 4_KiB);
+
+    // Neither should complete while the download is held.
+    ASSERT_EQ(waiter0.wait_for(std::chrono::seconds(2)), timeout);
+    ASSERT_EQ(waiter1.wait_for(std::chrono::seconds(0)), timeout);
+
+    // Let the download go.
+    hold.release();
+
+    // The fetch should complete first and successfully.
+    ASSERT_NE(waiter0.wait_for(mDefaultTimeout), timeout);
+    ASSERT_EQ(waiter0.get(), FILE_SUCCESS);
+
+    // And then the write.
+    ASSERT_NE(waiter1.wait_for(mDefaultTimeout), timeout);
+    ASSERT_EQ(waiter1.get(), FILE_SUCCESS);
+
+    // The write dirtied the file and invalidated its verification.
+    ASSERT_TRUE(file->info().dirty());
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // And the file's content reflects both.
+    auto result = execute(read, *file, 0, 4_KiB, NormalReadTag{});
+    ASSERT_EQ(result.errorOr(FILE_SUCCESS), FILE_SUCCESS);
+    ASSERT_EQ(*result, content);
+}
+
+TEST_F(FileServiceTests, fetch_verified_joins_plain_fetch_in_progress)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Record what gets downloaded.
+    const auto scopedRecording = scopedPartialDownloadRecord();
+
+    // Hold the file's download so the plain fetch stays in progress.
+    ScopedHeldDownloads hold{{0}};
+
+    // Begin a plain fetch.
+    auto plain = fetch(*file);
+
+    // Wait until its download has been issued.
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            return !PartialDownloadRecorder::instance().snapshot().empty();
+        },
+        mDefaultTimeout));
+
+    // Begin a verified fetch while the plain fetch is in progress.
+    auto verified = fetchVerified(*file);
+
+    // It shouldn't complete while the download is held.
+    ASSERT_EQ(verified.wait_for(std::chrono::seconds(2)), timeout);
+
+    // Let the download go.
+    hold.release();
+
+    // Both fetches should complete successfully.
+    ASSERT_NE(plain.wait_for(mDefaultTimeout), timeout);
+    ASSERT_EQ(plain.get(), FILE_SUCCESS);
+
+    ASSERT_NE(verified.wait_for(mDefaultTimeout), timeout);
+    ASSERT_EQ(verified.get(), FILE_SUCCESS);
+
+    ASSERT_EQ(file->info().verification(), FileVerification::VERIFIED);
+
+    // The verified fetch joined the plain fetch's download.
+    ASSERT_EQ(PartialDownloadRecorder::instance().snapshot().size(), 1u);
+}
+
+TEST_F(FileServiceTests, fetch_verified_cancelled_on_file_removal)
+{
+    // Upload content so we have a file we can safely remove.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Hold the file's download so the verified fetch stays in progress.
+    ScopedHeldDownloads hold{{0}};
+
+    // Begin a verified fetch.
+    auto waiter = fetchVerified(*file);
+
+    // It shouldn't complete while the download is held.
+    ASSERT_EQ(waiter.wait_for(std::chrono::seconds(2)), timeout);
+
+    // Removing the file from the service cancels the verification.
+    ASSERT_EQ(execute(remove, *file, true), FILE_SUCCESS);
+
+    ASSERT_NE(waiter.wait_for(mDefaultTimeout), timeout);
+    ASSERT_EQ(waiter.get(), FILE_CANCELLED);
+}
+
+TEST_F(FileServiceTests, fetch_verified_cancelled_when_removed_in_cloud)
+{
+    // Upload content so we have a file we can safely remove.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Hold the file's download so the verified fetch stays in progress.
+    ScopedHeldDownloads hold{{0}};
+
+    // Begin a verified fetch.
+    auto waiter = fetchVerified(*file);
+
+    // It shouldn't complete while the download is held.
+    ASSERT_EQ(waiter.wait_for(std::chrono::seconds(2)), timeout);
+
+    // Remove the file from the cloud while the fetch is in progress.
+    ASSERT_EQ(mClient->remove(*handle), API_OK);
+
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            return file->info().removed();
+        },
+        mDefaultTimeout));
+
+    // Purging the node aborts its direct reads, which cancels the
+    // verification without waiting for the held download.
+    ASSERT_NE(waiter.wait_for(mDefaultTimeout), timeout);
+    ASSERT_EQ(waiter.get(), FILE_CANCELLED);
+
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Let any download go.
+    hold.release();
+
+    // The file can't be fetched again, let alone verified.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_REMOVED);
+}
+
+TEST_F(FileServiceTests, fetch_verified_cancelled_on_file_destruction)
+{
+    // Upload content so we have a file we can safely mess with.
+    auto handle = mClient->upload(randomBytes(512_KiB), randomName(), mRootHandle);
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    // Open the file we uploaded.
+    auto file = mClient->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Hold the file's download so the verified fetch stays in progress.
+    ScopedHeldDownloads hold{{0}};
+
+    // Begin a verified fetch, handing our only reference to the file over.
+    auto waiter = fetchVerified(std::move(*file));
+
+    // Destroying the file cancels the verification.
+    ASSERT_NE(waiter.wait_for(mDefaultTimeout), timeout);
+    ASSERT_EQ(waiter.get(), FILE_CANCELLED);
+}
+
+TEST_F(FileServiceTests, fetch_verified_cancelled_on_client_logout)
+{
+    // Create a client that we can safely logout.
+    auto client = CreateClient("file_service_" + randomName());
+    ASSERT_TRUE(client);
+
+    // Log the client in.
+    ASSERT_EQ(client->login(0), API_OK);
+
+    // Upload content so we have a file we can safely mess with.
+    auto handle = client->upload(randomBytes(512_KiB), randomName(), "/z");
+    ASSERT_EQ(handle.errorOr(API_OK), API_OK);
+
+    client->fileService().serviceOptions(DefaultOptions);
+
+    // Open the file we uploaded.
+    auto file = client->fileOpen(*handle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Hold the file's download so the verified fetch stays in progress.
+    ScopedHeldDownloads hold{{0}};
+
+    // Begin a verified fetch.
+    auto waiter = fetchVerified(std::move(*file));
+
+    // Give the File Service a little time to begin the fetch.
+    std::this_thread::sleep_for(std::chrono::milliseconds(256));
+
+    // Log out the client.
+    EXPECT_EQ(client->logout(true), API_OK);
+
+    // The verification should have been cancelled.
+    ASSERT_NE(waiter.wait_for(mDefaultTimeout), timeout);
+    ASSERT_EQ(waiter.get(), FILE_CANCELLED);
+}
+
+TEST_F(FileServiceTests, fetch_verified_fails_on_local_read_error)
+{
+    // Open a file for reading.
+    auto file = mClient->fileOpen(mFileHandle);
+    ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Where is the service storing the file's content?
+    const auto path = mClient->fileService().userFilePath(file->info().id());
+    ASSERT_EQ(path.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
+
+    // Shrink the cache file once the first chunk has been hashed so the
+    // next chunk can't be read.
+    globalMegaTestHooks.onMacGenerationChunkRead = [path = Path(*path).path()](m_off_t)
+    {
+        std::error_code error;
+
+        std::filesystem::resize_file(path, 64_KiB, error);
+    };
+
+    // Verification can't complete.
+    ASSERT_EQ(execute(fetchVerified, *file), FILE_FAILED);
+    ASSERT_EQ(file->info().verification(), FileVerification::UNVERIFIED);
+
+    // Remove our hook so it can't affect other tests.
+    globalMegaTestHooks = MegaTestHooks();
+}
+
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
 TEST_F(FileServiceTests, read_large_succeeds)
 {
     // Try and open our test file.
@@ -4488,6 +5649,7 @@ TEST_F(FileServiceTests, release_file_within_append_callback_succeeds)
             {
                 notifier->set_value(result.errorOr(FILE_SUCCESS));
             },
+            0,
             data.size());
 
         // Return waiter to our caller.
@@ -4556,7 +5718,8 @@ TEST_F(FileServiceTests, release_file_within_fetch_callback_succeeds)
             [file, notifier](auto result)
             {
                 notifier->set_value(result);
-            });
+            },
+            0);
 
         // Return waiter to our caller.
         return notifier->get_future();
@@ -4576,7 +5739,7 @@ TEST_F(FileServiceTests, release_file_within_fetch_barrier_callback_succeeds)
     ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
 
     // Initiate a fetch for all of the file's data.
-    file->fetch([](auto) {});
+    file->fetch([](auto) {}, 0);
 
     // Signal when the fetch completes.
     auto waiter = [file = std::move(*file)]() mutable
@@ -4747,6 +5910,7 @@ TEST_F(FileServiceTests, release_file_within_touch_callback_succeeds)
             {
                 notifier->set_value(result);
             },
+            0,
             0);
 
         return notifier->get_future();
@@ -4931,11 +6095,21 @@ TEST_F(FileServiceTests, remove_local_succeeds)
     auto file = mClient->fileOpen(id);
     ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_FILE_DOESNT_EXIST);
 
-    // Make sure storage space has been recovered.
+    // Make sure storage space has been recovered. The file's storage is only
+    // released when its last reference is dropped, which may happen on a
+    // worker thread shortly after we release ours.
     auto usedAfter = mClient->fileService().storageUsed();
 
-    ASSERT_EQ(usedAfter.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
-    ASSERT_LT(*usedAfter, *usedBefore);
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            usedAfter = mClient->fileService().storageUsed();
+            return usedAfter && *usedAfter < *usedBefore;
+        },
+        mDefaultTimeout))
+        << (usedAfter ? "storage used " + std::to_string(*usedAfter) + " not below " +
+                            std::to_string(*usedBefore) :
+                        std::string("storageUsed() failed: ") + toString(usedAfter.error()));
 }
 
 TEST_F(FileServiceTests, remove_cloud_succeeds)
@@ -5004,11 +6178,21 @@ TEST_F(FileServiceTests, remove_cloud_succeeds)
     auto file = mClient->fileOpen(*handle);
     ASSERT_EQ(file.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_FILE_DOESNT_EXIST);
 
-    // Make sure storage space has been recovered.
+    // Make sure storage space has been recovered. The file's storage is only
+    // released when its last reference is dropped, which may happen on a
+    // worker thread shortly after we release ours.
     auto usedAfter = mClient->fileService().storageUsed();
 
-    ASSERT_EQ(usedAfter.errorOr(FILE_SERVICE_SUCCESS), FILE_SERVICE_SUCCESS);
-    ASSERT_LT(*usedAfter, *usedBefore);
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            usedAfter = mClient->fileService().storageUsed();
+            return usedAfter && *usedAfter < *usedBefore;
+        },
+        mDefaultTimeout))
+        << (usedAfter ? "storage used " + std::to_string(*usedAfter) + " not below " +
+                            std::to_string(*usedBefore) :
+                        std::string("storageUsed() failed: ") + toString(usedAfter.error()));
 }
 
 TEST_F(FileServiceTests, stream_filedescriptor_succeeds)
@@ -6052,9 +7236,36 @@ auto append(const ApplicationData& applicationData,
         {
             notifier->set_value(result);
         },
+        0,
         length);
 
     // Return waiter to our caller.
+    return waiter;
+}
+
+auto appendVerified(const ApplicationData& applicationData,
+                    const void* buffer,
+                    File file,
+                    std::uint64_t length) -> std::future<FileResultOr<FileWriteResult>>
+{
+    // So we can signal when the append has completed.
+    auto notifier = makeSharedPromise<FileResultOr<FileWriteResult>>();
+
+    // So our caller can wait until the append has completed.
+    auto waiter = notifier->get_future();
+
+    // Try and perform the append, verifying the file's content first.
+    file.append(
+        applicationData,
+        buffer,
+        [=](auto result)
+        {
+            notifier->set_value(result);
+        },
+        FILE_APPEND_FLAG_VERIFY,
+        length);
+
+    // Return the waiter to our caller.
     return waiter;
 }
 
@@ -6128,7 +7339,28 @@ auto fetch(File file) -> std::future<FileResult>
         [=](auto result)
         {
             notifier->set_value(result);
-        });
+        },
+        0);
+
+    // Return waiter to our caller.
+    return waiter;
+}
+
+auto fetchVerified(File file) -> std::future<FileResult>
+{
+    // So we can signal when the request has completed.
+    auto notifier = makeSharedPromise<FileResult>();
+
+    // So our caller can wait until the request has completed.
+    auto waiter = notifier->get_future();
+
+    // Execute the verified fetch request.
+    file.fetch(
+        [=](auto result)
+        {
+            notifier->set_value(result);
+        },
+        FILE_FETCH_FLAG_VERIFY);
 
     // Return waiter to our caller.
     return waiter;
@@ -6226,6 +7458,7 @@ auto read(File file,
             // Read remaining content, if any.
             mFile.read(
                 std::bind(&ReadContext::onRead, this, std::move(context), std::placeholders::_1),
+                0,
                 result->mOffset + count,
                 mLength,
                 mTag);
@@ -6270,6 +7503,7 @@ auto read(File file,
     // Kick off the read.
     file.read(
         std::bind(&ReadContext::onRead, context.get(), std::move(context), std::placeholders::_1),
+        0,
         offset,
         length,
         tag);
@@ -6312,9 +7546,52 @@ auto readOnce(File file,
             // Transmit buffer to our waiter.
             notifier->set_value(std::move(buffer));
         },
+        0,
         offset,
         length,
         readTag);
+
+    // Return the waiter to our caller.
+    return waiter;
+}
+
+auto readVerified(File file,
+                  std::uint64_t offset,
+                  std::uint64_t length) -> std::future<FileResultOr<std::string>>
+{
+    // So we can signal when the read has completed.
+    auto notifier = makeSharedPromise<FileResultOr<std::string>>();
+
+    // So our caller can wait until the read has completed.
+    auto waiter = notifier->get_future();
+
+    // Try and perform the read, verifying the file's content first.
+    file.read(
+        [notifier](auto&& result)
+        {
+            // Couldn't read any data.
+            if (!result)
+                return notifier->set_value(unexpected(result.error()));
+
+            std::string buffer;
+
+            // Preallocate necessary buffer space.
+            buffer.resize(result->mLength);
+
+            // Try and copy data into our buffer.
+            auto [count, _] = result->mSource.read(buffer.data(), 0, result->mLength);
+
+            // Couldn't copy all of the data into our buffer.
+            if (count < result->mLength)
+                return notifier->set_value(unexpected(FILE_FAILED));
+
+            // Transmit buffer to our waiter.
+            notifier->set_value(std::move(buffer));
+        },
+        FILE_READ_FLAG_VERIFY,
+        offset,
+        length,
+        NormalReadTag{});
 
     // Return the waiter to our caller.
     return waiter;
@@ -6496,6 +7773,31 @@ auto touch(const ApplicationData& applicationData,
         {
             notifier->set_value(result);
         },
+        0,
+        modified);
+
+    // Return the waiter to our caller.
+    return waiter;
+}
+
+auto touchVerified(const ApplicationData& applicationData,
+                   File file,
+                   std::int64_t modified) -> std::future<FileResult>
+{
+    // So we can notify our waiter when the request completes.
+    auto notifier = makeSharedPromise<FileResult>();
+
+    // So our caller can wait until the request completes.
+    auto waiter = notifier->get_future();
+
+    // Try and touch the file, verifying its content first.
+    file.touch(
+        applicationData,
+        [notifier](FileResult result)
+        {
+            notifier->set_value(result);
+        },
+        FILE_TOUCH_FLAG_VERIFY,
         modified);
 
     // Return the waiter to our caller.
@@ -6505,6 +7807,29 @@ auto touch(const ApplicationData& applicationData,
 FileRangeSet toSet(const FileRangeVector& ranges)
 {
     return FileRangeSet(ranges.begin(), ranges.end());
+}
+
+bool verifiedInDatabase(const LocalPath& databasePath, FileID id)
+{
+    // Convenience.
+    using common::Database;
+
+    // Open the service's database.
+    Database database(logger(), databasePath);
+
+    // Look up the file's verification state.
+    auto query = database.query();
+
+    query = "select verified from files where id = :id";
+
+    query.param(":id").set(id);
+
+    // File isn't in the database.
+    if (!query.execute())
+        return false;
+
+    // Let our caller know whether the file's been verified.
+    return query.field("verified").get<bool>();
 }
 
 auto truncate(const ApplicationData& applicationData,

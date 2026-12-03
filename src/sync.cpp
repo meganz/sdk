@@ -11204,22 +11204,27 @@ bool Sync::resolve_upsync(SyncRow& row,
                     if (displaceNode && mc.versions_disabled)
                     {
                         MegaClient* c = &mc;
-                        mc.movetosyncdebris(displaceNode.get(), isInshare,
+                        mc.movetosyncdebris(
+                            displaceNode.get(),
+                            isInshare,
 
                             // after the old node is out of the way, we wll putnodes
-                            [c, existingUpload, signalPutnodesBegin](NodeHandle, Error){
+                            [c, existingUpload, signalPutnodesBegin](NodeHandle, Error)
+                            {
                                 if (signalPutnodesBegin)
                                     signalPutnodesBegin(*c);
 
                                 existingUpload->sendPutnodesOfUpload(c, NodeHandle());
-                            }, canChangeVault);
+                            },
+                            canChangeVault);
 
                         // putnodes will be executed after or simultaneous with the
                         // move to sync debris
                         return;
                     }
 
-                    // the case where we are making versions, or not displacing something with the same name
+                    // the case where we are making versions, or not displacing something with the
+                    // same name
                     if (signalPutnodesBegin)
                         signalPutnodesBegin(mc);
 

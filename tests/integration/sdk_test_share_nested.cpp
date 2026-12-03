@@ -678,6 +678,85 @@ TEST_F(SdkTestShareNested, ShareCount)
 }
 
 /**
+ * @brief Folder links on folders involved in nested shares
+ *
+ * Nodes inside nested shares carry keys for more than one share handle. A guest
+ * logged into a folder link must pick the key of the link root and decrypt the
+ * whole tree, whatever the order of the keys received.
+ *
+ */
+TEST_F(SdkTestShareNested, FolderLinksOnNestedShares)
+{
+    CASE_info << " start.";
+
+    // Make sharer and sharees contacts.
+    ASSERT_NO_FATAL_FAILURE(
+        inviteTestAccount(sharerIndex, shareeAliceIndex, "Sharer inviting Alice"))
+        << "Failure inviting Alice";
+    ASSERT_NO_FATAL_FAILURE(inviteTestAccount(sharerIndex, shareeBobIndex, "Sharer inviting Bob"))
+        << "Failure inviting Bob";
+
+    if (gManualVerification)
+    {
+        ASSERT_NO_FATAL_FAILURE(verifyContactCredentials(sharerIndex, shareeAliceIndex));
+        ASSERT_NO_FATAL_FAILURE(verifyContactCredentials(sharerIndex, shareeBobIndex));
+    }
+
+    CASE_info << "Share folder \"folderA\" to Alice and subfolder \"folderB\" to Bob.";
+    auto sharerFolderANode = getNodeByPath(FOLDER_A);
+    auto sharerFolderBNode = getNodeByPath(string(FOLDER_A) + "/" + FOLDER_B);
+    ASSERT_TRUE(sharerFolderANode) << "folder \"folderA\" not found.";
+    ASSERT_TRUE(sharerFolderBNode) << "folder \"folderB\" not found.";
+    ASSERT_NO_FATAL_FAILURE(createShareAtoB(sharerFolderANode.get(),
+                                            {sharerIndex, true},
+                                            {shareeAliceIndex, true},
+                                            MegaShare::ACCESS_FULL));
+    ASSERT_NO_FATAL_FAILURE(createShareAtoB(sharerFolderBNode.get(),
+                                            {sharerIndex, true},
+                                            {shareeBobIndex, true},
+                                            MegaShare::ACCESS_FULL));
+
+    ASSERT_TRUE(waitForNodeToBeDecrypted(shareeAliceIndex, sharerFolderANode->getHandle()));
+    ASSERT_TRUE(waitForNodeToBeDecrypted(shareeBobIndex, sharerFolderBNode->getHandle()));
+
+    // Bob's instance is used as the guest logged into the folder links.
+    ASSERT_NO_FATAL_FAILURE(logout(shareeBobIndex, false, maxTimeout));
+
+    const auto checkFolderLink = [this](const std::string& path)
+    {
+        auto sharerNode = getNodeByPath(path);
+        ASSERT_TRUE(sharerNode) << "folder \"" << path << "\" not found.";
+
+        CASE_info << "Create a folder public link for \"" << path << "\" and log into it.";
+        string link = createPublicLink(sharerIndex,
+                                       sharerNode.get(),
+                                       0,
+                                       maxTimeout,
+                                       mApi[sharerIndex].accountDetails->getProLevel() == 0);
+        ASSERT_FALSE(link.empty()) << "Failure exporting \"" << path << "\"";
+
+        auto loginTracker = asyncRequestLoginToFolder(shareeBobIndex, link.c_str());
+        ASSERT_EQ(API_OK, loginTracker->waitForResult()) << "Failed to log into " << link;
+        ASSERT_NO_FATAL_FAILURE(fetchnodes(shareeBobIndex));
+
+        // All nodes in the link must be decrypted and match the sharer's tree.
+        ASSERT_NO_FATAL_FAILURE(matchTree(sharerNode->getHandle(), sharerIndex, shareeBobIndex));
+
+        ASSERT_NO_FATAL_FAILURE(logout(shareeBobIndex, false, maxTimeout));
+    };
+
+    CASE_info << "Folder link on the inner share (its nodes also have keys for the outer share).";
+    ASSERT_NO_FATAL_FAILURE(checkFolderLink(string(FOLDER_A) + "/" + FOLDER_B));
+
+    CASE_info << "Folder link on the outer share (inner nodes also have keys for the inner share).";
+    ASSERT_NO_FATAL_FAILURE(checkFolderLink(FOLDER_A));
+
+    // Restore Bob's session so the account is cleaned up at TearDown.
+    ASSERT_NO_FATAL_FAILURE(login(shareeBobIndex));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(shareeBobIndex));
+}
+
+/**
  * @brief Upload nodes to inshares after a fresh login.
  *
  * It checks if after a fresh login the information from the fetchnodes

@@ -214,6 +214,24 @@ TEST_P(InterfacesWithParam, SetValueSameVersion)
     ASSERT_EQ(attribute->version(), mVersion1);
 }
 
+TEST_P(InterfacesWithParam, ReplaceExpiredValueWithSameVersion)
+{
+    mUser.setAttribute(GetParam(), mValue1, mVersion1);
+    mUser.setAttributeExpired(GetParam());
+
+    std::string value2{"Bar"};
+    mUser.changed = {};
+    auto unchanged = mUser.changed;
+    ASSERT_TRUE(mUser.updateAttributeIfDifferentVersion(GetParam(), value2, mVersion1));
+    ASSERT_NE(memcmp(&mUser.changed, &unchanged, sizeof(mUser.changed)), 0);
+
+    const mega::UserAttribute* attribute = mUser.getAttribute(GetParam());
+    ASSERT_THAT(attribute, testing::NotNull());
+    ASSERT_TRUE(attribute->isValid());
+    ASSERT_NO_FATAL_FAILURE(validateValue(GetParam(), attribute, value2));
+    ASSERT_EQ(attribute->version(), mVersion1);
+}
+
 TEST_P(InterfacesWithParam, SetValueDifferentVersion)
 {
     mUser.setAttribute(GetParam(), mValue1, mVersion1);

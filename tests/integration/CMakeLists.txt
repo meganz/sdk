@@ -24,6 +24,7 @@ target_sources(test_integration
     SdkTestFilter_test.cpp
     SdkTestCreateAccount_test.cpp
     SdkTestTransferStats_test.cpp
+    SdkTestTransferReorder_test.cpp
     sdk_test_user_alerts.cpp
     sdk_test_user_attributes.cpp
     SdkTestSyncRootOperations_test.cpp
@@ -112,6 +113,9 @@ include(benchmark/benchmark.cmake)
 
 # Load WS-upload integration-test module (gated by MEGA_USE_WSUPLOAD).
 include(wsupload/wsupload.cmake)
+
+# Load the upload integrity module (SDK-6795; WS and HTTP uploads).
+include(integrity/integrity.cmake)
 
 # Link with SDKlib
 target_link_libraries(test_integration PRIVATE MEGA::SDKlib)

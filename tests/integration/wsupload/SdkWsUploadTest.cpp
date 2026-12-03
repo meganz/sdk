@@ -17,6 +17,7 @@
 #include "wsupload/headers/SdkWsUploadTest.h"
 
 #include "../stdfs.h"
+#include "integrity/headers/MetaMacCheck.h"
 #include "mega/scoped_helpers.h"
 #include "mega/testhooks.h"
 #include "mega/types.h"
@@ -60,6 +61,12 @@ using namespace std;
 bool fileexists(const std::string& fn);
 
 namespace mega::test::wsupload {
+
+// SDK-6795 strict meta-MAC checks (tests/integration/integrity/headers/MetaMacCheck.h).
+using ::mega::test::integrity::joinLines;
+using ::mega::test::integrity::ScopedMacGapLogWatch;
+using ::mega::test::integrity::ScopedUploadTokenFoldWatch;
+using ::mega::test::integrity::strictMetaMacMatches;
 
 TEST_F(SdkWsUploadTest, SampledByteCorrectness)
 {
@@ -107,6 +114,21 @@ TEST_F(SdkWsUploadTest, SampledByteCorrectness)
     uploadTrackers.reserve(kFileCount);
     auto uploadOptions = makeDefaultUploadOptions();
 
+    // SDK-6820: one file over the ~98.5 MiB fold point is started first, in the same batch as the
+    // small files, so its upload shares the engine with theirs. The small files usually finish
+    // before it folds: the cell covers a folded upload in a multi-file batch, not a fold while
+    // the others send. It is checked by the strict meta-MAC and at the upload-token gate, not
+    // downloaded.
+    constexpr size_t kFoldedFileSize = 128 * 1024 * 1024 + 12345;
+    ScopedUploadTokenFoldWatch foldWatch(*megaApi[0]);
+    const sdk_test::LocalTempFile foldedFile(tmpDir / "byte_sample_folded.bin", kFoldedFileSize);
+    TransferTracker foldedTracker(megaApi[0].get());
+    megaApi[0]->startUpload(foldedFile.getPath().string(),
+                            folder.get(),
+                            nullptr /*cancelToken*/,
+                            &uploadOptions,
+                            &foldedTracker);
+
     for (size_t i = 0; i < kFileCount; ++i)
     {
         uploadTrackers.emplace_back(std::make_unique<TransferTracker>(megaApi[0].get()));
@@ -126,6 +148,13 @@ TEST_F(SdkWsUploadTest, SampledByteCorrectness)
         ASSERT_NE(uploadTrackers[i]->resultNodeHandle, ::mega::INVALID_HANDLE);
         uploadedHandles.push_back(uploadTrackers[i]->resultNodeHandle);
     }
+
+    ASSERT_EQ(foldedTracker.waitForResult(kTimeoutS), API_OK) << "Upload of the folded file failed";
+    EXPECT_TRUE(
+        strictMetaMacMatches(*megaApi[0], foldedTracker.resultNodeHandle, foldedFile.getPath()));
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    EXPECT_TRUE(foldWatch.foldedKeyFor(static_cast<m_off_t>(kFoldedFileSize)));
+#endif
 
     for (size_t i = 0; i < kFileCount; ++i)
     {
@@ -301,6 +330,9 @@ TEST_F(SdkWsUploadTest, ResumeKeepsSerializedWsMetadata)
             megaApi[0]->getNodeByPathOfType(UPFILE.c_str(), rootnode.get(), MegaNode::TYPE_FILE));
     }
     ASSERT_TRUE(cloudNode) << "Upload did not finish after resume";
+
+    // SDK-6795: the resumed upload must not build a node key with missing chunk MACs.
+    EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(UPFILE))));
 }
 
 /**
@@ -439,6 +471,9 @@ TEST_F(SdkWsUploadTest, ModifiedCachedFileStartsFreshSession)
     }
     ASSERT_TRUE(cloudNode) << "Upload did not finish after resuming with a changed local file";
     ASSERT_EQ(cloudNode->getSize(), static_cast<int64_t>(changedFileSize));
+
+    // SDK-6795: the fresh session must build the key of the changed file, with every chunk MAC.
+    EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(UPFILE))));
 }
 
 /**
@@ -571,6 +606,9 @@ TEST_F(SdkWsUploadTest, ModifiedCachedFileStartsFreshSession2)
     }
     ASSERT_TRUE(cloudNode) << "Upload did not finish after resuming with a changed local file";
     ASSERT_EQ(cloudNode->getSize(), static_cast<int64_t>(changedFileSize));
+
+    // SDK-6795: the fresh session must build the key of the changed file, with every chunk MAC.
+    EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(UPFILE))));
 }
 
 /**
@@ -2190,8 +2228,10 @@ TEST_F(SdkWsUploadTest, RetryAfterHandshakeFailureRestartsTransferStart)
 
     ASSERT_TRUE(gotRecoveredSession)
         << "Could not observe WS upload transfer snapshot after recovery";
-    ASSERT_EQ(recoveredSession.wsFileno, activeSession.wsFileno)
-        << "WS upload file number changed across a retry";
+    // SDK-6795: a failed WS upload retires its server slot together with its chunk MACs, so
+    // the retry runs under a fresh file number (a fresh slot) instead of re-feeding the old one.
+    ASSERT_NE(recoveredSession.wsFileno, activeSession.wsFileno)
+        << "the retry re-used the failed attempt's WS file number (server slot)";
 
     // Step 4: finish upload and verify cloud node presence.
     megaApi[0]->setMaxUploadSpeed(-1);
@@ -2213,6 +2253,9 @@ TEST_F(SdkWsUploadTest, RetryAfterHandshakeFailureRestartsTransferStart)
 
     ASSERT_TRUE(uploadedNode)
         << "Upload completed locally but the uploaded node was not visible in the cloud";
+
+    // SDK-6795: the handshake retry must not build a node key with missing chunk MACs.
+    EXPECT_TRUE(strictMetaMacMatches(uploadedNode.get(), fs::absolute(u8path_compat(fileName))));
 }
 
 /**
@@ -2484,6 +2527,9 @@ TEST_F(SdkWsUploadTest, InvalidPinnedSessionDetachedTransferCompletesOnFreshPool
 
     ASSERT_TRUE(cloudNode)
         << "Transfer switched URL but did not complete upload on a fresh pool in time";
+
+    // SDK-6795: the upload completed on a fresh pool must have every chunk MAC.
+    EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(fileName))));
 
     deleteFile(fileName);
 }
@@ -3198,6 +3244,120 @@ TEST_F(SdkWsUploadTest, MultiplePauseResumeCycles)
         megaApi[0]->getNodeByPathOfType(fileName.c_str(), rootnode.get(), MegaNode::TYPE_FILE));
     ASSERT_TRUE(cloudNode) << "Uploaded file not found in cloud";
     ASSERT_EQ(cloudNode->getSize(), static_cast<int64_t>(fileSize));
+
+    // SDK-6795: pause/resume cycles must not lose chunk MACs.
+    EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(fileName))));
+
+    // Step 6 (SDK-6820): one more pause/resume, on an upload whose chunk MACs are already folded
+    // (an upload over ~98.5 MiB folds its contiguous prefix into one condensed entry). The WS cap
+    // is a token bucket that can hold several seconds of budget, so the upload runs at 20 MiB/s up
+    // to 90 MiB and the cap then drops to 2 MiB/s, which empties the bucket: the fold and the
+    // pause then land well before the end (about 15 s of tail). After the pause the upload must
+    // still be unfinished and folded, and must resume without a restart from byte 0; its node key
+    // must hold the file's meta-MAC, built from the folded map. The file has random content, so
+    // every chunk has its own MAC.
+    static constexpr size_t kFoldedFileSize = 128 * 1024 * 1024 + 4321;
+    static constexpr m_off_t kSlowFrom = 90 * 1024 * 1024;
+    const std::string foldedName =
+        "ws_multi_pause_resume_folded_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin";
+    const sdk_test::LocalTempFile foldedFile(fs::absolute(u8path_compat(foldedName)),
+                                             kFoldedFileSize);
+
+    // Progress and fold state of the upload, read on the client thread.
+    struct FoldedUploadState
+    {
+        bool found = false;
+        bool folded = false;
+        m_off_t progress = 0;
+    };
+
+    const auto foldedUploadState = [this]()
+    {
+        FoldedUploadState state;
+        const bool ran = runOnClientThreadWithResult<FoldedUploadState>(
+            *megaApi[0],
+            state,
+            5,
+            [](::mega::MegaClient* client, std::shared_ptr<std::promise<FoldedUploadState>> promise)
+            {
+                FoldedUploadState s;
+                if (client)
+                {
+                    for (const auto& entry: client->multi_transfers[PUT])
+                    {
+                        const Transfer* const t = entry.second;
+                        if (t && t->size == static_cast<m_off_t>(kFoldedFileSize))
+                        {
+                            s.found = true;
+                            s.folded = t->chunkmacs.hasCondensedPrefix();
+                            s.progress = t->progresscompleted;
+                            break;
+                        }
+                    }
+                }
+                promise->set_value(s);
+            });
+        return ran ? state : FoldedUploadState{};
+    };
+
+    ScopedUploadTokenFoldWatch foldWatch(*megaApi[0]);
+    megaApi[0]->setMaxUploadSpeed(20 * 1024 * 1024);
+    TransferTracker foldedTracker(megaApi[0].get());
+    auto unpauseUploads = makeScopedDestructor(
+        [this]()
+        {
+            megaApi[0]->pauseTransfers(false, MegaTransfer::TYPE_UPLOAD);
+        });
+    megaApi[0]->startUpload(foldedFile.getPath().string(),
+                            rootnode.get(),
+                            nullptr,
+                            &uploadOptions,
+                            &foldedTracker);
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return foldedTracker.finished || foldedUploadState().progress >= kSlowFrom;
+        },
+        600000))
+        << "The upload did not reach " << kSlowFrom << " bytes";
+    ASSERT_FALSE(foldedTracker.finished) << "The upload finished before the slow phase";
+    megaApi[0]->setMaxUploadSpeed(2 * 1024 * 1024);
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return foldedTracker.finished || foldedUploadState().folded;
+        },
+        600000))
+        << "The upload's chunk MACs were not folded";
+    ASSERT_FALSE(foldedTracker.finished) << "The upload finished before it could be paused folded";
+
+    megaApi[0]->pauseTransfers(true, MegaTransfer::TYPE_UPLOAD);
+    ASSERT_TRUE(WaitFor(
+        [this]()
+        {
+            return megaApi[0]->areTransfersPaused(MegaTransfer::TYPE_UPLOAD);
+        },
+        10000))
+        << "Pause of the folded upload was not observed";
+    WaitMillisec(1500);
+    const FoldedUploadState paused = foldedUploadState();
+    LOG_info << "[SdkWsUploadMultiplePauseResumeCycles] folded upload paused at progress="
+             << paused.progress << " of " << kFoldedFileSize << " folded=" << paused.folded;
+    ASSERT_FALSE(foldedTracker.finished) << "The upload finished while paused";
+    ASSERT_TRUE(paused.found && paused.folded) << "Chunk MACs not folded while paused";
+    megaApi[0]->setMaxUploadSpeed(-1);
+    megaApi[0]->pauseTransfers(false, MegaTransfer::TYPE_UPLOAD);
+
+    ASSERT_EQ(foldedTracker.waitForResult(240), API_OK)
+        << "The folded upload did not complete after its pause/resume";
+    EXPECT_TRUE(
+        strictMetaMacMatches(*megaApi[0], foldedTracker.resultNodeHandle, foldedFile.getPath()));
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    EXPECT_TRUE(foldWatch.foldedKeyFor(static_cast<m_off_t>(kFoldedFileSize)));
+    EXPECT_TRUE(foldWatch.neverRestarted(static_cast<m_off_t>(kFoldedFileSize)))
+        << "The paused upload was restarted from byte 0 instead of resuming its folded map";
+#endif
 }
 
 /**
@@ -3422,6 +3582,14 @@ TEST_F(SdkWsUploadTest, PauseOneTransferNotBlockOthersInSamePool)
     const auto resultB = trackerB.waitForResult(420);
     ASSERT_EQ(resultB, API_OK)
         << "Transfer B did not complete. " << transferDiagnostics(idB, fileB);
+
+    // SDK-6795: pausing one transfer must not lose chunk MACs of either.
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerA.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileA))));
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerB.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileB))));
 }
 
 /**
@@ -4030,6 +4198,20 @@ TEST_F(SdkWsUploadTest, RepeatedPauseResumeMixedPools)
     const auto resultB2 = trackerB2.waitForResult(300);
     ASSERT_EQ(resultB2, API_OK)
         << "Transfer B2 did not complete. " << transferDiagnostics(idB2, fileB2);
+
+    // SDK-6795: repeated pause/resume across pools must not lose chunk MACs.
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerA1.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileA1))));
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerA2.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileA2))));
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerB1.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileB1))));
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerB2.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileB2))));
 }
 
 /**
@@ -4310,6 +4492,1644 @@ TEST_F(SdkWsUploadTest, RepeatedPauseResumeMixedPoolsStress)
     ASSERT_EQ(trackerA2.waitForResult(300), API_OK) << "A2 did not complete";
     ASSERT_EQ(trackerB1.waitForResult(300), API_OK) << "B1 did not complete";
     ASSERT_EQ(trackerB2.waitForResult(300), API_OK) << "B2 did not complete";
+
+    // SDK-6795: repeated pause/resume across pools must not lose chunk MACs.
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerA1.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileA1))));
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerA2.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileA2))));
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerB1.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileB1))));
+    EXPECT_TRUE(strictMetaMacMatches(*megaApi[0],
+                                     trackerB2.resultNodeHandle,
+                                     fs::absolute(u8path_compat(fileB2))));
+}
+
+// =================================================================================================
+// SDK-6515 (DESKTOP-APP-610): quit-path cells. MEGAsync quits by deleting its two MegaApi objects
+// (the uploader first) with WS uploads in flight and no logout. On Windows a pool worker is then
+// blocked inside Schannel's curl_ws_send(), which sends the whole frame or fails and has no stop
+// check, so the 3 s quiesce in wsLocallogoutCleanup fails and the engine is leaked; the second
+// ~CurlHttpIO then runs curl_global_cleanup() (Curl_pSecFn = NULL) and the orphan's next
+// EncryptMessage faults at 0xC8. The cells below drive exactly that order through the test seams
+// onWsSendBoundaryForTesting (a worker parked at the send boundary is in the same engine state as
+// one blocked inside a Windows send), onCurlGlobalCleanup and onWsEngineQuiesceOutcome, plus a
+// loopback CONNECT relay (sdk_test::TcpConnectRelay) for a real blocked TLS send.
+//
+// Verdict: on every platform the oracle is the ~CurlHttpIO seam (curl_global_cleanup() must not
+// run once an engine leaked). On an unfixed Windows build the unparked orphan additionally crashes
+// the process with 0xC0000005, which the --INSTANCES runner reports as "CRASHED (exit code ...)".
+//
+// R-9 (user ruling 2026-11-10): every premise or oracle miss fails loudly, with ONE exception. The
+// premise "the last ~CurlHttpIO event leaves remainingInstances == 0" is process-global; in a
+// shared process (Jenkins --sequence runs the whole suite in one process) earlier tests' MegaApi
+// objects are still alive, so the cell reclaims its accounts and GTEST_SKIPs loudly instead.
+// =================================================================================================
+namespace
+{
+
+constexpr int kCurlOk = 0; // CURLE_OK (the tests do not include curl/curl.h)
+constexpr int kCurlSendError = 55; // CURLE_SEND_ERROR
+constexpr int kCurlAgain = 81; // CURLE_AGAIN
+// Big enough that a WS connection completes one send and starts another before the upload ends.
+constexpr std::size_t kQuitCellFileSize = 32 * 1024 * 1024;
+constexpr const char* kSharedProcessSkip =
+    "shared process (--sequence): premise unavailable, run with --INSTANCES";
+
+std::int64_t steadyNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string uniqueUploadName(const std::string& prefix)
+{
+    return prefix + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+           ".bin";
+}
+
+// Releases a parked send exactly once: explicitly, or on scope exit (an early ASSERT return), so a
+// parked worker never sits out its 120 s wedge guard.
+class ParkGate
+{
+public:
+    ParkGate() = default;
+    ParkGate(const ParkGate&) = delete;
+    ParkGate& operator=(const ParkGate&) = delete;
+
+    ~ParkGate()
+    {
+        release();
+    }
+
+    std::shared_future<void> future() const
+    {
+        return mFuture;
+    }
+
+    void release()
+    {
+        if (!mReleased)
+        {
+            mReleased = true;
+            mPromise.set_value();
+        }
+    }
+
+private:
+    std::promise<void> mPromise;
+    std::shared_future<void> mFuture{mPromise.get_future().share()};
+    bool mReleased{false};
+};
+
+// What the onWsSendBoundaryForTesting seam saw. Shared-owned: the hook holds a copy, so a worker
+// inside the hook when the cell ends (an orphan of a leaked engine) never touches a dead object.
+struct SendBoundaryState
+{
+    // Per pool worker thread: one WsConn lives as long as its worker and re-handshakes in place,
+    // so connection age is counted from the worker's latest handshake (onWsHandshake fires on the
+    // handshaking worker; parallel handshakes are on by default). Without one, from its first send.
+    struct WorkerCensus
+    {
+        std::thread::id worker;
+        std::int64_t epochStartMs{-1};
+        bool epochFromHandshake{false};
+        int handshakes{0};
+        std::int64_t maxOkAgeMs{0}; // oldest connection age at which a send still succeeded
+        std::vector<std::pair<int, std::int64_t>> failures; // (CURLcode, connection age in ms)
+    };
+
+    // Park configuration: set before the hook is installed, read-only afterwards.
+    bool parkEnabled{false};
+    std::shared_future<void> release;
+
+    mutable std::mutex mutex;
+    std::set<const void*> connsWithOk; // guarded by mutex
+    std::set<const void*> pendingSends; // "before" seen, "after" not yet; guarded by mutex
+    std::vector<WorkerCensus> census; // guarded by mutex
+    const void* parkedConn{nullptr}; // guarded by mutex
+
+    std::atomic<bool> parked{false};
+    std::atomic<bool> parkReturned{false};
+    std::atomic<bool> orphanAfterSeen{false};
+    std::atomic<int> orphanRes{-1};
+    std::atomic<int> befores{0};
+    std::atomic<int> afterOk{0};
+    std::atomic<int> afterFailed{0};
+
+    WorkerCensus& censusForThisThread() // mutex held
+    {
+        const auto self = std::this_thread::get_id();
+        for (auto& c: census)
+        {
+            if (c.worker == self)
+            {
+                return c;
+            }
+        }
+        census.push_back(WorkerCensus{});
+        census.back().worker = self;
+        return census.back();
+    }
+
+    // onWsHandshake: a new connection epoch for the calling (handshaking) thread.
+    void onHandshake()
+    {
+        std::lock_guard<std::mutex> g(mutex);
+        auto& c = censusForThisThread();
+        c.epochStartMs = steadyNowMs();
+        c.epochFromHandshake = true;
+        ++c.handshakes;
+    }
+
+    void onBoundary(const void* conn, bool afterSend, int res)
+    {
+        const std::int64_t now = steadyNowMs();
+        if (!afterSend)
+        {
+            befores.fetch_add(1);
+            bool parkThisCall = false;
+            {
+                std::lock_guard<std::mutex> g(mutex);
+                pendingSends.insert(conn);
+                auto& c = censusForThisThread();
+                if (c.epochStartMs < 0)
+                {
+                    c.epochStartMs = now;
+                    c.epochFromHandshake = false;
+                }
+                // Park the first send on a connection that has already completed one, so the TLS
+                // stream sizes are cached and the next Schannel call is EncryptMessage (0xC8).
+                if (parkEnabled && !parked.load() && connsWithOk.count(conn))
+                {
+                    parkedConn = conn;
+                    parked.store(true);
+                    parkThisCall = true;
+                }
+            }
+            if (parkThisCall)
+            {
+                // The park: this worker now sits where a Windows Schannel send blocks (upload
+                // mutex released, live easy handle, no stop check). The bound is a wedge guard.
+                (void)release.wait_for(std::chrono::seconds(120));
+                parkReturned.store(true);
+            }
+            return;
+        }
+
+        std::lock_guard<std::mutex> g(mutex);
+        pendingSends.erase(conn);
+        auto& c = censusForThisThread();
+        if (res == kCurlOk)
+        {
+            afterOk.fetch_add(1);
+            connsWithOk.insert(conn);
+            if (c.epochStartMs >= 0)
+            {
+                c.maxOkAgeMs = std::max(c.maxOkAgeMs, now - c.epochStartMs);
+            }
+        }
+        else if (res != kCurlAgain)
+        {
+            afterFailed.fetch_add(1);
+            c.failures.emplace_back(res, c.epochStartMs >= 0 ? now - c.epochStartMs : -1);
+            c.epochStartMs = -1;
+        }
+        if (conn == parkedConn && parkReturned.load())
+        {
+            orphanRes.store(res);
+            orphanAfterSeen.store(true);
+        }
+    }
+
+    std::size_t pendingCount() const
+    {
+        std::lock_guard<std::mutex> g(mutex);
+        return pendingSends.size();
+    }
+};
+
+// One onCurlGlobalCleanup event, with the send state at that moment.
+struct CleanupEvent
+{
+    int remainingInstances{-1};
+    bool performed{false};
+    bool parkHeld{false}; // a parked send had not returned yet
+    std::size_t pendingSends{0}; // sends that had not returned yet
+};
+
+// Installs the three seams a quit cell observes and clears them on destruction.
+class QuitCellHooks
+{
+public:
+    explicit QuitCellHooks(bool park, std::shared_future<void> release = {})
+    {
+        mSend->parkEnabled = park;
+        mSend->release = std::move(release);
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsSendBoundaryForTesting =
+            [send = mSend](const void* conn, bool afterSend, int res)
+        {
+            send->onBoundary(conn, afterSend, res);
+        };
+        globalMegaTestHooks.onCurlGlobalCleanup =
+            [send = mSend, log = mLog](int remaining, bool performed)
+        {
+            CleanupEvent e;
+            e.remainingInstances = remaining;
+            e.performed = performed;
+            e.parkHeld = send->parked.load() && !send->parkReturned.load();
+            e.pendingSends = send->pendingCount();
+            std::lock_guard<std::mutex> lg(log->mutex);
+            log->cleanups.push_back(e);
+        };
+        globalMegaTestHooks.onWsEngineQuiesceOutcome =
+            [log = mLog](bool quiesced, int liveWorkers, std::int64_t /*elapsedMs*/)
+        {
+            std::lock_guard<std::mutex> lg(log->mutex);
+            log->quiesce.emplace_back(quiesced, liveWorkers);
+        };
+    }
+
+    QuitCellHooks(const QuitCellHooks&) = delete;
+    QuitCellHooks& operator=(const QuitCellHooks&) = delete;
+
+    ~QuitCellHooks()
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsSendBoundaryForTesting = {};
+        globalMegaTestHooks.onCurlGlobalCleanup = {};
+        globalMegaTestHooks.onWsEngineQuiesceOutcome = {};
+    }
+
+    SendBoundaryState& send() const
+    {
+        return *mSend;
+    }
+
+    std::shared_ptr<SendBoundaryState> sendState() const
+    {
+        return mSend;
+    }
+
+    std::vector<CleanupEvent> cleanups() const
+    {
+        std::lock_guard<std::mutex> g(mLog->mutex);
+        return mLog->cleanups;
+    }
+
+    // (quiesced, liveWorkers) per wsLocallogoutCleanup that had an engine, in order.
+    std::vector<std::pair<bool, int>> quiesceOutcomes() const
+    {
+        std::lock_guard<std::mutex> g(mLog->mutex);
+        return mLog->quiesce;
+    }
+
+private:
+    struct Log
+    {
+        std::mutex mutex;
+        std::vector<CleanupEvent> cleanups;
+        std::vector<std::pair<bool, int>> quiesce;
+    };
+
+    std::shared_ptr<SendBoundaryState> mSend{std::make_shared<SendBoundaryState>()};
+    std::shared_ptr<Log> mLog{std::make_shared<Log>()};
+};
+
+// The MEGAsync quit path: delete the MegaApi WITHOUT logging out first (releaseMegaApi logs out,
+// which changes the path under test). ~MegaApiImpl -> ~MegaClient -> locallogout(false, true) ->
+// wsLocallogoutCleanup, then delete httpio -> ~CurlHttpIO.
+void quitApi(SdkTest& t, unsigned i)
+{
+    t.megaApi[i].reset();
+    t.mApi[i].megaApi = nullptr;
+}
+
+bool hasPendingUploads(MegaApi& api)
+{
+    std::unique_ptr<MegaTransferList> uploads{api.getTransfers(MegaTransfer::TYPE_UPLOAD)};
+    return uploads && uploads->size() > 0;
+}
+
+// Cancel uploads until they are really gone: a single cancelTransfers can race the transfer-cache
+// restore of a resumed session (the drain-until-empty pattern of 0f57c95a62, SDK-6565).
+void drainUploads(SdkTest& t, unsigned i)
+{
+    MegaApi& api = *t.megaApi[i];
+    (void)SdkTest::WaitFor(
+        [&api]()
+        {
+            return hasPendingUploads(api);
+        },
+        5000);
+    // Gone means: still empty 2 s after the last cancel (the restore may land late).
+    bool gone = false;
+    for (int round = 0; round < 3 && !gone; ++round)
+    {
+        gone = SdkTest::WaitFor(
+            [&t, &api, i]()
+            {
+                (void)t.synchronousCancelTransfers(i, MegaTransfer::TYPE_UPLOAD);
+                return !hasPendingUploads(api);
+            },
+            30000);
+        if (gone)
+        {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            gone = !hasPendingUploads(api);
+        }
+    }
+    EXPECT_TRUE(gone) << "api " << i
+                      << ": the restored upload was still alive after cancelTransfers";
+}
+
+// Re-create slot i on the same local cache and resume its session: the quit path did no server
+// logout. Mandatory after quitApi: SdkTest::TearDown's account restorers dereference megaApi[i].
+void reclaimApi(SdkTest& t, unsigned i, const char* session)
+{
+    ASSERT_NO_FATAL_FAILURE(t.configureTestInstance(i, {}, {}, /*checkCredentials*/ false));
+    ASSERT_NO_FATAL_FAILURE(t.resumeSession(session, i));
+    ASSERT_NO_FATAL_FAILURE(t.fetchnodes(i));
+    drainUploads(t, i);
+}
+
+// Route api i's HTTPS/WSS traffic through the relay and prove it took effect: the proxy address
+// is resolved asynchronously, so issue a request and wait for its CONNECT tunnel.
+void routeThroughRelay(SdkTest& t, unsigned i, const sdk_test::TcpConnectRelay& relay)
+{
+    MegaProxy proxy;
+    proxy.setProxyType(MegaProxy::PROXY_CUSTOM);
+    proxy.setProxyURL(relay.proxyUrl().c_str());
+    RequestTracker setProxy(t.megaApi[i].get());
+    t.megaApi[i]->setProxySettings(&proxy, &setProxy);
+    ASSERT_EQ(setProxy.waitForResult(), API_OK) << "setProxySettings(" << relay.proxyUrl() << ")";
+    const std::size_t tunnelsBefore = relay.tunnelCount();
+    RequestTracker probe(t.megaApi[i].get());
+    t.megaApi[i]->getAccountDetails(&probe);
+    EXPECT_EQ(probe.waitForResult(), API_OK) << "account details through the relay";
+    ASSERT_TRUE(SdkTest::WaitFor(
+        [&relay, tunnelsBefore]()
+        {
+            return relay.tunnelCount() > tunnelsBefore;
+        },
+        30000))
+        << "no CONNECT tunnel through the relay at " << relay.proxyUrl()
+        << ": the custom proxy did not take effect";
+}
+
+void routeDirect(MegaApi& api)
+{
+    MegaProxy proxy;
+    proxy.setProxyType(MegaProxy::PROXY_NONE);
+    RequestTracker rt(&api);
+    api.setProxySettings(&proxy, &rt);
+    (void)rt.waitForResult();
+}
+
+std::string joinTargets(const std::vector<std::string>& targets)
+{
+    std::string out;
+    for (const auto& t: targets)
+    {
+        out += (out.empty() ? "" : ",") + t;
+    }
+    return out;
+}
+
+// Premises + oracle shared by the quit cells whose leak is forced (a parked or blocked send).
+// expectedEvents: one ~CurlHttpIO per MegaApi the cell owns. Skipped by the caller under R-9.
+void expectLeakAndNoGlobalCleanup(const char* cell,
+                                  const std::vector<CleanupEvent>& events,
+                                  const std::vector<std::pair<bool, int>>& outcomes,
+                                  std::size_t expectedEvents,
+                                  bool requireParkHeld)
+{
+    ASSERT_FALSE(outcomes.empty())
+        << cell << ": PREMISE BROKEN: wsLocallogoutCleanup never reported a quiesce outcome";
+    EXPECT_FALSE(outcomes.front().first)
+        << cell << ": PREMISE BROKEN: the engine quiesced, so nothing leaked (vacuous oracle)";
+    EXPECT_GE(outcomes.front().second, 1)
+        << cell << ": PREMISE BROKEN: no live worker at the end of the quiesce";
+    ASSERT_EQ(events.size(), expectedEvents)
+        << cell << ": the ~CurlHttpIO seam fired " << events.size() << " times; one per MegaApi "
+        << "the cell owns was expected (the build must not define DONT_RELEASE_HTTPIO)";
+    for (std::size_t k = 0; k < events.size(); ++k)
+    {
+        EXPECT_EQ(events[k].remainingInstances, static_cast<int>(events.size() - 1 - k))
+            << cell << ": PREMISE BROKEN: unexpected CurlHttpIO count at event " << k;
+    }
+    if (requireParkHeld)
+    {
+        EXPECT_TRUE(events.back().parkHeld)
+            << cell << ": PREMISE BROKEN: the parked send returned before the last ~CurlHttpIO";
+    }
+    else
+    {
+        EXPECT_GT(events.back().pendingSends, 0u)
+            << cell << ": PREMISE BROKEN: no send was still blocked at the last ~CurlHttpIO";
+    }
+    const std::string why =
+        "curl_global_cleanup() ran while a WS upload engine leaked at locallogout still owns a "
+        "live libcurl handle; on Windows/Schannel the orphan's next SSPI call (EncryptMessage) "
+        "dereferences the NULLed Curl_pSecFn - SDK-6515";
+    EXPECT_FALSE(events.back().performed) << cell << ": " << why;
+}
+
+} // namespace
+
+/**
+ * @brief SDK-6515: a WS upload engine leaked at locallogout (a worker parked in a blocking file
+ * read) still owns a live libcurl easy handle. Destroying the last MegaApi — and with it the
+ * process's last CurlHttpIO — must therefore NOT run curl_global_cleanup(): the orphan's later
+ * ~WsConn, which destroys its libcurl handles, would run against a torn-down TLS backend, and on
+ * Windows curl_global_cleanup() also WSACleanup()s under any socket call the orphan is parked in
+ * (it NULLs Curl_pSecFn, which Schannel then dereferences unguarded: an access violation the next
+ * time the orphan calls SSPI). Nothing is freed observably on Linux/OpenSSL, so the oracle
+ * is the ordering seam in ~CurlHttpIO, not a crash.
+ *
+ * Both premises are checked (non-fatally, so the account reclaim below always runs) BEFORE the
+ * oracle, because a vacuous run would otherwise fail AFTER the fix and blame
+ * curl_global_cleanup() while the product is correct:
+ *  - remainingInstances == 0 proves this really was the process's last CurlHttpIO;
+ *  - the stuck read has NOT returned, which proves the intentional-leak branch ran: the parked
+ *    worker is still counted in mLiveWorkerThreads for the whole 3 s quiesce window
+ *    (WsPool::poolWorkerThread), so UploadEngine::workersQuiesced() cannot have been true.
+ *
+ * Unparking the reader afterwards is safe: readData re-checks mEngineStopping — a pointer into
+ * the leaked-ALIVE engine — immediately after the seam and bails as an interrupted read without
+ * ever touching the destroyed MegaClient (S12 Cluster-E, ws_upload_file.cpp).
+ */
+TEST_F(SdkWsUploadTest, LeakedEngineOutlivesCurlGlobalCleanup)
+{
+    LOG_info << "___TEST SdkWsUploadLeakedEngineOutlivesCurlGlobalCleanup___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    const std::string fileName =
+        "ws_leakedengine_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin";
+    ASSERT_TRUE(createFileWithSize(fileName, kWsUploadDefaultFileSize, "F"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+
+    // State the parked worker touches must outlive this body, so it is shared-owned. A copied
+    // shared_future owns its own state and ~promise abandons that state, so the single
+    // set_value() below doubles as an early-ASSERT-return release and can never be armed twice.
+    std::promise<void> releaseReader;
+    const std::shared_future<void> released = releaseReader.get_future().share();
+    const auto blockedReads = std::make_shared<std::atomic<int>>(0);
+    const auto readReturned = std::make_shared<std::atomic<bool>>(false);
+    // The ~CurlHttpIO seam fires on THIS thread, inside releaseMegaApi(0) below.
+    std::atomic<int> seamEvents{0};
+    std::atomic<int> remainingInstances{-1};
+    std::atomic<bool> cleanupPerformed{false};
+    // Declared after everything the hooks reference, so it destructs before them: the hooks are
+    // cleared while their captures are still alive.
+    auto clearWsHooks = makeScopedDestructor(
+        []()
+        {
+            std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+            globalMegaTestHooks.onWsUploadBlockingReadForTesting = {};
+            globalMegaTestHooks.onCurlGlobalCleanup = {};
+        });
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsUploadBlockingReadForTesting =
+            [blockedReads, readReturned, released](std::uint32_t)
+        {
+            // Only the FIRST read parks (simulated stuck syscall).
+            if (blockedReads->fetch_add(1) == 0)
+            {
+                (void)released.wait_for(std::chrono::seconds(120)); // bound = wedge guard only
+                readReturned->store(true);
+            }
+        };
+        globalMegaTestHooks.onCurlGlobalCleanup =
+            [&seamEvents, &remainingInstances, &cleanupPerformed](int remaining, bool performed)
+        {
+            if (seamEvents.fetch_add(1) == 0) // latch the FIRST event
+            {
+                remainingInstances.store(remaining);
+                cleanupPerformed.store(performed);
+            }
+        };
+    }
+
+    std::unique_ptr<char[]> session;
+    {
+        std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        session.reset(dumpSession());
+        ASSERT_TRUE(session);
+        TransferTracker upload(megaApi[0].get()); // ~TransferTracker needs a live megaApi[0]
+        auto uploadOptions = makeDefaultUploadOptions();
+        megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, &upload);
+        ASSERT_TRUE(WaitFor(
+            [blockedReads]()
+            {
+                return blockedReads->load() >= 1;
+            },
+            30000))
+            << "The blocking-read seam never fired (no WS read attempt)";
+        // The worker is parked holding a live easy handle, so the 3 s quiesce fails and
+        // wsLocallogoutCleanup takes the intentional-leak branch.
+        ASSERT_NO_FATAL_FAILURE(locallogout());
+    }
+    // ~MegaApiImpl -> delete httpio -> ~CurlHttpIO while the orphan is still parked.
+    ASSERT_NO_FATAL_FAILURE(releaseMegaApi(0));
+
+    // R-9 (user ruling 2026-11-10): remainingInstances is process-global. In a shared process
+    // (Jenkins --sequence runs the whole suite in one process) earlier tests' MegaApi objects are
+    // still alive, so the premise is unavailable: reclaim, then skip loudly. Any other miss fails.
+    const bool sharedProcess = seamEvents.load() == 1 && remainingInstances.load() > 0;
+    if (!sharedProcess)
+    {
+        EXPECT_EQ(seamEvents.load(), 1)
+            << "the ~CurlHttpIO ordering seam fired " << seamEvents.load()
+            << " times; exactly 1 expected — this cell must own the only MegaApi (hence the only "
+               "CurlHttpIO) in the process, and the build must not define DONT_RELEASE_HTTPIO "
+               "(megaapi_impl.cpp), which skips `delete httpio` entirely";
+        EXPECT_EQ(remainingInstances.load(), 0)
+            << "PREMISE BROKEN: " << remainingInstances.load()
+            << " CurlHttpIO instances were still live, so this was not the process's last one and "
+               "the oracle below would be vacuous";
+        EXPECT_FALSE(readReturned->load())
+            << "PREMISE BROKEN: the stuck read returned before the last ~CurlHttpIO, so the engine "
+               "may have quiesced and the intentional-leak branch may never have run — SDK-6515";
+        EXPECT_FALSE(cleanupPerformed.load())
+            << "curl_global_cleanup() ran while a WS upload engine leaked at locallogout still "
+               "owns a live libcurl easy handle: the orphan's deferred libcurl teardown now runs "
+               "against a torn-down TLS backend (an access violation on its next SSPI call on "
+               "Schannel) — SDK-6515";
+    }
+    LOG_info << "[LeakedEngineOutlivesCurlGlobalCleanup] blockedReads=" << blockedReads->load()
+             << " remainingInstances=" << remainingInstances.load()
+             << " cleanupPerformed=" << cleanupPerformed.load()
+             << " sharedProcess=" << sharedProcess;
+
+    // Unpark the orphan and let its read return BEFORE the reclaim below re-initialises libcurl:
+    // on an unfixed Windows build its libcurl teardown against the torn-down TLS backend is the
+    // access violation this cell exists to provoke, and a new CurlHttpIO would repopulate
+    // Curl_pSecFn first. The seam assertions above are the verdict on every platform.
+    releaseReader.set_value();
+    const bool readDone = WaitFor(
+        [readReturned]()
+        {
+            return readReturned->load();
+        },
+        30000);
+    EXPECT_TRUE(readDone) << "the parked read never returned after the unpark";
+    // A leaked engine's threads are unjoinable: a bounded moment for the orphan to reach ~WsConn.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    // Reclaim the account: releaseMegaApi(0) skipped its logout branch (already locally logged
+    // out), and SdkTest::TearDown clears mAccountsRestorer BEFORE Cleanup() — that restorer
+    // dereferences *megaApi[0]. Leaving index 0 released would both leak a server session on
+    // the shared test account and null-deref teardown on any account that was not free already.
+    ASSERT_NO_FATAL_FAILURE(configureTestInstance(0, {}, {}, /*checkCredentials*/ false));
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get()));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+    drainUploads(*this, 0);
+    if (sharedProcess)
+    {
+        LOG_err << "[LeakedEngineOutlivesCurlGlobalCleanup] " << kSharedProcessSkip;
+        GTEST_SKIP() << kSharedProcessSkip;
+    }
+}
+
+/**
+ * @brief SDK-6515 C0 (attribution control for C3): a WS upload through the loopback CONNECT
+ * relay completes. If this fails, the relay or the custom-proxy plumbing is broken, and C3's
+ * verdicts are void.
+ */
+TEST_F(SdkWsUploadTest, UploadThroughConnectRelay)
+{
+    LOG_info << "___TEST SdkWsUploadUploadThroughConnectRelay___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    constexpr std::size_t kFileSize = 2 * 1024 * 1024;
+    const std::string fileName = uniqueUploadName("ws_relay_");
+    ASSERT_TRUE(createFileWithSize(fileName, kFileSize, "R")) << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+
+    sdk_test::TcpConnectRelay relay;
+    ASSERT_TRUE(relay.listening()) << "the loopback CONNECT relay could not listen";
+    auto restoreDirect = makeScopedDestructor(
+        [this]()
+        {
+            if (megaApi[0])
+            {
+                routeDirect(*megaApi[0]);
+            }
+        });
+    ASSERT_NO_FATAL_FAILURE(routeThroughRelay(*this, 0, relay));
+
+    QuitCellHooks hooks(/*park*/ false);
+    std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+    ASSERT_TRUE(rootnode);
+    TransferTracker upload(megaApi[0].get());
+    auto uploadOptions = makeDefaultUploadOptions();
+    megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, &upload);
+    ASSERT_EQ(upload.waitForResult(300), API_OK) << "upload through the relay did not complete";
+
+    LOG_info << "[SDK-6515][UploadThroughConnectRelay] wsSendsOk=" << hooks.send().afterOk.load()
+             << " tunnels=" << relay.tunnelCount() << " clientBytes=" << relay.clientBytes()
+             << " rejected=" << relay.rejectedCount()
+             << " targets=" << joinTargets(relay.connectTargets());
+    EXPECT_GE(hooks.send().afterOk.load(), 1)
+        << "no WS send was observed: the upload did not use the WS lane";
+    EXPECT_GE(relay.clientBytes(), static_cast<std::uint64_t>(kFileSize))
+        << "the upload's bytes did not flow through the relay";
+}
+
+/**
+ * @brief SDK-6515 C1, the field shape of DESKTOP-APP-610: two MegaApi (MEGAsync's main uploader
+ * and its folders instance), a WS worker of the uploader parked at the send boundary, and both
+ * deleted by the quit path, the uploader first. The uploader's ~MegaClient leaks its engine (the
+ * parked worker keeps the 3 s quiesce from succeeding); the second deletion is the process's last
+ * ~CurlHttpIO and must NOT run curl_global_cleanup().
+ *
+ * RED on an unfixed build: the last cleanup event has performed=1 on every platform; on Windows
+ * the unparked worker's next EncryptMessage then faults at Curl_pSecFn+0xC8 (x86: +0x64) and the
+ * process dies with 0xC0000005, before any socket call. GREEN: performed=0, and the orphan's send
+ * returns. R-9: in a shared process the cell reclaims and skips loudly (see the block above).
+ */
+TEST_F(SdkWsUploadTest, QuitWithSendParkedWorkerTwoApis)
+{
+    LOG_info << "___TEST SdkWsUploadQuitWithSendParkedWorkerTwoApis___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(2));
+
+    const std::string fileName = uniqueUploadName("ws_quitparked_");
+    ASSERT_TRUE(createFileWithSize(fileName, kQuitCellFileSize, "Q"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+    std::unique_ptr<char[]> session0{dumpSession(0)};
+    std::unique_ptr<char[]> session1{dumpSession(1)};
+    ASSERT_TRUE(session0 && session1);
+
+    ParkGate gate;
+    QuitCellHooks hooks(/*park*/ true, gate.future());
+    {
+        std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        auto uploadOptions = makeDefaultUploadOptions();
+        megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, nullptr);
+        ASSERT_TRUE(WaitFor(
+            [&hooks]()
+            {
+                return hooks.send().parked.load();
+            },
+            30000))
+            << "no WS worker reached a second send on a connection within 30 s";
+    }
+
+    // From here until both slots are reclaimed: EXPECTs only, never an early return.
+    quitApi(*this, 0); // the uploader first, as MEGAsync's removeMegaApis does
+    quitApi(*this, 1); // the process's last ~CurlHttpIO
+
+    const auto events = hooks.cleanups();
+    const auto outcomes = hooks.quiesceOutcomes();
+    const bool sharedProcess = !events.empty() && events.back().remainingInstances > 0;
+    if (!sharedProcess)
+    {
+        EXPECT_NO_FATAL_FAILURE(expectLeakAndNoGlobalCleanup("QuitWithSendParkedWorkerTwoApis",
+                                                             events,
+                                                             outcomes,
+                                                             2,
+                                                             /*requireParkHeld*/ true));
+    }
+    LOG_info << "[SDK-6515][QuitWithSendParkedWorkerTwoApis] events=" << events.size()
+             << " remaining=" << (events.empty() ? -1 : events.back().remainingInstances)
+             << " performed=" << (!events.empty() && events.back().performed)
+             << " quiesced=" << (!outcomes.empty() && outcomes.front().first)
+             << " sharedProcess=" << sharedProcess;
+
+    // Unpark the orphan. On an unfixed Windows build this is the access violation; a new
+    // CurlHttpIO (the reclaim) would repopulate Curl_pSecFn, so the reclaim waits for the
+    // orphan's send to return first.
+    gate.release();
+    const bool afterSeen = WaitFor(
+        [&hooks]()
+        {
+            return hooks.send().orphanAfterSeen.load();
+        },
+        30000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_TRUE(afterSeen) << "the orphan's send never returned after the unpark";
+    LOG_info << "[SDK-6515][QuitWithSendParkedWorkerTwoApis] orphanAfterSeen=" << afterSeen
+             << " orphanRes=" << hooks.send().orphanRes.load();
+
+    EXPECT_NO_FATAL_FAILURE(reclaimApi(*this, 0, session0.get()));
+    EXPECT_NO_FATAL_FAILURE(reclaimApi(*this, 1, session1.get()));
+    if (sharedProcess)
+    {
+        LOG_err << "[SDK-6515][QuitWithSendParkedWorkerTwoApis] " << kSharedProcessSkip;
+        GTEST_SKIP() << kSharedProcessSkip;
+    }
+}
+
+/**
+ * @brief SDK-6515 C2: logout, then quit, with one MegaApi. The leak happens at the locallogout
+ * (a WS worker parked at the send boundary), while the CurlHttpIO is still alive; the later quit
+ * is the process's last ~CurlHttpIO and must not run curl_global_cleanup(), because the pin set at
+ * the logout is sticky. MEGAsync's account logout ends in the same wsLocallogoutCleanup.
+ * RED/GREEN and R-9 as in QuitWithSendParkedWorkerTwoApis.
+ */
+TEST_F(SdkWsUploadTest, LocallogoutThenQuitWithSendParkedWorker)
+{
+    LOG_info << "___TEST SdkWsUploadLocallogoutThenQuitWithSendParkedWorker___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    const std::string fileName = uniqueUploadName("ws_logoutquitparked_");
+    ASSERT_TRUE(createFileWithSize(fileName, kQuitCellFileSize, "L"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+    std::unique_ptr<char[]> session{dumpSession(0)};
+    ASSERT_TRUE(session);
+
+    ParkGate gate;
+    QuitCellHooks hooks(/*park*/ true, gate.future());
+    {
+        std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        auto uploadOptions = makeDefaultUploadOptions();
+        megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, nullptr);
+        ASSERT_TRUE(WaitFor(
+            [&hooks]()
+            {
+                return hooks.send().parked.load();
+            },
+            30000))
+            << "no WS worker reached a second send on a connection within 30 s";
+        // The parked worker keeps the 3 s quiesce from succeeding: the engine leaks here.
+        ASSERT_NO_FATAL_FAILURE(locallogout());
+    }
+
+    // From here until the slot is reclaimed: EXPECTs only, never an early return.
+    quitApi(*this, 0); // the process's last ~CurlHttpIO
+
+    const auto events = hooks.cleanups();
+    const auto outcomes = hooks.quiesceOutcomes();
+    const bool sharedProcess = !events.empty() && events.back().remainingInstances > 0;
+    if (!sharedProcess)
+    {
+        EXPECT_NO_FATAL_FAILURE(
+            expectLeakAndNoGlobalCleanup("LocallogoutThenQuitWithSendParkedWorker",
+                                         events,
+                                         outcomes,
+                                         1,
+                                         /*requireParkHeld*/ true));
+    }
+    LOG_info << "[SDK-6515][LocallogoutThenQuitWithSendParkedWorker] events=" << events.size()
+             << " remaining=" << (events.empty() ? -1 : events.back().remainingInstances)
+             << " performed=" << (!events.empty() && events.back().performed)
+             << " quiesced=" << (!outcomes.empty() && outcomes.front().first)
+             << " sharedProcess=" << sharedProcess;
+
+    gate.release();
+    const bool afterSeen = WaitFor(
+        [&hooks]()
+        {
+            return hooks.send().orphanAfterSeen.load();
+        },
+        30000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_TRUE(afterSeen) << "the orphan's send never returned after the unpark";
+    LOG_info << "[SDK-6515][LocallogoutThenQuitWithSendParkedWorker] orphanAfterSeen=" << afterSeen
+             << " orphanRes=" << hooks.send().orphanRes.load();
+
+    EXPECT_NO_FATAL_FAILURE(reclaimApi(*this, 0, session.get()));
+    if (sharedProcess)
+    {
+        LOG_err << "[SDK-6515][LocallogoutThenQuitWithSendParkedWorker] " << kSharedProcessSkip;
+        GTEST_SKIP() << kSharedProcessSkip;
+    }
+}
+
+/**
+ * @brief SDK-6515 C3, the natural trigger: a REAL blocked TLS send. api 0 uploads through the
+ * loopback CONNECT relay; the relay stops reading, so TCP backpressure fills the client's send
+ * path; then both MegaApi are deleted by the quit path (uploader first).
+ *
+ * Windows/Schannel: curl_ws_send() blocks until the whole frame is in the socket, so the engine
+ * leaks. RED (unfixed): performed=1, then after resume() the orphan faults at 0xC8 (0x48 is also
+ * accepted: on curl 8.14.1 the handshake's 45 s CURLOPT_TIMEOUT_MS can end the send first). The
+ * relay holds its own WSAStartup, so libcurl's WSACleanup() cannot tear the orphan's socket down.
+ * GREEN: performed=0 and every pending send returns.
+ * Other platforms: OpenSSL returns CURLE_AGAIN, so the workers see stop() and the engine quiesces;
+ * the cell is then a recorded control (a leak there would be a new finding) and the oracle is not
+ * checked. R-9 as in QuitWithSendParkedWorkerTwoApis.
+ */
+TEST_F(SdkWsUploadTest, QuitDuringStalledTlsSendTwoApis)
+{
+    LOG_info << "___TEST SdkWsUploadQuitDuringStalledTlsSendTwoApis___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(2));
+
+    const std::string fileName = uniqueUploadName("ws_quitstalled_");
+    ASSERT_TRUE(createFileWithSize(fileName, kQuitCellFileSize, "S"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+    std::unique_ptr<char[]> session0{dumpSession(0)};
+    std::unique_ptr<char[]> session1{dumpSession(1)};
+    ASSERT_TRUE(session0 && session1);
+
+    sdk_test::TcpConnectRelay relay;
+    ASSERT_TRUE(relay.listening()) << "the loopback CONNECT relay could not listen";
+    // On an early return: un-stall, and take api 0 off the relay before TearDown logs it out.
+    auto unstall = makeScopedDestructor(
+        [this, &relay]()
+        {
+            relay.resume();
+            if (megaApi[0])
+            {
+                routeDirect(*megaApi[0]);
+            }
+        });
+    ASSERT_NO_FATAL_FAILURE(routeThroughRelay(*this, 0, relay));
+
+    QuitCellHooks hooks(/*park*/ false);
+    const std::int64_t uploadStartMs = steadyNowMs();
+    {
+        std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        auto uploadOptions = makeDefaultUploadOptions();
+        megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, nullptr);
+    }
+    ASSERT_TRUE(WaitFor(
+        [&hooks]()
+        {
+            return hooks.send().afterOk.load() >= 1;
+        },
+        60000))
+        << "no WS send completed through the relay within 60 s";
+
+    relay.stall();
+    // The send path is blocked once a send is pending and the relay has read nothing for 1 s.
+    bool blocked = false;
+    {
+        std::uint64_t lastBytes = relay.clientBytes();
+        std::int64_t flatSinceMs = steadyNowMs();
+        const std::int64_t deadlineMs = flatSinceMs + 30000;
+        while (steadyNowMs() < deadlineMs)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const std::uint64_t bytes = relay.clientBytes();
+            if (bytes != lastBytes)
+            {
+                lastBytes = bytes;
+                flatSinceMs = steadyNowMs();
+                continue;
+            }
+#ifdef _WIN32
+            // Schannel: the send itself stays inside curl_ws_send().
+            const bool sendBlocked = hooks.send().pendingCount() > 0;
+#else
+            // OpenSSL returns CURLE_AGAIN at once, so only the relay side shows the backpressure.
+            const bool sendBlocked = true;
+#endif
+            if (sendBlocked && steadyNowMs() - flatSinceMs >= 1000)
+            {
+                blocked = true;
+                break;
+            }
+        }
+    }
+    ASSERT_TRUE(blocked) << "PREMISE BROKEN: the stall did not back up into the client (pending="
+                         << hooks.send().pendingCount() << "); the kernel buffers absorbed it";
+
+    // From here until both slots are reclaimed: EXPECTs only, never an early return.
+    quitApi(*this, 0);
+    quitApi(*this, 1);
+
+    const auto events = hooks.cleanups();
+    const auto outcomes = hooks.quiesceOutcomes();
+    const bool sharedProcess = !events.empty() && events.back().remainingInstances > 0;
+    const bool quiesced = !outcomes.empty() && outcomes.front().first;
+#ifdef _WIN32
+    if (!sharedProcess)
+    {
+        EXPECT_NO_FATAL_FAILURE(expectLeakAndNoGlobalCleanup("QuitDuringStalledTlsSendTwoApis",
+                                                             events,
+                                                             outcomes,
+                                                             2,
+                                                             /*requireParkHeld*/ false));
+    }
+#else
+    EXPECT_TRUE(quiesced) << "control: on OpenSSL a full socket makes curl_ws_send return "
+                             "CURLE_AGAIN, so the engine should quiesce; a leak here is a NEW "
+                             "finding (a blocking non-Windows send path)";
+#endif
+    const std::int64_t resumeAtMs = steadyNowMs();
+    relay.resume();
+    const bool drained = WaitFor(
+        [&hooks]()
+        {
+            return hooks.send().pendingCount() == 0;
+        },
+        30000);
+    EXPECT_TRUE(drained) << "a blocked send never returned after resume() ("
+                         << hooks.send().pendingCount() << " pending)";
+    // curl 8.14.1 (release/v10.21.0) ends a blocked Schannel send at handshake start + 45 s
+    // (CURLOPT_TIMEOUT_MS is never reset); curl >= 8.17 never does. Recorded, not asserted: a send
+    // that died at that deadline before the last ~CurlHttpIO already fails the pending-send
+    // premise.
+    if (resumeAtMs - uploadStartMs >= 40000)
+    {
+        LOG_warn << "[SDK-6515][QuitDuringStalledTlsSendTwoApis] resume() came "
+                 << (resumeAtMs - uploadStartMs)
+                 << " ms after the upload start: on curl 8.14.1 the 45 s send deadline may have "
+                    "woken the orphan first (expect 0x48 rather than 0xC8 on Windows)";
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    LOG_info << "[SDK-6515][QuitDuringStalledTlsSendTwoApis] events=" << events.size()
+             << " remaining=" << (events.empty() ? -1 : events.back().remainingInstances)
+             << " performed=" << (!events.empty() && events.back().performed)
+             << " pendingAtLastCleanup=" << (events.empty() ? 0 : events.back().pendingSends)
+             << " quiesced=" << quiesced << " msToResume=" << (resumeAtMs - uploadStartMs)
+             << " drained=" << drained << " sharedProcess=" << sharedProcess
+             << " failedSends=" << hooks.send().afterFailed.load()
+             << " targets=" << joinTargets(relay.connectTargets());
+    relay.close(); // ends the tunnels: a still-open orphan takes the error wake path
+
+    EXPECT_NO_FATAL_FAILURE(reclaimApi(*this, 0, session0.get()));
+    EXPECT_NO_FATAL_FAILURE(reclaimApi(*this, 1, session1.get()));
+    if (sharedProcess)
+    {
+        LOG_err << "[SDK-6515][QuitDuringStalledTlsSendTwoApis] " << kSharedProcessSkip;
+        GTEST_SKIP() << kSharedProcessSkip;
+    }
+}
+
+/**
+ * @brief SDK-6515 C5, observational census of side finding V3. On curl 8.14.1 (release/v10.21.0)
+ * the WS handshake's CURLOPT_TIMEOUT_MS (45 s by default, MEGA_WS_HANDSHAKE_TIMEOUT_MS overrides
+ * it once per process) is never reset, so on Windows/Schannel every send of a connection older
+ * than that is predicted to fail with CURLE_SEND_ERROR (res=55, sent=0). ONE WS connection under a
+ * 512 KiB/s cap sends a 1 MiB frame about every 2 s for over two minutes: busy enough that the
+ * capped-mode idle-retire never recycles it, and long-lived enough to cross 45 s (several capped
+ * connections would each idle out and re-handshake every few seconds instead). Per pool worker,
+ * the cell records the connection's age
+ * (from that worker's latest onWsHandshake) at every failed send. It prints the census and fails
+ * only when its premise
+ * is missing (no connection lived long enough to tell). Expected: res=55 at ~45 s on rel21
+ * Windows; none on OpenSSL platforms or on curl >= 8.17.
+ */
+TEST_F(SdkWsUploadTest, SendDeadlineCensus)
+{
+    LOG_info << "___TEST SdkWsUploadSendDeadlineCensus___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    constexpr std::size_t kFileSize = 64 * 1024 * 1024;
+    constexpr int kBytesPerSecond = 512 * 1024; // the whole file would need ~128 s
+    constexpr std::int64_t kObserveMs = 130000;
+    constexpr std::int64_t kPremiseAgeMs = 50000;
+    const char* envTimeout = std::getenv("MEGA_WS_HANDSHAKE_TIMEOUT_MS");
+
+    // One connection, so the cap keeps it continuously busy (see above).
+    RequestTracker setConnections(megaApi[0].get());
+    megaApi[0]->setMaxConnections(1, &setConnections);
+    ASSERT_EQ(API_OK, setConnections.waitForResult(60)) << "setMaxConnections(1) failed";
+
+    const std::string fileName = uniqueUploadName("ws_deadlinecensus_");
+    ASSERT_TRUE(createFileWithSize(fileName, kFileSize, "D")) << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+
+    QuitCellHooks hooks(/*park*/ false);
+    auto clearHandshakeHook = makeScopedDestructor(
+        []()
+        {
+            std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+            globalMegaTestHooks.onWsHandshake = {};
+        });
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsHandshake =
+            [send = hooks.sendState()](const std::string&, long, std::string&)
+        {
+            send->onHandshake();
+            return false; // observe only: never force a handshake failure
+        };
+    }
+    {
+        ScopedUploadSpeedLimit limit(*megaApi[0], kBytesPerSecond);
+        std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        auto uploadOptions = makeDefaultUploadOptions();
+        megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, nullptr);
+        ASSERT_TRUE(WaitFor(
+            [&hooks]()
+            {
+                return hooks.send().afterOk.load() >= 1;
+            },
+            60000))
+            << "no WS send completed within 60 s";
+        const std::int64_t untilMs = steadyNowMs() + kObserveMs;
+        while (steadyNowMs() < untilMs && hasPendingUploads(*megaApi[0]))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+    drainUploads(*this, 0);
+
+    std::int64_t maxOkAgeMs = 0;
+    int res55 = 0;
+    std::ostringstream detail;
+    {
+        auto& send = hooks.send();
+        std::lock_guard<std::mutex> g(send.mutex);
+        for (const auto& c: send.census)
+        {
+            maxOkAgeMs = std::max(maxOkAgeMs, c.maxOkAgeMs);
+            detail << " {handshakes=" << c.handshakes << " maxOkAgeMs=" << c.maxOkAgeMs;
+            for (const auto& f: c.failures)
+            {
+                detail << " fail(res=" << f.first << ",ageMs=" << f.second << ")";
+                if (f.first == kCurlSendError)
+                {
+                    ++res55;
+                }
+            }
+            detail << "}";
+        }
+        LOG_info << "[SDK-6515][SendDeadlineCensus] workers=" << send.census.size()
+                 << " sendsOk=" << send.afterOk.load() << " sendsFailed=" << send.afterFailed.load()
+                 << " res55=" << res55 << " maxOkAgeMs=" << maxOkAgeMs
+                 << " envHandshakeTimeoutMs=" << (envTimeout ? envTimeout : "unset")
+                 << " detail:" << detail.str();
+    }
+    EXPECT_TRUE(res55 > 0 || maxOkAgeMs >= kPremiseAgeMs)
+        << "PREMISE BROKEN: no connection sent for " << kPremiseAgeMs
+        << " ms and no send failed with res=55, so the census cannot tell (maxOkAgeMs="
+        << maxOkAgeMs << ")";
+}
+
+// =================================================================================================
+// SDK-6515 T4: a worker of a leaked engine must not use MegaClient after the engine's stop check.
+// readData (first open, periodic stat) and invalidatePinnedSessionUrl check stopping() and then
+// use MegaClient. If that use is not under the uploadMutex that stop() waits on, a worker
+// descheduled between the check and the use can resume after the engine leaked at locallogout and
+// MegaClient was destroyed. The seams onWsPastStopGateForTesting (the park) and
+// onWsClientUseForTesting (the oracle, which makes the site bail once the engine leaked, so the
+// unfixed build never executes the use) make that interleaving deterministic:
+//  1. park the first worker past the stop check at the cell's site;
+//  2. order oracle: at the park, the site has already used MegaClient (fixed: the use precedes the
+//     uploadMutex release) or not yet (unfixed: it follows the park);
+//  3. quitApi(0): the parked worker is live, so the quiesce fails, the engine leaks and MegaClient
+//     is destroyed;
+//  4. unpark, then the final oracle: no MegaClient use at the site after the leak.
+// Premises: the park returned; the quiesce reported quiesced=false with a live worker. No R-9 skip:
+// nothing here depends on the process's CurlHttpIO count.
+// =================================================================================================
+namespace
+{
+
+// What the T4 seams saw. Shared-owned, like SendBoundaryState: an orphan of a leaked engine may
+// still be inside a hook when the cell ends.
+struct ClientUseState
+{
+    struct Use
+    {
+        WsClientUseSite site{WsClientUseSite::FirstOpen};
+        std::uint32_t id{0};
+        bool afterLeak{false};
+    };
+
+    // Park configuration: set before the hooks are installed, read-only afterwards.
+    WsClientUseSite parkSite{WsClientUseSite::FirstOpen};
+    std::shared_future<void> release;
+
+    std::atomic<bool> leaked{false}; // latched by the quiesce seam when the engine leaks
+    std::atomic<bool> parkClaimed{false};
+    std::atomic<bool> parked{false}; // set once parkedId and usesAtPark are valid
+    std::atomic<bool> parkReturned{false};
+    std::atomic<std::uint32_t> parkedId{0};
+    std::atomic<int> usesAtPark{-1}; // uses of (parkSite, parkedId) before the leak, at the park
+
+    mutable std::mutex mutex;
+    std::vector<Use> uses; // guarded by mutex
+
+    int countUses(WsClientUseSite site, std::uint32_t id, bool afterLeak) const
+    {
+        std::lock_guard<std::mutex> g(mutex);
+        return static_cast<int>(std::count_if(uses.begin(),
+                                              uses.end(),
+                                              [site, id, afterLeak](const Use& u)
+                                              {
+                                                  return u.site == site && u.id == id &&
+                                                         u.afterLeak == afterLeak;
+                                              }));
+    }
+
+    void onPastStopGate(WsClientUseSite site, std::uint32_t id)
+    {
+        if (site != parkSite || parkClaimed.exchange(true))
+        {
+            return;
+        }
+        parkedId.store(id);
+        usesAtPark.store(countUses(site, id, /*afterLeak*/ false));
+        parked.store(true);
+        // The park: this worker is past the stop check with the upload mutex released, the state
+        // of a worker descheduled there. The bound is a wedge guard.
+        (void)release.wait_for(std::chrono::seconds(120));
+        parkReturned.store(true);
+    }
+
+    // Returns true (bail) once the engine leaked: the use is recorded, not executed.
+    bool onClientUse(WsClientUseSite site, std::uint32_t id)
+    {
+        const bool afterLeak = leaked.load();
+        std::lock_guard<std::mutex> g(mutex);
+        uses.push_back(Use{site, id, afterLeak});
+        return afterLeak;
+    }
+};
+
+// Installs the two T4 seams and chains onto the quiesce seam that QuitCellHooks installed (so it
+// must be constructed after it), to latch the leak before MegaClient is destroyed.
+class ClientUseHooks
+{
+public:
+    ClientUseHooks(WsClientUseSite parkSite, std::shared_future<void> release)
+    {
+        mState->parkSite = parkSite;
+        mState->release = std::move(release);
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsPastStopGateForTesting =
+            [state = mState](WsClientUseSite site, std::uint32_t id)
+        {
+            state->onPastStopGate(site, id);
+        };
+        globalMegaTestHooks.onWsClientUseForTesting =
+            [state = mState](WsClientUseSite site, std::uint32_t id)
+        {
+            return state->onClientUse(site, id);
+        };
+        mPrevQuiesce = globalMegaTestHooks.onWsEngineQuiesceOutcome;
+        globalMegaTestHooks.onWsEngineQuiesceOutcome =
+            [state = mState, next = mPrevQuiesce](bool quiesced, int liveWorkers, std::int64_t ms)
+        {
+            if (!quiesced)
+            {
+                state->leaked.store(true);
+            }
+            if (next)
+            {
+                next(quiesced, liveWorkers, ms);
+            }
+        };
+    }
+
+    ClientUseHooks(const ClientUseHooks&) = delete;
+    ClientUseHooks& operator=(const ClientUseHooks&) = delete;
+
+    ~ClientUseHooks()
+    {
+        clear();
+    }
+
+    // Idempotent. Must run before the slot is reclaimed: the latched leak flag would otherwise
+    // make the new engine's uploads bail.
+    void clear()
+    {
+        if (mCleared)
+        {
+            return;
+        }
+        mCleared = true;
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsPastStopGateForTesting = {};
+        globalMegaTestHooks.onWsClientUseForTesting = {};
+        globalMegaTestHooks.onWsEngineQuiesceOutcome = mPrevQuiesce;
+    }
+
+    ClientUseState& state() const
+    {
+        return *mState;
+    }
+
+private:
+    std::shared_ptr<ClientUseState> mState{std::make_shared<ClientUseState>()};
+    std::function<void(bool, int, std::int64_t)> mPrevQuiesce;
+    bool mCleared{false};
+};
+
+// Steps 2-4 of a T4 cell once a worker is parked, then the hooks are cleared and slot 0 is
+// reclaimed. EXPECTs only after quitApi: the slot must always be reclaimed.
+void quitWithWorkerPastStopGate(SdkTest& t,
+                                const char* cell,
+                                ParkGate& gate,
+                                ClientUseHooks& useHooks,
+                                const QuitCellHooks& quitHooks,
+                                const char* session)
+{
+    ClientUseState& use = useHooks.state();
+    const WsClientUseSite site = use.parkSite;
+    const std::uint32_t id = use.parkedId.load();
+    const int usesAtPark = use.usesAtPark.load();
+    EXPECT_GE(usesAtPark, 1)
+        << cell << ": ORDER ORACLE: the worker passed the stop check before using MegaClient ("
+        << usesAtPark << " uses at the park), so the use is not ordered before stop() returns and "
+        << "a worker descheduled here resumes into a destroyed MegaClient - SDK-6515";
+
+    // ~MegaClient: stop(), then the 3 s quiesce fails on the parked worker and the engine leaks.
+    quitApi(t, 0);
+
+    const auto outcomes = quitHooks.quiesceOutcomes();
+    const bool quiesced = !outcomes.empty() && outcomes.front().first;
+    const int liveWorkers = outcomes.empty() ? -1 : outcomes.front().second;
+    EXPECT_FALSE(outcomes.empty())
+        << cell << ": PREMISE BROKEN: wsLocallogoutCleanup never reported a quiesce outcome";
+    EXPECT_FALSE(quiesced) << cell
+                           << ": PREMISE BROKEN: the engine quiesced, so nothing leaked (vacuous)";
+    EXPECT_GE(liveWorkers, 1) << cell
+                              << ": PREMISE BROKEN: no live worker at the end of the quiesce";
+
+    gate.release();
+    const bool parkReturned = SdkTest::WaitFor(
+        [&use]()
+        {
+            return use.parkReturned.load();
+        },
+        30000);
+    EXPECT_TRUE(parkReturned) << cell << ": PREMISE BROKEN: the parked worker never left the seam";
+    // Up to 10 s for the orphan to reach its MegaClient use (unfixed) or to go on without one.
+    (void)SdkTest::WaitFor(
+        [&use, site, id]()
+        {
+            return use.countUses(site, id, /*afterLeak*/ true) > 0;
+        },
+        10000);
+    const int usesAfterLeak = use.countUses(site, id, /*afterLeak*/ true);
+    EXPECT_EQ(usesAfterLeak, 0)
+        << cell << ": ORACLE: the leaked worker reached its MegaClient use " << usesAfterLeak
+        << " time(s) after MegaClient was destroyed (the seam made it bail; without the seam this "
+        << "would use the destroyed MegaClient) - SDK-6515";
+    LOG_info << "[SDK-6515][" << cell << "] parkedId=" << id << " usesAtPark=" << usesAtPark
+             << " quiesced=" << quiesced << " liveWorkers=" << liveWorkers
+             << " parkReturned=" << parkReturned << " usesAfterLeak=" << usesAfterLeak;
+
+    useHooks.clear();
+    EXPECT_NO_FATAL_FAILURE(reclaimApi(t, 0, session));
+}
+
+// The two readData cells: one upload, park the first worker past the stop check at site.
+void runLeakedReaderCell(SdkTest& t,
+                         const char* cell,
+                         WsClientUseSite site,
+                         std::size_t fileSize,
+                         const std::string& prefix)
+{
+    const std::string fileName = uniqueUploadName(prefix);
+    ASSERT_TRUE(t.createFileWithSize(fileName, fileSize, "T")) << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [&t, &fileName]()
+        {
+            t.deleteFile(fileName);
+        });
+    std::unique_ptr<char[]> session{t.dumpSession(0)};
+    ASSERT_TRUE(session);
+
+    ParkGate gate;
+    QuitCellHooks quitHooks(/*park*/ false);
+    ClientUseHooks useHooks(site, gate.future());
+    {
+        std::unique_ptr<MegaNode> rootnode{t.megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        auto uploadOptions = makeDefaultUploadOptions();
+        t.megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, nullptr);
+        ASSERT_TRUE(SdkTest::WaitFor(
+            [&useHooks]()
+            {
+                return useHooks.state().parked.load();
+            },
+            60000))
+            << cell << ": PREMISE BROKEN: no WS reader passed the stop check at the site in 60 s";
+    }
+    quitWithWorkerPastStopGate(t, cell, gate, useHooks, quitHooks, session.get());
+}
+
+} // namespace
+
+/**
+ * @brief SDK-6515 T4 (R1g): readData's first open. A reader past the unlocked stop check must not
+ * call mClient.fsaccess->newfileaccess() once the engine leaked and MegaClient was destroyed.
+ * Fixed: the FileAccess is created under the uploadMutex, before the park point. 2 MiB upload.
+ */
+TEST_F(SdkWsUploadTest, LeakedReaderDoesNotUseDestroyedClientAtFirstOpen)
+{
+    LOG_info << "___TEST SdkWsUploadLeakedReaderDoesNotUseDestroyedClientAtFirstOpen___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    ASSERT_NO_FATAL_FAILURE(runLeakedReaderCell(*this,
+                                                "LeakedReaderDoesNotUseDestroyedClientAtFirstOpen",
+                                                WsClientUseSite::FirstOpen,
+                                                2 * 1024 * 1024,
+                                                "ws_firstopenleak_"));
+}
+
+/**
+ * @brief SDK-6515 T4 (R2g): readData's periodic stat, as the first-open cell. 3 MiB (2 MiB plus
+ * one 1 MiB chunk) crosses the 2 MiB stat interval of a file below 8 MiB exactly once
+ * (ws_upload_file.h STAT_INTERVAL_SMALL), so no second stat can pre-empt the order oracle.
+ */
+TEST_F(SdkWsUploadTest, LeakedReaderDoesNotUseDestroyedClientAtPeriodicStat)
+{
+    LOG_info << "___TEST SdkWsUploadLeakedReaderDoesNotUseDestroyedClientAtPeriodicStat___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    ASSERT_NO_FATAL_FAILURE(
+        runLeakedReaderCell(*this,
+                            "LeakedReaderDoesNotUseDestroyedClientAtPeriodicStat",
+                            WsClientUseSite::PeriodicStat,
+                            3 * 1024 * 1024,
+                            "ws_periodicstatleak_"));
+}
+
+/**
+ * @brief SDK-6515 T4 (W4): invalidatePinnedSessionUrl. The pinned pool's worker, past the unlocked
+ * stop check, must not post to the destroyed MegaClient (client.wsPostToClientThread). Fixed: the
+ * stop check and the post are both under the uploadMutex. As in
+ * InvalidPinnedSessionFallsBackToFreshSession, the upload's session URL is pinned to a dead
+ * endpoint and the session resumed; the seam onWsHandshake fails every handshake to it, so the
+ * worker invalidates the pin after 3 failures over 60 s (WsPool::poolWorkerThread). About 70 s; no
+ * env vars.
+ */
+TEST_F(SdkWsUploadTest, LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure)
+{
+    LOG_info
+        << "___TEST SdkWsUploadLeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    constexpr const char* kCell = "LeakedWorkerDoesNotPostToDestroyedClientAfterPinnedUrlFailure";
+
+    const std::string fileName = uniqueUploadName("ws_pinnedleak_");
+    ASSERT_TRUE(createFileWithSize(fileName, kWsUploadDefaultFileSize, "P"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+
+    RequestTracker setConnections(megaApi[0].get());
+    megaApi[0]->setMaxConnections(1, &setConnections);
+    ASSERT_EQ(API_OK, setConnections.waitForResult(60)) << "setMaxConnections(1) failed";
+
+    const std::string invalidPinnedUrl = "wss://127.0.0.1:1/ul/invalid-pinned-session-url";
+    auto clearHandshakeHook = makeScopedDestructor(
+        []()
+        {
+            std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+            globalMegaTestHooks.onWsHandshake = {};
+        });
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsHandshake =
+            [invalidPinnedUrl](const std::string& url, long, std::string& err)
+        {
+            if (url != invalidPinnedUrl)
+            {
+                return false;
+            }
+            err = "SDK-6515 test: forced handshake failure on the pinned URL";
+            return true;
+        };
+    }
+
+    // Pin the upload's session URL to the dead endpoint, then locallogout + resume: the restored
+    // transfer reconnects through a pinned pool.
+    std::unique_ptr<char[]> session;
+    {
+        ScopedUploadSpeedLimit cap{*megaApi[0], 100000}; // keeps the upload alive until the pin
+        std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+        ASSERT_TRUE(rootnode);
+        TransferTracker ut(megaApi[0].get()); // ~TransferTracker needs a live megaApi[0]
+        auto uploadOptions = makeDefaultUploadOptions();
+        megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, &ut);
+        ASSERT_TRUE(WaitFor(
+            [&ut]()
+            {
+                return ut.started || ut.finished;
+            },
+            90000))
+            << "Upload did not start in time";
+        ASSERT_FALSE(ut.finished) << "Upload ended too early, with " << ut.waitForResult();
+
+        // The engine's onStart writes the real session URL into the transfer
+        // (wsPostTransferUpdate), overwriting any override made before it. Wait for that write,
+        // then override: nothing else rewrites the URL before the locallogout below.
+        WsUploadTransferSnapshot snapshot{};
+        ASSERT_TRUE(WaitFor(
+            [this, &snapshot, &invalidPinnedUrl]()
+            {
+                return fetchBestWsUploadTransferSnapshot(*megaApi[0], snapshot, 1) &&
+                       snapshot.found && snapshot.wsFileno > 0 &&
+                       !snapshot.serializedWsSessionUrl.empty() &&
+                       snapshot.serializedWsSessionUrl != invalidPinnedUrl;
+            },
+            30000))
+            << kCell << ": PREMISE BROKEN: onStart never recorded the upload's session URL";
+        ASSERT_TRUE(WaitFor(
+            [this, &snapshot, &invalidPinnedUrl]()
+            {
+                return overrideFirstUploadSessionUrlForTesting(*megaApi[0], invalidPinnedUrl, 5) &&
+                       fetchBestWsUploadTransferSnapshot(*megaApi[0], snapshot, 1) &&
+                       snapshot.found && snapshot.serializedWsSessionUrl == invalidPinnedUrl;
+            },
+            15000))
+            << kCell << ": PREMISE BROKEN: the session-URL override did not become observable";
+
+        session.reset(dumpSession());
+        ASSERT_TRUE(session);
+        ASSERT_NO_FATAL_FAILURE(locallogout());
+        const int interrupted = ut.waitForResult();
+        ASSERT_TRUE(interrupted == API_EACCESS || interrupted == API_EINCOMPLETE)
+            << "Upload interrupted with unexpected code: " << interrupted;
+    }
+    ASSERT_NO_FATAL_FAILURE(resumeSession(session.get()));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(0));
+
+    // Installed after the locallogout above, so the quiesce outcome they see is the quit's.
+    ParkGate gate;
+    QuitCellHooks quitHooks(/*park*/ false);
+    ClientUseHooks useHooks(WsClientUseSite::InvalidatePinned, gate.future());
+    ASSERT_TRUE(WaitFor(
+        [&useHooks]()
+        {
+            return useHooks.state().parked.load();
+        },
+        210000))
+        << kCell
+        << ": PREMISE BROKEN: the pinned pool's worker did not invalidate the pin in 210 s";
+    quitWithWorkerPastStopGate(*this, kCell, gate, useHooks, quitHooks, session.get());
+}
+
+/**
+ * @brief SDK-6515 (TechQA round 2): a read that fails after its upload was removed must not reach
+ * the engine's failure callback (impl.mCb.onFail, which calls into MegaClient for that transfer).
+ * 1. A reader is parked at its first open (onWsUploadBlockingReadForTesting): the state of one
+ *    blocked in a filesystem call.
+ * 2. The upload is cancelled. ~Transfer calls remove(), which waits 2 s for the parked read, keeps
+ *    the reader's WsUploadFile in the engine's graveyard and lets the transfer be destroyed.
+ * 3. The local file is deleted, then the reader is released, so its real fopen fails.
+ * sendChunk looks the file up again before its failure branch, so the removed file ends there
+ * without a callback. The seam onWsClientUseForTesting at the callback is the oracle; it bails, so
+ * a regression is reported, not executed. A pin: it passes before and after, and it fails if the
+ * re-lookup is removed. About 20 s; no env vars.
+ */
+TEST_F(SdkWsUploadTest, RemovedReaderFailedReadDoesNotNotifyClient)
+{
+    LOG_info << "___TEST SdkWsUploadRemovedReaderFailedReadDoesNotNotifyClient___";
+    WSUPLOAD_REQUIRE_TEST_HOOKS();
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    const std::string fileName = uniqueUploadName("ws_removedreadfail_");
+    ASSERT_TRUE(createFileWithSize(fileName, 2 * 1024 * 1024, "T"))
+        << "Couldn't create " << fileName;
+    auto cleanupFile = makeScopedDestructor(
+        [this, &fileName]()
+        {
+            deleteFile(fileName);
+        });
+
+    // Shared-owned: the reader may still be inside a hook when the cell ends.
+    struct State
+    {
+        std::shared_future<void> release;
+        std::atomic<bool> parkClaimed{false};
+        std::atomic<bool> parked{false};
+        std::atomic<bool> parkReturned{false};
+        std::atomic<std::uint32_t> parkedId{0};
+        std::atomic<bool> removed{false};
+        std::atomic<int> callbacksAfterRemoval{0};
+    };
+
+    ParkGate gate;
+    auto state = std::make_shared<State>();
+    state->release = gate.future();
+    auto clearHooks = makeScopedDestructor(
+        []()
+        {
+            std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+            globalMegaTestHooks.onWsUploadBlockingReadForTesting = {};
+            globalMegaTestHooks.onWsClientUseForTesting = {};
+        });
+    {
+        std::lock_guard<std::mutex> g(globalMegaTestHooks.mMutex);
+        globalMegaTestHooks.onWsUploadBlockingReadForTesting = [state](std::uint32_t id)
+        {
+            if (state->parkClaimed.exchange(true))
+            {
+                return;
+            }
+            state->parkedId.store(id);
+            state->parked.store(true);
+            (void)state->release.wait_for(std::chrono::seconds(120)); // wedge guard only
+            state->parkReturned.store(true);
+        };
+        globalMegaTestHooks.onWsClientUseForTesting =
+            [state](WsClientUseSite site, std::uint32_t id)
+        {
+            if (site != WsClientUseSite::ReadFailureCallback || !state->removed.load() ||
+                id != state->parkedId.load())
+            {
+                return false;
+            }
+            ++state->callbacksAfterRemoval;
+            return true; // recorded, not executed
+        };
+    }
+
+    std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+    ASSERT_TRUE(rootnode);
+    auto uploadOptions = makeDefaultUploadOptions();
+    megaApi[0]->startUpload(fileName, rootnode.get(), nullptr, &uploadOptions, nullptr);
+    ASSERT_TRUE(SdkTest::WaitFor(
+        [&state]()
+        {
+            return state->parked.load();
+        },
+        60000))
+        << "PREMISE BROKEN: no WS reader reached its first open in 60 s";
+
+    // getTransfers() takes the SDK mutex, which the client thread holds while the cancel runs
+    // ~Transfer and remove() (including its 2 s wait), so an empty list means the removal is done.
+    EXPECT_EQ(API_OK, synchronousCancelTransfers(0, MegaTransfer::TYPE_UPLOAD));
+    const bool transferGone = SdkTest::WaitFor(
+        [this]()
+        {
+            std::unique_ptr<MegaTransferList> l{
+                megaApi[0]->getTransfers(MegaTransfer::TYPE_UPLOAD)};
+            return l && l->size() == 0;
+        },
+        30000);
+    EXPECT_TRUE(transferGone) << "PREMISE BROKEN: the upload is still listed 30 s after the cancel";
+    EXPECT_FALSE(state->parkReturned.load())
+        << "PREMISE BROKEN: the reader left its park before the upload was removed";
+
+    deleteFile(fileName);
+    EXPECT_FALSE(fileexists(fileName))
+        << "PREMISE BROKEN: the local file still exists, so the released read would not fail";
+    state->removed.store(true);
+    gate.release();
+    const bool parkReturned = SdkTest::WaitFor(
+        [&state]()
+        {
+            return state->parkReturned.load();
+        },
+        30000);
+    EXPECT_TRUE(parkReturned) << "PREMISE BROKEN: the parked reader never left the seam";
+    // Up to 5 s for the released reader to reach the failure callback (a regression) or to end.
+    (void)SdkTest::WaitFor(
+        [&state]()
+        {
+            return state->callbacksAfterRemoval.load() > 0;
+        },
+        5000);
+    const int callbacksAfterRemoval = state->callbacksAfterRemoval.load();
+    EXPECT_EQ(callbacksAfterRemoval, 0)
+        << "ORACLE: a read that failed after its upload was removed reached the engine's failure "
+           "callback "
+        << callbacksAfterRemoval << " time(s) (the seam made it bail) - SDK-6515";
+    LOG_info << "[SDK-6515][RemovedReaderFailedReadDoesNotNotifyClient] parkedId="
+             << state->parkedId.load() << " transferGone=" << transferGone
+             << " parkReturned=" << parkReturned
+             << " callbacksAfterRemoval=" << callbacksAfterRemoval;
 }
 
 /**
@@ -4812,6 +6632,9 @@ TEST_F(SdkWsUploadTest, PauseHandlesLateInFlightAck)
         megaApi[0]->getNodeByPathOfType(fileName.c_str(), rootnode.get(), MegaNode::TYPE_FILE));
     ASSERT_TRUE(cloudNode) << "Uploaded file not found in cloud";
     ASSERT_EQ(cloudNode->getSize(), static_cast<int64_t>(fileSize));
+
+    // SDK-6795: a late in-flight ack across a pause must not lose its chunk MAC.
+    EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(fileName))));
 }
 
 /**
@@ -5071,6 +6894,19 @@ TEST_F(SdkWsUploadTest, IndividualAndGlobalPauseReasonsComposeAcrossResume)
         },
         defaultTimeoutMs));
 
+    // SDK-6795: every upload completed across the pause/resume must have every chunk MAC.
+    for (const auto& name: fileNames)
+    {
+        auto folder = makeUniqueFrom(megaApi[0]->getNodeByHandle(folderHandle));
+        auto child =
+            folder ? makeUniqueFrom(megaApi[0]->getChildNode(folder.get(), name.c_str())) : nullptr;
+        if (child)
+        {
+            EXPECT_TRUE(strictMetaMacMatches(child.get(), fs::absolute(u8path_compat(name))))
+                << name;
+        }
+    }
+
     deleteFolder(folderName);
 }
 
@@ -5299,6 +7135,9 @@ TEST_F(SdkWsUploadTest, InvalidCompletionTokenTriggersRetry)
         megaApi[0]->getNodeByPathOfType(fileName.c_str(), rootnode.get(), MegaNode::TYPE_FILE));
     ASSERT_TRUE(cloudNode) << "Uploaded file not found in cloud";
     ASSERT_EQ(cloudNode->getSize(), static_cast<int64_t>(fileSize));
+
+    // SDK-6795: the invalid-token retry must not build a node key with missing chunk MACs.
+    EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(fileName))));
 }
 
 /**
@@ -7392,6 +9231,10 @@ TEST_F(SdkWsUploadTest, TailCompletionWatchdogRecoversDroppedCompletion)
            "tail-completion watchdog (onWsTailCompletionRecovery) in the common case, or the "
            "silent-byte-shortfall watchdog (onWsSilentByteShortfallRecovery) when a chunk-ack was "
            "also lost organically";
+
+    // SDK-6795: the watchdog retry must not build a node key with missing chunk MACs.
+    std::unique_ptr<MegaNode> uploadedNode(megaApi[0]->getNodeByHandle(ut.resultNodeHandle));
+    EXPECT_TRUE(strictMetaMacMatches(uploadedNode.get(), fs::absolute(u8path_compat(fileName))));
 }
 
 /**
@@ -7543,6 +9386,10 @@ TEST_F(SdkWsUploadTest, SilentByteShortfallWedgeRecovers)
     // tailRecoveries is logged, not asserted: whether the tail watchdog finishes the recovery (the
     // gap re-send left the file completionless) or the gap re-send itself drew a fresh completion
     // is server-timing dependent — res==API_OK above is the end-to-end gate.
+
+    // SDK-6795: the shortfall recovery must not build a node key with missing chunk MACs.
+    std::unique_ptr<MegaNode> uploadedNode(megaApi[0]->getNodeByHandle(ut.resultNodeHandle));
+    EXPECT_TRUE(strictMetaMacMatches(uploadedNode.get(), fs::absolute(u8path_compat(fileName))));
 }
 
 /**
@@ -7756,6 +9603,7 @@ TEST_F(SdkWsUploadTest, StatecacheMidTransferPendingMacsRoundTrip)
     LOG_info << "___TEST SdkWsUploadStatecacheMidTransferPendingMacsRoundTrip___";
     WSUPLOAD_REQUIRE_TEST_HOOKS();
     ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    ScopedMacGapLogWatch macGapWatch;
 
     constexpr size_t kFileSize = 5242880;
     ASSERT_TRUE(createFileWithSize(UPFILE, kFileSize, "R")) << "Couldn't create " << UPFILE;
@@ -7834,6 +9682,12 @@ TEST_F(SdkWsUploadTest, StatecacheMidTransferPendingMacsRoundTrip)
     const fs::path downloadPath = fs::current_path() / "ws_statecache_roundtrip_download.bin";
     std::error_code ignore;
     fs::remove(downloadPath, ignore);
+
+    // SDK-6795: the download above also passes for a key with missing chunk MACs (gap tolerance).
+    EXPECT_TRUE(strictMetaMacMatches(cloudNode.get(), fs::absolute(u8path_compat(UPFILE))));
+    EXPECT_TRUE(macGapWatch.foundMacGaps().empty())
+        << "the download only verified through the MAC-gap tolerance:"
+        << joinLines(macGapWatch.foundMacGaps());
     TransferTracker dt(megaApi[0].get());
     megaApi[0]->startDownload(cloudNode.get(),
                               downloadPath.string().c_str(),
@@ -8737,8 +10591,15 @@ TEST_F(SdkWsUploadTest, RestartWithNewUploadsFirstNeverRecyclesFilenoOnPersisted
     TransferTracker trackerN(megaApi[0].get());
     megaApi[0]->startUpload(fileN, rootnode.get(), nullptr, &uploadOptions, &trackerN);
     WsUploadTransferSnapshot n1{};
-    ASSERT_TRUE(waitForWsSnapshotOf(*megaApi[0], fileN, hasFileno, kWaitS, n1))
-        << "N1 never got a WS fileno while the sc catch-up was held";
+    // Wait for the effect of the WS onStart bounce, not for its precursor (the fileno is assigned
+    // at dispatch): a fresh upload's session URL is written only by that bounce. A pause that
+    // lands before it is undone by it (the bounce sets ACTIVE), which this flow must not create.
+    const auto hasFilenoAndUrl = [](const WsUploadTransferSnapshot& snapshot)
+    {
+        return snapshot.wsFileno > 0 && !snapshot.serializedWsSessionUrl.empty();
+    };
+    ASSERT_TRUE(waitForWsSnapshotOf(*megaApi[0], fileN, hasFilenoAndUrl, kWaitS, n1))
+        << "N1 never got a WS fileno and session URL while the sc catch-up was held";
     ASSERT_TRUE(WaitFor(
         [&trackerN]()
         {
@@ -8819,6 +10680,12 @@ TEST_F(SdkWsUploadTest, RestartWithNewUploadsFirstNeverRecyclesFilenoOnPersisted
              << urlFate(b2.serializedWsSessionUrl) << "), C fileno " << c1.wsFileno << "->"
              << c2.wsFileno << " (" << urlFate(c2.serializedWsSessionUrl) << ")";
 
+    {
+        const auto n1Paused = wsSnapshotOf(*megaApi[0], fileN);
+        ASSERT_TRUE(n1Paused) << "N1 left the transfer list while paused";
+        ASSERT_EQ(n1Paused->state, TRANSFERSTATE_PAUSED)
+            << "N1 left PAUSED while paused (a WS onStart ran after the pause)";
+    }
     ASSERT_EQ(API_OK, pauseByTag(trackerN.mTag.load(), false)) << "Resuming N1 failed";
     megaApi[0]->setMaxUploadSpeed(-1);
     for (second_timer completionTimer;

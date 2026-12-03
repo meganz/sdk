@@ -387,6 +387,13 @@ WsUploadFile* WsPool::findPreflightReadyCandidate(UploadEngine::Impl& impl)
             }
         }
 
+        if (pendingSeen)
+        {
+            // SDK-6860: a file ahead of this one in the queue is still in preflight (e.g. one
+            // the user just moved up). Wait for it rather than start this one out of order.
+            break;
+        }
+
         // A ready candidate was selected in this round, clear pending hints.
         mPreflightPending = false;
         return candidate;
@@ -1107,6 +1114,9 @@ bool WsPool::sendChunk(WsConn* ws, UploadEngine::Impl& impl, dstime* retryAfterD
                      "impl.uploadMutex) -> emplace mChunksInFlight, sendChunkData && return true "
                      "[mNumChunksInFlight="
                   << mNumChunksInFlight << "] [this = " << this << "]";
+        // SDK-6775: the staging time starts the send-side clock of a pinned pool's watchdog
+        // (connIsAckStalled); a requeued chunk is stamped again when it is staged again.
+        chunk.stagedDs = SteadyTime::ds();
         ws->mChunksInFlight.emplace_back(chunk, std::move(update));
         // S15 round-1 (Cluster G): wire-accept is the ONLY place the resend-stall
         // watchdog may be disarmed — a chunk actually handed to the transport proves
@@ -1181,6 +1191,17 @@ bool WsPool::sendChunk(WsConn* ws, UploadEngine::Impl& impl, dstime* retryAfterD
 
         if (impl.mCb.onFail)
         {
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+            // SDK-6515 seam: the failure callback into MegaClient. A test bail skips it.
+            bool clientUseBail = false;
+            DEBUG_TEST_HOOK_WS_CLIENT_USE(WsClientUseSite::ReadFailureCallback,
+                                          chunk.fileno,
+                                          clientUseBail);
+            if (clientUseBail)
+            {
+                return false;
+            }
+#endif
             impl.mCb.onFail(uf->transfer(), API_EREAD, chunk.pos, uf->readFailureDisposition());
         }
         return false;
@@ -1770,23 +1791,55 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
             mImpl->mWorkerItersWhileStopping.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        // fu7-21 Lever F (FU-RSS): non-pinned size-class pools defer the WsConn
-        // allocation + connect until they have eligible work, so idle
-        // non-matching size-class pools hold zero WsBuf (~2 MiB/conn). The
-        // matching pool sees its file on the first iteration and connects exactly
-        // as before. Pinned pools keep eager-connect (their failover timing is
-        // exercised by InvalidPinned* and must not change).
+        const bool hasPoolWork =
+            mNumPoolFiles || mUploadingFile || mNumChunksInFlight || !mToResend.empty();
+        // SDK-6775: a pinned pool whose restored uploads wait for their admission slot (it still
+        // has a live reference, nothing to send, and its URL is not admitted) keeps no
+        // connection. ~WsConn takes uploadMutex, so the connection goes with the lock released.
+        // Its handshake-failure count starts again at the next admission: failures before the
+        // shed do not count towards invalidating the URL later.
+        if (ws && mPinned && !hasPoolWork && !mNoReferenceSinceDs &&
+            !mImpl->pinnedAdmission().urlAdmitted(mUrl))
+        {
+            retryCount = 0;
+            firstConnectFailureDs = 0;
+#ifndef NDEBUG
+            mGateRetryCountForTesting = 0;
+#endif
+            ScopedUnlock unlock(lk);
+            ws->closeWS(WsCloseReason::Shed);
+            ws.reset();
+            continue;
+        }
+        // SDK-6775: a finished pinned pool waiting for its retirement (no live reference, nothing
+        // to send) does not re-handshake a connection that closed (pinnedPoolSkipsReconnect).
+        // The worker drops it and parks until the pool retires or a reference comes back; as
+        // after the shed above, earlier handshake failures do not count any more.
+        if (ws && !hasPoolWork && pinnedPoolSkipsReconnect(mPinned, mNoReferenceSinceDs) &&
+            ws->readyState.load(std::memory_order_relaxed) == WsConn::ReadyState::CLOSED)
+        {
+            retryCount = 0;
+            firstConnectFailureDs = 0;
+#ifndef NDEBUG
+            mGateRetryCountForTesting = 0;
+#endif
+            ScopedUnlock unlock(lk);
+            ws.reset();
+            continue;
+        }
+        // fu7-21 Lever F (FU-RSS): pools defer the WsConn allocation + connect until they
+        // have eligible work, so idle non-matching size-class pools hold zero WsBuf
+        // (~2 MiB/conn). The matching pool sees its file on the first iteration and connects
+        // exactly as before. A pinned pool (SDK-6775) connects once its URL is admitted and
+        // one of its files may send.
         if (!ws)
         {
-            bool eligible = mPinned;
-            if (!eligible)
-            {
-                const bool poolHasWork = mNumPoolFiles || mUploadingFile ||
-                                         mNumChunksInFlight || !mToResend.empty();
-                eligible = poolHasWork ||
-                           mImpl->hasEligibleFileForPool(mMinFileSize, mMaxFileSize,
-                                                         nullptr, this);
-            }
+            const bool eligible =
+                hasPoolWork || ((!mPinned || mImpl->pinnedAdmission().urlAdmitted(mUrl)) &&
+                                mImpl->hasEligibleFileForPool(mMinFileSize,
+                                                              mMaxFileSize,
+                                                              mPinned ? &mUrl : nullptr,
+                                                              this));
             if (!eligible)
             {
                 const auto wakeEpochBeforeIdle = mImpl->workerWakeEpoch;
@@ -1813,7 +1866,7 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
             {
                 // Reuse normal close path so in-flight chunks are re-queued safely.
                 ScopedUnlock unlock(lk);
-                ws->closeWS();
+                ws->closeWS(WsCloseReason::Disconnect);
             }
         }
 
@@ -1823,13 +1876,72 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
         // normal close path so un-acked chunks are re-queued safely (acked bytes preserved via
         // mAckedIntervals). exchange() clears the flag so one request maps to exactly one close;
         // the reconnect then re-handshakes on the next loop pass like any other closed conn.
-        if (ws->mForceReconnect.exchange(false, std::memory_order_relaxed) &&
+        bool forceReconnectDue = false;
+        if (mPinned && ws->mForceReconnect.load(std::memory_order_relaxed) &&
             ws->readyState.load(std::memory_order_relaxed) != WsConn::ReadyState::CLOSED)
+        {
+            // SDK-6775: on a pinned pool, read what the server already sent (the ack of a frame
+            // the worker was still writing when the fire was set) before acting on the fire; a
+            // fire the connection has outlived (forceReconnectStillDue) closes nothing. The
+            // request stays pending (flag and fire stamp) until the decision is carried out, so
+            // the manager neither fires the connection again nor stops barring its URL meanwhile.
+            const dstime fireDs = ws->mForceReconnectSetDs.load(std::memory_order_relaxed);
+            {
+                ScopedUnlock unlock(lk);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                DEBUG_TEST_HOOK_WS_HONOUR_READ(static_cast<const void*>(ws.get()), mUrl);
+#endif
+                ws->curlRecv();
+            }
+            const dstime lastInboundDs = ws->mLastInboundFrameDs.load(std::memory_order_relaxed);
+            const bool fireDue = forceReconnectStillDue(
+                HonourFacts{true,
+                            fireDs,
+                            lastInboundDs,
+                            ws->mLastSendProgressDs.load(std::memory_order_relaxed)});
+            if (!fireDue)
+            {
+                ++mHonourVoids;
+                LOG_info << "[WsStall] void urlh=" << mUrlHash << " conn=" << ws.get() << " by="
+                         << (SteadyTime::difference(lastInboundDs, fireDs) >= 0 ? "inbound" :
+                                                                                  "send")
+                         << " sinceFireDs=" << SteadyTime::difference(SteadyTime::ds(), fireDs)
+                         << " inflight=" << ws->mChunksInFlight.size();
+            }
+            else if (ws->readyState.load(std::memory_order_relaxed) != WsConn::ReadyState::CLOSED)
+            {
+                WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] pinned force-reconnect -> closeWS()"
+                               << " [this = " << this << "] [ws = " << ws.get() << "]";
+                ScopedUnlock unlock(lk);
+                ws->closeWS(WsCloseReason::AckStall);
+            }
+            // Carried out (closed, void, or closed by the read itself): no longer pending (lk
+            // held, as where checkPools set it).
+            ws->mForceReconnect.store(false, std::memory_order_relaxed);
+            ws->mForceReconnectSetDs.store(0, std::memory_order_relaxed);
+        }
+        else
+        {
+            // exchange() clears the flag so one request maps to exactly one close; the reconnect
+            // then re-handshakes on the next loop pass like any other closed conn.
+            const bool forceReconnectTaken =
+                ws->mForceReconnect.exchange(false, std::memory_order_relaxed);
+            if (forceReconnectTaken)
+            {
+                // SDK-6775: the request is no longer pending (lk held, as where checkPools set
+                // it).
+                ws->mForceReconnectSetDs.store(0, std::memory_order_relaxed);
+            }
+            forceReconnectDue =
+                forceReconnectTaken &&
+                ws->readyState.load(std::memory_order_relaxed) != WsConn::ReadyState::CLOSED;
+        }
+        if (forceReconnectDue)
         {
             WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] ack-stall force-reconnect -> closeWS() "
                               "[this = " << this << "] [ws = " << ws.get() << "]";
             ScopedUnlock unlock(lk);
-            ws->closeWS();
+            ws->closeWS(WsCloseReason::AckStall);
         }
 
         if (ws->readyState.load(std::memory_order_relaxed) == WsConn::ReadyState::CLOSED)
@@ -1843,8 +1955,12 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
             // file / large file / any in-flight/resend (incl. the first dropped frame under
             // loss) reverts it to 2 and keeps the de-convoy + >=20%-loss S3 convoy closed.
             // Otherwise park on the Lever-F workerWakeCv (releasing lk while parked) and
-            // re-loop. Pinned pools bypass entirely so InvalidPinned* failover timing is
-            // unchanged (and coldStartHandshakeCapLocked() never narrows a pinned pool).
+            // re-loop. Pinned pools bypass the gate (and coldStartHandshakeCapLocked() never
+            // narrows a pinned pool), so the gate adds nothing to the InvalidPinned* failover.
+            // That failover now starts later than it did with eager pinned connects: a pinned
+            // pool first connects once its URL is admitted, which needs the first USC reply
+            // (about 1 s after the engine starts); the handshake-failure invalidation then
+            // follows on its usual schedule from that first handshake.
             if (!mPinned && !anyOpenConnLocked() &&
                 mConnectingCount >= coldStartHandshakeCapLocked())
             {
@@ -1922,6 +2038,11 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
                              << "] [failedForDs=" << failedForDs << "] [this = " << this << "]";
                     ScopedUnlock unlock(lk);
                     mImpl->invalidatePinnedSessionUrl(mUrl);
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                    // SDK-6775 observer (worker, uploadMutex released).
+                    DEBUG_TEST_HOOK_WS_PINNED_INVALIDATED(UploadEngine::urlHashForTesting(mUrl),
+                                                          "handshake");
+#endif
                     continue;
                 }
 
@@ -2017,12 +2138,14 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
 
                 const std::uint32_t curQueueVersion =
                     mImpl->queueVersion.load(std::memory_order_relaxed);
-                if (!mRetiring && lastQueueVersion != curQueueVersion)
+                // SDK-6775: not for a pinned pool, whose URL a refresh never changes (its
+                // failover is the invalidation above).
+                if (!mPinned && !mRetiring && lastQueueVersion != curQueueVersion)
                 {
                     WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] !mRetiring && lastQueueVersion("
                               << lastQueueVersion << ") != mImpl->queueVersion("
                               << curQueueVersion << ") -> refreshPools [this = " << this << "]";
-                    mImpl->poolMgr.refreshPools();
+                    mImpl->poolMgr.refreshPools(WsRefreshReason::HandshakeFail, this);
                 }
 
                 WSUPLOAD_TRACE << "[WsPool::poolWorkerThread] !ok -> continue [retryCount=" << retryCount
@@ -2204,7 +2327,7 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
                           << "] [conn=" << ws.get() << "] [this = " << this << "]";
                 {
                     ScopedUnlock unlock(lk);
-                    ws->closeWS();
+                    ws->closeWS(WsCloseReason::Idle);
                 }
                 continue; // next pass reconnects via the CLOSED path, then stages the chunk
             }
@@ -2387,7 +2510,7 @@ void WsPool::poolWorkerThread(WsPoolThread* th)
     if (ws && ws->readyState.load(std::memory_order_relaxed) != WsConn::ReadyState::CLOSED)
     {
         ScopedUnlock unlock(lk);
-        ws->closeWS();
+        ws->closeWS(WsCloseReason::Exit);
     }
 
     th->terminated = true;
@@ -2417,6 +2540,21 @@ void WsPool::checkThreads(const bool drainShed)
         mActiveThreads.pop_back();
         mExitingThreads.push_back(std::move(thr));
     }
+}
+
+bool WsPool::hasActiveSendWorkLocked(UploadEngine::Impl& impl)
+{
+    if ((mUploadingFile && !mUploadingFile->paused()) || mNumChunksInFlight)
+    {
+        return true;
+    }
+    return std::any_of(mToResend.begin(),
+                       mToResend.end(),
+                       [this, &impl](const WsChunk& chunk)
+                       {
+                           const WsUploadFile* const owner = findFile(chunk.fileno, impl);
+                           return !owner || !owner->paused();
+                       });
 }
 
 } // namespace ws

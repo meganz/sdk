@@ -37,9 +37,21 @@ FileServiceQueries::FileServiceQueries(Database& database):
     mSetFileRemoved(database.query()),
     mSetFileSize(database.query()),
     mSetFileSizeAndModificationTime(database.query()),
+    mSetFileVerified(database.query()),
     mSetNextFileID(database.query())
 {
-    mAddFile = "insert into files values ( "
+    mAddFile = "insert into files ( "
+               "  accessed, "
+               "  allocated_size, "
+               "  dirty, "
+               "  handle, "
+               "  id, "
+               "  modified, "
+               "  removed, "
+               "  reported_size, "
+               "  size, "
+               "  verified "
+               ") values ( "
                "  :accessed, "
                "  :allocated_size, "
                "  :dirty, "
@@ -48,7 +60,8 @@ FileServiceQueries::FileServiceQueries(Database& database):
                "  :modified, "
                "  :removed, "
                "  :reported_size, "
-               "  :size "
+               "  :size, "
+               "  :verified "
                ")";
 
     mAddFileDuration = "insert into file_durations values ( "
@@ -180,15 +193,18 @@ FileServiceQueries::FileServiceQueries(Database& database):
                          "   set accessed = :accessed "
                          " where id = :id";
 
+    // A flushed file's content is exactly what the new node's MAC covers.
     mSetFileHandle = "update files "
                      "   set dirty = 0 "
                      "     , handle = :handle "
+                     "     , verified = 1 "
                      " where id = :id";
 
     mSetFileModificationTime = "update files "
                                "   set accessed = :accessed "
                                "     , dirty = 1 "
                                "     , modified = :modified "
+                               "     , verified = 0 "
                                " where id = :id";
 
     mSetFileRemoved = "update files "
@@ -209,7 +225,12 @@ FileServiceQueries::FileServiceQueries(Database& database):
                                       "     , modified = :modified "
                                       "     , reported_size = :reported_size "
                                       "     , size = :size "
+                                      "     , verified = 0 "
                                       " where id = :id";
+
+    mSetFileVerified = "update files "
+                       "   set verified = :verified "
+                       " where id = :id";
 
     mSetNextFileID = "update file_id "
                      "   set next = :next";

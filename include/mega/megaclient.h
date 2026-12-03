@@ -32,9 +32,11 @@
 #include "http.h"
 #include "json.h"
 #include "mediafileattribute.h"
+#include "mega/feature_toggle.h"
 #include "name_collision.h"
 #include "nodemanager.h"
 #include "pendingcontactrequest.h"
+#include "pinned_items.h"
 #include "pubkeyaction.h"
 #include "pwm_file_parser.h"
 #include "request.h"
@@ -1664,6 +1666,12 @@ public:
     void getDiscountCodeInformation(const std::string& code,
                                     CommandDiscountCodeGetInfo::CompletionCallback completion);
 
+    // per-day s4 transfer usage; fromDate/toDate are YYYYMMDD (0 = server default today)
+    void getS4TransferUsage(int fromDate,
+                            int toDate,
+                            bool overallUsage,
+                            CommandGetS4TransferUsage::CompletionCallback completion);
+
     // enumerate Pro account purchase options
     // Optional countryCode to set the desired currency
     void purchase_enumeratequotaitems(const std::optional<std::string>& countryCode = std::nullopt);
@@ -1699,6 +1707,25 @@ public:
     // send event
     void sendevent(int, const char *, const char* viewId = nullptr, bool addJourneyId = false);
     void sendevent(int, const char *, int tag, const char* viewId = nullptr, bool addJourneyId = false);
+
+    // SDK-6795 gap-key events. The message is also logged at error level.
+    static constexpr int EVENT_ID_UPLOAD_TOKEN_MISSING_MACS = 800042;
+    static constexpr int EVENT_ID_DOWNLOAD_MAC_GAP_MATCH = 800043;
+    void sendMacGapEvent(int eventId, const std::string& message);
+
+    // SDK-6795: an upload token arrived while the chunk MACs do not cover the whole file, so
+    // the node key is not built and the upload starts again.
+    void reportIncompleteUploadMacs(const char* channelName,
+                                    const Transfer& t,
+                                    const chunkmac_map::Coverage& coverage);
+    // The same report without a Transfer (background media uploads).
+    void reportIncompleteUploadMacs(const char* channelName,
+                                    const chunkmac_map::Coverage& coverage,
+                                    std::uint32_t restarts,
+                                    bool resumed);
+    // SDK-6795: a download's MAC matched only with the chunks between the gap bounds left out
+    // (bounds as passed to chunkmac_map::macsmac_gaps).
+    void reportDownloadMacGapMatch(Transfer& t, size_t g1, size_t g2, size_t g3, size_t g4);
     void processHashcashSendevent();
 
     // create support ticket
@@ -1971,6 +1998,9 @@ public:
 
     // if logged into writable folder
     bool loggedIntoWritableFolder() const;
+
+    // false for folder links or when FEATURE_USER_ALERT is off
+    bool userAlertsEnabled() const;
 
     // start receiving external drive [dis]connect notifications
     bool startDriveMonitor();
@@ -2319,6 +2349,8 @@ public:
     // preferences can migrate here later without growing MegaClient).
     std::unique_ptr<ClientPrefsStore> mClientPrefsStore;
 
+    FeatureToggle mFeatureToggle;
+
     // DbTable iface to handle "statecache" for logged in user (implemented at SqliteAccountState object)
     unique_ptr<DbTable> sctable;
 
@@ -2458,12 +2490,6 @@ public:
 
     // incoming shares to be attached to a corresponding node
     newshare_list newshares;
-
-    // maps the handle of the root of shares with their corresponding share key
-    // out-shares: populated from 'ok0' element from `f` command
-    // in-shares: populated from readnodes() for `f` command
-    // map is cleared upon call to mergenewshares(), and used only temporary during `f` command.
-    std::map<NodeHandle, std::vector<byte>> mNewKeyRepository;
 
     // current request tag
     int reqtag;
@@ -2875,8 +2901,6 @@ public:
     void postReadNodes(bool notify, NodeManager::MissingParentNodes& missingParentNodes);
 #endif
 
-    void readok(JSON*);
-    void readokelement(JSON*);
     void readoutshares(JSON*);
     void readoutshareelement(JSON*);
 
@@ -2899,8 +2923,6 @@ public:
 
     void setkey(SymmCipher*, const char*);
     bool decryptkey(const char*, byte*, int, SymmCipher*, int, handle);
-
-    void handleauth(handle, byte*);
 
     // Entrance for server-client channel processing
     void handleScChannel();
@@ -3049,6 +3071,12 @@ public:
     // Pending contact keys during initialization
     std::map<attr_t, set<handle>> mPendingContactKeys;
 
+    // Nodes the user pinned, decoded lazily from the *!pin user attribute. Null while the value is
+    // unavailable -- never fetched, expired by a change elsewhere, or unable to decode. An empty
+    // result is a settled "nothing is pinned", also returned without an own user or on a
+    // non-default client.
+    const PinnedItems* pinnedItems();
+
     // invalidate received keys (when fail to load)
     void clearKeys();
 
@@ -3078,6 +3106,13 @@ public:
     void discarduser(handle, bool = true);
     void discarduser(const char*);
     void mappcr(handle, unique_ptr<PendingContactRequest>&&);
+    PendingContactRequest* addpcr(handle id,
+                                  const char* oemail,
+                                  const char* temail,
+                                  m_time_t ts,
+                                  m_time_t uts,
+                                  const char* msg,
+                                  bool outgoing);
     bool discardnotifieduser(User *);
 
     PendingContactRequest* findpcr(handle);
@@ -3946,6 +3981,8 @@ public:
 #endif
 
 private:
+    PinnedItems mPinnedItems;
+
 #ifdef ENABLE_SYNC
 
     using GetJSCDataCallback = std::function<void(JSCData, Error)>;

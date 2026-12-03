@@ -4,6 +4,7 @@
 #include <mega/common/node_info.h>
 #include <mega/common/testing/cloud_path.h>
 #include <mega/common/testing/file.h>
+#include <mega/fuse/common/constants.h>
 #include <mega/fuse/common/mount_event.h>
 #include <mega/fuse/common/mount_event_type.h>
 #include <mega/fuse/common/mount_info.h>
@@ -17,6 +18,8 @@
 #include <mega/fuse/platform/testing/wrappers.h>
 
 #include <filesystem>
+#include <set>
+#include <string>
 
 namespace mega
 {
@@ -408,6 +411,40 @@ TEST_F(FUSECommonTests, modify_preserves_node_attributes)
         ASSERT_NE(i, result->end()) << "Missing attribute: " << name;
         EXPECT_EQ(i->second, value) << "Unexpected value for attribute: " << name;
     }
+}
+
+TEST_F(FUSECommonTests, overlong_names)
+{
+    const auto name255 = std::string(MaxNameLength, 'a');
+    const auto name256 = std::string(MaxNameLength + 1, 'b');
+
+    // Create a directory to contain our children.
+    const auto parent = randomName();
+
+    ASSERT_EQ(ClientW()->makeDirectory(parent, "/x/s").errorOr(API_OK), API_OK);
+
+    // Create children, witness last so we know when the others are visible.
+    const auto parentPath = "/x/s/" + parent;
+
+    for (const auto& name: {name255, name256, std::string("witness")})
+        ASSERT_EQ(ClientW()->makeDirectory(name, parentPath).errorOr(API_OK), API_OK);
+
+    std::error_code error;
+
+    ASSERT_TRUE(waitFor(
+        [&]()
+        {
+            return fs::exists(MountPathW() / parent / "witness", error);
+        },
+        mDefaultTimeout));
+
+    // Overlong names are hidden, everything else is listed.
+    std::set<std::string> names;
+
+    for (const auto& entry: fs::directory_iterator(MountPathW() / parent))
+        names.emplace(entry.path().filename().string());
+
+    EXPECT_EQ(names, (std::set<std::string>{name255, "witness"}));
 }
 
 TEST_F(FUSECommonTests, reload)

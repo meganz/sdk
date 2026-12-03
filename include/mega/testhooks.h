@@ -25,12 +25,14 @@
 #include "mega/transfer/ws/ws_quota_types.h"
 #include "types.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace mega {
@@ -58,6 +60,7 @@ namespace mega {
     class DebugTestHook;
     struct Transfer;
     class TransferDbCommitter;
+    class chunkmac_map;
 
     namespace ws
     {
@@ -516,6 +519,364 @@ namespace mega {
         Snapshot mCounts;
     };
 
+    // SDK-6775: one WS connection event for onWsConnOpened / onWsConnClosed. conn and pool are
+    // identity tokens (never dereferenced by a test); urlh is the first 8 hex digits of the URL's
+    // SHA-256; localPort is the connection's local TCP port (CURLINFO_LOCAL_PORT, 0 if unknown),
+    // which lets a test relay find the tunnel of this connection.
+    struct WsConnEventForTesting
+    {
+        const void* conn = nullptr;
+        const void* pool = nullptr;
+        std::string url;
+        std::string urlh;
+        std::uint16_t localPort = 0;
+        bool pinned = false;
+    };
+
+    // SDK-6775: URL-scoped WS send/recv seams. Self-locked (own mutex, locked move) like
+    // WsRecvSwallowHook below. A test arms rules by pool URL:
+    //  - SendCap (BH-U): after arming, curl_ws_send may accept `param` more bytes on each
+    //    connection of the URL; then WsConn::curlSend returns without sending (no curl_ws_send,
+    //    no send stamp). The baseline is taken once per (connection, arm generation) and kept
+    //    until heal or re-arm, so a reconnect of the same WsConn does not refill it. connLimit > 0
+    //    applies the rule to the first connLimit connections seen only (CONN1).
+    //  - SendBlock (BLOCK-U): once per (connection, generation), the worker sleeps inside
+    //    WsConn::curlSend for `param` ms (0 = until healed); a heal or the engine stopping ends it.
+    //    Only a send that starts writing a frame blocks: a blocking send on a slow link blocks
+    //    while it writes the whole frame in one call. A call with nothing to send, or one
+    //    continuing a frame curl took in part, passes and leaves the block for the next frame.
+    //    WsConn::curlSend checks every frame it starts, also the next buffer's frame it goes on
+    //    to in the same call (after finishing a frame curl took in part).
+    //  - RecvSwallow (SW-U): WsConn::curlRecv discards the inbound frames of the URL's connections.
+    // healOnFire: the first ack-stall fire on a connection of the URL heals the rule; the test
+    // reports fires with noteAckStallFire() from its onWsAckStallForceReconnect observer.
+    // The product call sites read mArmedCount first (relaxed) and skip the lock when no rule is
+    // armed. The product side runs on WS workers with uploadMutex released and never takes
+    // uploadMutex while holding mMutex.
+    struct WsUrlSeamHook
+    {
+        enum class Mode : std::uint8_t
+        {
+            SendCap,
+            SendBlock,
+            RecvSwallow,
+        };
+
+        struct Stats
+        {
+            std::uint64_t blockedSends = 0; // curlSend calls that returned without sending
+            std::uint64_t blockWaits = 0; // SendBlock sleeps started
+            std::uint64_t emptyPasses = 0; // SendBlock: sends starting no frame that passed
+            std::uint64_t swallowed = 0; // inbound frames discarded
+            unsigned connsSeen = 0; // distinct connections the rules applied to
+            unsigned fires = 0; // ack-stall fires reported on the URL's connections
+            bool armed = false; // some rule of the URL is armed (not healed)
+        };
+
+        WsUrlSeamHook() = default;
+        WsUrlSeamHook(const WsUrlSeamHook&) = delete;
+        WsUrlSeamHook& operator=(const WsUrlSeamHook&) = delete;
+
+        WsUrlSeamHook(WsUrlSeamHook&& other) noexcept
+        {
+            std::lock_guard<std::mutex> g(other.mMutex);
+            moveFromLocked(other);
+        }
+
+        WsUrlSeamHook& operator=(WsUrlSeamHook&& other) noexcept
+        {
+            if (this != &other)
+            {
+                std::scoped_lock lk(mMutex, other.mMutex);
+                moveFromLocked(other);
+            }
+            return *this;
+        }
+
+        // Arms (or re-arms) the `mode` rule of `url`. Re-arming starts a new generation: fresh
+        // per-connection baselines and stats.
+        void arm(const std::string& url,
+                 const Mode mode,
+                 const std::uint64_t param = 0,
+                 const unsigned connLimit = 0,
+                 const bool healOnFire = false)
+        {
+            std::lock_guard<std::mutex> g(mMutex);
+            Rule* r = findLocked(url, mode);
+            if (!r)
+            {
+                mRules.push_back(Rule{});
+                r = &mRules.back();
+                r->url = url;
+                r->mode = mode;
+            }
+            if (!r->armed)
+            {
+                mArmedCount.fetch_add(1, std::memory_order_relaxed);
+            }
+            r->armed = true;
+            r->param = param;
+            r->connLimit = connLimit;
+            r->healOnFire = healOnFire;
+            r->generation = ++mGeneration;
+            r->conns.clear();
+            r->stats = Stats{};
+        }
+
+        // Heals every rule of `url`: traffic flows again.
+        void heal(const std::string& url)
+        {
+            std::lock_guard<std::mutex> g(mMutex);
+            for (auto& r: mRules)
+            {
+                if (r.url == url)
+                {
+                    disarmLocked(r);
+                }
+            }
+        }
+
+        // An ack-stall fire on `conn`: counted for the URL the connection last reached a rule on;
+        // the healOnFire rules of that URL are healed. Returns the URL (empty if none).
+        std::string noteAckStallFire(const void* conn)
+        {
+            std::lock_guard<std::mutex> g(mMutex);
+            std::string url;
+            for (const auto& cu: mConnUrls)
+            {
+                if (cu.first == conn)
+                {
+                    url = cu.second;
+                    break;
+                }
+            }
+            for (auto& r: mRules)
+            {
+                if (url.empty() || r.url != url)
+                {
+                    continue;
+                }
+                ++r.stats.fires;
+                if (r.healOnFire)
+                {
+                    disarmLocked(r);
+                }
+            }
+            return url;
+        }
+
+        void reset()
+        {
+            std::lock_guard<std::mutex> g(mMutex);
+            mRules.clear();
+            mConnUrls.clear();
+            mArmedCount.store(0, std::memory_order_relaxed);
+        }
+
+        Stats stats(const std::string& url) const
+        {
+            std::lock_guard<std::mutex> g(mMutex);
+            Stats s;
+            for (const auto& r: mRules)
+            {
+                if (r.url != url)
+                {
+                    continue;
+                }
+                s.blockedSends += r.stats.blockedSends;
+                s.blockWaits += r.stats.blockWaits;
+                s.emptyPasses += r.stats.emptyPasses;
+                s.swallowed += r.stats.swallowed;
+                s.connsSeen += r.stats.connsSeen;
+                s.fires = r.stats.fires > s.fires ? r.stats.fires : s.fires;
+                s.armed = s.armed || r.armed;
+            }
+            return s;
+        }
+
+        // Fast path for the product call sites.
+        bool anyArmed() const noexcept
+        {
+            return mArmedCount.load(std::memory_order_relaxed) > 0;
+        }
+
+        // Product side, WsConn::curlSend: true = return without sending (SendCap reached).
+        bool sendBlocked(const void* conn, const std::string& url, const std::uint64_t accepted)
+        {
+            std::lock_guard<std::mutex> g(mMutex);
+            Rule* r = findLocked(url, Mode::SendCap);
+            if (!r || !r->armed)
+            {
+                return false;
+            }
+            const ConnState* cs = connStateLocked(*r, conn, accepted);
+            if (!cs || accepted < cs->baseline || accepted - cs->baseline < r->param)
+            {
+                return false;
+            }
+            ++r->stats.blockedSends;
+            return true;
+        }
+
+        // Product side, WsConn::curlSend: the SendBlock sleep of a send that starts writing a frame
+        // of frameBytes (0: the send starts no frame). stopRequested() is polled.
+        template<class StopRequested>
+        void sendBlockWait(const void* conn,
+                           const std::string& url,
+                           const long long frameBytes,
+                           StopRequested&& stopRequested)
+        {
+            std::uint64_t ms = 0;
+            std::uint64_t generation = 0;
+            {
+                std::lock_guard<std::mutex> g(mMutex);
+                Rule* r = findLocked(url, Mode::SendBlock);
+                if (!r || !r->armed)
+                {
+                    return;
+                }
+                ConnState* cs = connStateLocked(*r, conn, 0);
+                if (!cs || cs->blockDone)
+                {
+                    return;
+                }
+                if (frameBytes <= 0)
+                {
+                    ++r->stats.emptyPasses;
+                    return;
+                }
+                cs->blockDone = true;
+                ++r->stats.blockWaits;
+                ms = r->param;
+                generation = r->generation;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            while (!stopRequested())
+            {
+                {
+                    std::lock_guard<std::mutex> g(mMutex);
+                    const Rule* r = findLocked(url, Mode::SendBlock);
+                    if (!r || !r->armed || r->generation != generation)
+                    {
+                        return;
+                    }
+                }
+                if (ms && std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(ms))
+                {
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+
+        // Product side, WsConn::curlRecv: true = discard this inbound frame.
+        bool swallowRecv(const void* conn, const std::string& url)
+        {
+            std::lock_guard<std::mutex> g(mMutex);
+            Rule* r = findLocked(url, Mode::RecvSwallow);
+            if (!r || !r->armed || !connStateLocked(*r, conn, 0))
+            {
+                return false;
+            }
+            ++r->stats.swallowed;
+            return true;
+        }
+
+    private:
+        struct ConnState
+        {
+            const void* conn = nullptr;
+            std::uint64_t baseline = 0;
+            bool blockDone = false;
+        };
+
+        struct Rule
+        {
+            std::string url;
+            Mode mode = Mode::SendCap;
+            std::uint64_t param = 0;
+            unsigned connLimit = 0;
+            bool healOnFire = false;
+            bool armed = false;
+            std::uint64_t generation = 0;
+            std::vector<ConnState> conns;
+            Stats stats;
+        };
+
+        void moveFromLocked(WsUrlSeamHook& other)
+        {
+            mRules = std::move(other.mRules);
+            mConnUrls = std::move(other.mConnUrls);
+            mGeneration = other.mGeneration;
+            mArmedCount.store(other.mArmedCount.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+            other.mRules.clear();
+            other.mConnUrls.clear();
+            other.mArmedCount.store(0, std::memory_order_relaxed);
+        }
+
+        Rule* findLocked(const std::string& url, const Mode mode)
+        {
+            for (auto& r: mRules)
+            {
+                if (r.mode == mode && r.url == url)
+                {
+                    return &r;
+                }
+            }
+            return nullptr;
+        }
+
+        void disarmLocked(Rule& r)
+        {
+            if (r.armed)
+            {
+                r.armed = false;
+                mArmedCount.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+
+        // The rule's state for `conn`, created on first sight (baseline = accepted) unless the
+        // rule's connLimit is already used up (nullptr: the rule does not apply to this conn).
+        ConnState* connStateLocked(Rule& r, const void* conn, const std::uint64_t accepted)
+        {
+            for (auto& cs: r.conns)
+            {
+                if (cs.conn == conn)
+                {
+                    return &cs;
+                }
+            }
+            if (r.connLimit && r.conns.size() >= r.connLimit)
+            {
+                return nullptr;
+            }
+            r.conns.push_back(ConnState{conn, accepted, false});
+            ++r.stats.connsSeen;
+            bool known = false;
+            for (auto& cu: mConnUrls)
+            {
+                if (cu.first == conn)
+                {
+                    cu.second = r.url;
+                    known = true;
+                    break;
+                }
+            }
+            if (!known)
+            {
+                mConnUrls.emplace_back(conn, r.url);
+            }
+            return &r.conns.back();
+        }
+
+        mutable std::mutex mMutex;
+        std::vector<Rule> mRules;
+        std::vector<std::pair<const void*, std::string>> mConnUrls; // last rule URL per conn
+        std::uint64_t mGeneration = 0;
+        std::atomic<int> mArmedCount{0};
+    };
+
     // Self-locked, always-compiled recv-swallow hook (SDK-5360 fu8 Session 6 ack-stall
     // repro). When armed, WsConn::curlRecv DISCARDS inbound server frames without running
     // onmessage(), so the per-conn liveness stamp (WsConn::mLastInboundFrameDs) and the
@@ -655,6 +1016,17 @@ namespace mega {
         Requeue,
     };
 
+    // SDK-6515: the WS engine sites that use MegaClient after the engine's stop check, as reported
+    // by onWsPastStopGateForTesting and onWsClientUseForTesting. Always-compiled, like the WS enums
+    // above.
+    enum class WsClientUseSite
+    {
+        FirstOpen, // WsUploadFile::readData, first open: mClient.fsaccess->newfileaccess()
+        PeriodicStat, // WsUploadFile::readData, periodic stat: mClient.fsaccess->newfileaccess()
+        InvalidatePinned, // UploadEngine::Impl::invalidatePinnedSessionUrl: wsPostToClientThread
+        ReadFailureCallback, // WsPool::sendChunk after a failed read: impl.mCb.onFail
+    };
+
     struct MegaTestHooks
     {
         // O-13: guards whole-struct assignment (e.g. `globalMegaTestHooks = MegaTestHooks();`
@@ -718,6 +1090,20 @@ namespace mega {
         std::function<
             void(const int /*httpStatus*/, const unsigned /*curlCode*/, const bool /*failed*/)>
             onHttpReqFinish;
+        // SDK-6515 ordering seam: fired from ~CurlHttpIO right after the curl_global_cleanup()
+        // decision and OUTSIDE curlMutex. remainingInstances is the post-decrement count of live
+        // CurlHttpIO objects; performed says whether curl_global_cleanup() actually ran — false
+        // when it was skipped because a WS upload engine had been leaked at locallogout (see
+        // CurlHttpIO::keepGlobalStateAlive). Observation only.
+        std::function<void(int /*remainingInstances*/, bool /*performed*/)> onCurlGlobalCleanup;
+        // SDK-6515 send-boundary seam: fired twice around the single curl_ws_send() in
+        // WsBuf::sendWS, on the pool worker thread, with the upload mutex released (ScopedUnlock
+        // in WsPool::poolWorkerThread). afterSend=false fires BEFORE the call (res is 0) and may
+        // block: a parked worker is in the same engine state as one blocked inside a Windows
+        // Schannel send (live easy handle, no stop check). afterSend=true reports the CURLcode.
+        // conn is the WsConn, for identity only.
+        std::function<void(const void* /*conn*/, bool /*afterSend*/, int /*res*/)>
+            onWsSendBoundaryForTesting;
         std::function<bool(const std::string&, long, std::string&)> onWsHandshake;
         std::function<void(dstime&)> onWsUploadSustainedHandshakeFailureWindowDs;
         // C-7 (SDK-5360 fu8 S12): consulted at the sustained-handshake-failure escalation
@@ -735,6 +1121,16 @@ namespace mega {
         // lambda sleeps to simulate the stuck read; the locallogout path must stay
         // bounded regardless.
         std::function<void(std::uint32_t /*fileno*/)> onWsUploadBlockingReadForTesting;
+        // SDK-6515 seams around each WsClientUseSite, on the worker thread. id is the upload's
+        // fileno (for InvalidatePinned, the first victim's). onWsPastStopGateForTesting fires once
+        // the site has passed the engine's stop check, with the upload mutex released, and may
+        // block: a parked worker is in the state of one descheduled there. onWsClientUseForTesting
+        // fires immediately before the MegaClient use; returning true makes the site take its
+        // existing stop-bail return instead, so a test can record a use after the engine leaked
+        // without executing it.
+        std::function<void(WsClientUseSite /*site*/, std::uint32_t /*id*/)>
+            onWsPastStopGateForTesting;
+        std::function<bool(WsClientUseSite /*site*/, std::uint32_t /*id*/)> onWsClientUseForTesting;
         // S16 Gate-3 seam: fired from WsUploadFile::queueConfirmedChunkMacs whenever a
         // server-confirmed chunkmac map is queued (worker thread, pre-drain) — the
         // deterministic mid-transfer statecache exercise keys its commit+logout on it.
@@ -744,7 +1140,21 @@ namespace mega {
             onWsUploadFailureDetached;
         std::function<bool(std::uint32_t /*fileno*/, std::string& /*payload*/)>
             onWsUploadCorruptToken;
+        // SDK-6795 integrity tests: fault injection at the upload token (WS and HTTP), after the
+        // chunk MACs are merged and before the node key is built. A test can drop chunk MACs
+        // here (chunkmac_map::dropChunkMacForTesting) to make the gaps an incomplete merge would.
+        std::function<void(m_off_t /*fileSize*/, chunkmac_map& /*macs*/)> onUploadTokenChunkMacs;
+        // SDK-6820 tests: the WS client-thread merge (MegaClient::wsMergeDrainedChunkMacs) ignored
+        // this many re-sent chunk MACs at or below the condensed prefix. Lets a test prove that a
+        // below-fold re-ack reached the merge. Client thread.
+        std::function<void(size_t /*ignored*/)> onWsMergeIgnoredFoldedChunkMacs;
+        // SDK-6795 integrity tests: an upload that holds its token and waits to create the node
+        // (TransferSlot::doio), before any check. Lets a test emulate a transfer cached by an
+        // older SDK.
+        std::function<void(Transfer& /*transfer*/)> onPendingUploadCompletion;
         std::function<void(int /*tag*/)> onUploadPutnodesStarted;
+        std::function<void(MegaClient* /*client*/, std::uint64_t /*apType nameid*/)>
+            onActionPacketProcessed;
         // B9 regression hooks. Read/written only from the pool worker thread + test
         // thread; assignment to either field must go through globalMegaTestHooks like
         // every other hook. Returning true from onWsConnForceCloseNow requests that the
@@ -874,6 +1284,55 @@ namespace mega {
         // test body can install hooks — so a runtime seam is required for self-configuration).
         std::function<void(dstime&)> onWsUploadAckStallTimeoutDs;
         std::function<void(dstime&)> onWsUploadTailCompletionTimeoutDs;
+        // SDK-6860: true makes this WS upload's post-upload verify report a transient error, so it
+        // stays in the transfer list after it left the WS queue, until the verify retry.
+        std::function<bool(int /*tag*/)> onWsUploadVerifyHold;
+        // SDK-6775 seams (restored uploads, pinned pools). The observers only record.
+        // onWsConnOpened / onWsConnClosed fire on the connection's WS worker and
+        // onWsPinnedInvalidated after the invalidation, all with uploadMutex RELEASED;
+        // onWsAdmissionReleased fires UNDER uploadMutex and must never call the engine.
+        std::function<void(const WsConnEventForTesting&)> onWsConnOpened;
+        std::function<void(const WsConnEventForTesting&, const char* /*reason*/)> onWsConnClosed;
+        std::function<void(const std::string& /*urlh*/, const char* /*reason*/)>
+            onWsPinnedInvalidated;
+        std::function<void(const std::string& /*urlh*/, const char* /*reason*/)>
+            onWsAdmissionReleased;
+        // USC-B: rewrites the size classes of a successful USC reply before they are applied
+        // (client thread, under uploadMutex); drop = true turns the reply into an API_EAGAIN
+        // failure.
+        std::function<void(std::vector<std::pair<std::string, m_off_t>>& /*urls*/, bool& /*drop*/)>
+            onWsUscSizeClasses;
+        // A pool's age at the POOLFRESHNESS check (WS manager, under uploadMutex): a test can age
+        // a pool past 24 h. pool is an identity token.
+        std::function<void(const void* /*pool*/, dstime& /*ageDs*/)> onWsPoolFreshnessAgeDs;
+        // A pinned URL's age since its last use, at the admission age guard (WS manager, under
+        // uploadMutex).
+        std::function<void(const std::string& /*url*/, m_time_t& /*ageS*/)> onWsPinnedUrlAgeS;
+        // SDK-6775: a pinned connection's worker inside the read that precedes acting on a
+        // force-reconnect (worker, uploadMutex released). conn is an identity token.
+        std::function<void(const void* /*conn*/, const std::string& /*url*/)> onWsHonourRead;
+        // SDK-6775: the WS manager inside its unlocked curl poll (manager thread, uploadMutex
+        // released). A test may sleep here to stand for a process freeze.
+        std::function<void()> onWsManagerPoll;
+        // SDK-6775: the turn limit of an admitted restored upload (WS manager, under
+        // uploadMutex): a test may shorten it.
+        std::function<void(dstime& /*turnMaxDs*/)> onWsPinnedTurnMaxDs;
+        // SDK-6775: the no-progress window after which a holder stuck inside a send gives its
+        // turn away (WS manager, under uploadMutex): a test may shorten it.
+        std::function<void(dstime& /*windowDs*/)> onWsSendStuckWindowDs;
+        // A PUT restored from the transfer cache by startxfer (client thread): tag, its last access
+        // time before and after startxfer stamps it, whether it kept a WS session URL, a
+        // fingerprint of its key and IV (never the key) and whether the key / the IV is zero.
+        std::function<void(int /*tag*/,
+                           m_time_t /*lastAccessBefore*/,
+                           m_time_t /*lastAccessAfter*/,
+                           bool /*wsKept*/,
+                           const std::string& /*keyFp*/,
+                           bool /*keyZero*/,
+                           bool /*ivZero*/)>
+            onTransferRestored;
+        // Self-locked (own mutex + locked move), like wsRecvSwallowHook above.
+        WsUrlSeamHook wsUrlSeamHook;
 
         // SDK-6298 WS upload-quota ledger seams. All fire on the client thread with no
         // engine lock held.
@@ -961,16 +1420,24 @@ namespace mega {
             onHookResetTransferLastAccessTime = std::move(other.onHookResetTransferLastAccessTime);
             interceptLocklessCSRequest = std::move(other.interceptLocklessCSRequest);
             onHttpReqFinish = std::move(other.onHttpReqFinish);
+            onCurlGlobalCleanup = std::move(other.onCurlGlobalCleanup);
+            onWsSendBoundaryForTesting = std::move(other.onWsSendBoundaryForTesting);
             onWsHandshake = std::move(other.onWsHandshake);
             onWsUploadSustainedHandshakeFailureWindowDs =
                 std::move(other.onWsUploadSustainedHandshakeFailureWindowDs);
             onWsHandshakeFailureCandidateVeto = std::move(other.onWsHandshakeFailureCandidateVeto);
             onWsUploadBlockingReadForTesting = std::move(other.onWsUploadBlockingReadForTesting);
+            onWsPastStopGateForTesting = std::move(other.onWsPastStopGateForTesting);
+            onWsClientUseForTesting = std::move(other.onWsClientUseForTesting);
             onWsConfirmedMacsQueuedForTesting =
                 std::move(other.onWsConfirmedMacsQueuedForTesting);
             onWsUploadFailureDetached = std::move(other.onWsUploadFailureDetached);
             onWsUploadCorruptToken = std::move(other.onWsUploadCorruptToken);
+            onUploadTokenChunkMacs = std::move(other.onUploadTokenChunkMacs);
+            onWsMergeIgnoredFoldedChunkMacs = std::move(other.onWsMergeIgnoredFoldedChunkMacs);
+            onPendingUploadCompletion = std::move(other.onPendingUploadCompletion);
             onUploadPutnodesStarted = std::move(other.onUploadPutnodesStarted);
+            onActionPacketProcessed = std::move(other.onActionPacketProcessed);
             onWsConnForceCloseNow = std::move(other.onWsConnForceCloseNow);
             onWsPoolReconnectAttempt = std::move(other.onWsPoolReconnectAttempt);
             onWsAckStallForceReconnect = std::move(other.onWsAckStallForceReconnect);
@@ -982,6 +1449,20 @@ namespace mega {
             onWsUploadAckStallTimeoutDs = std::move(other.onWsUploadAckStallTimeoutDs);
             onWsUploadTailCompletionTimeoutDs =
                 std::move(other.onWsUploadTailCompletionTimeoutDs);
+            onWsUploadVerifyHold = std::move(other.onWsUploadVerifyHold);
+            onWsConnOpened = std::move(other.onWsConnOpened);
+            onWsConnClosed = std::move(other.onWsConnClosed);
+            onWsPinnedInvalidated = std::move(other.onWsPinnedInvalidated);
+            onWsAdmissionReleased = std::move(other.onWsAdmissionReleased);
+            onWsUscSizeClasses = std::move(other.onWsUscSizeClasses);
+            onWsPoolFreshnessAgeDs = std::move(other.onWsPoolFreshnessAgeDs);
+            onWsPinnedUrlAgeS = std::move(other.onWsPinnedUrlAgeS);
+            onWsHonourRead = std::move(other.onWsHonourRead);
+            onWsManagerPoll = std::move(other.onWsManagerPoll);
+            onWsPinnedTurnMaxDs = std::move(other.onWsPinnedTurnMaxDs);
+            onWsSendStuckWindowDs = std::move(other.onWsSendStuckWindowDs);
+            onTransferRestored = std::move(other.onTransferRestored);
+            wsUrlSeamHook = std::move(other.wsUrlSeamHook);
             onWsSessionUrlTransition = std::move(other.onWsSessionUrlTransition);
             onWsChunkSendOverquota = std::move(other.onWsChunkSendOverquota);
             onWsTeardownWorkerChurn = std::move(other.onWsTeardownWorkerChurn);
@@ -1188,6 +1669,32 @@ namespace mega {
         if (_fn) _fn((HTTPSTATUS), (CURLCODE), (FAILED)); \
     } while (0)
 
+#define DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(REMAININGINSTANCES, PERFORMED) \
+        do \
+        { \
+            std::function<void(int, bool)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onCurlGlobalCleanup; \
+            } \
+            if (_fn) \
+                _fn((REMAININGINSTANCES), (PERFORMED)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_SEND_BOUNDARY(CONN, AFTERSEND, RES) \
+        do \
+        { \
+            std::function<void(const void*, bool, int)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsSendBoundaryForTesting; \
+            } \
+            if (_fn) \
+                _fn((CONN), (AFTERSEND), (RES)); \
+        } \
+        while (0)
+
 #define DEBUG_TEST_HOOK_HEARTBEAT_RECEIVED(STATUSCODE, REQID) \
         { \
             if (globalMegaTestHooks.onHeartbeatReceived) \
@@ -1368,6 +1875,32 @@ namespace mega {
             } \
             if (_fn) \
                 _fn((FILENO)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(SITE, ID) \
+        do \
+        { \
+            std::function<void(WsClientUseSite, std::uint32_t)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsPastStopGateForTesting; \
+            } \
+            if (_fn) \
+                _fn((SITE), (ID)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_CLIENT_USE(SITE, ID, OUT_BAIL) \
+        do \
+        { \
+            std::function<bool(WsClientUseSite, std::uint32_t)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsClientUseForTesting; \
+            } \
+            if (_fn) \
+                (OUT_BAIL) = _fn((SITE), (ID)); \
         } \
         while (0)
 
@@ -1621,6 +2154,188 @@ namespace mega {
         } \
         while (0)
 
+    // SDK-6775 seams. Observers and value seams use the copy-under-lock / invoke-outside-lock
+    // idiom; their argument expressions are evaluated only when a hook is installed. The
+    // WsUrlSeamHook macros read its armed count first and skip its lock when nothing is armed.
+#define DEBUG_TEST_HOOK_WS_CONN_OPENED(EV) \
+        do \
+        { \
+            std::function<void(const WsConnEventForTesting&)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsConnOpened; \
+            } \
+            if (_fn) \
+                _fn((EV)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_CONN_CLOSED(EV, REASON) \
+        do \
+        { \
+            std::function<void(const WsConnEventForTesting&, const char*)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsConnClosed; \
+            } \
+            if (_fn) \
+                _fn((EV), (REASON)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_PINNED_INVALIDATED(URLH, REASON) \
+        do \
+        { \
+            std::function<void(const std::string&, const char*)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsPinnedInvalidated; \
+            } \
+            if (_fn) \
+                _fn((URLH), (REASON)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_ADMISSION_RELEASED(URLH, REASON) \
+        do \
+        { \
+            std::function<void(const std::string&, const char*)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsAdmissionReleased; \
+            } \
+            if (_fn) \
+                _fn((URLH), (REASON)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_USC_SIZE_CLASSES(URLS, DROP) \
+        do \
+        { \
+            std::function<void(std::vector<std::pair<std::string, m_off_t>>&, bool&)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsUscSizeClasses; \
+            } \
+            if (_fn) \
+                _fn((URLS), (DROP)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_POOL_FRESHNESS_AGE_DS(POOLPTR, AGEDS) \
+        do \
+        { \
+            std::function<void(const void*, dstime&)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsPoolFreshnessAgeDs; \
+            } \
+            if (_fn) \
+                _fn((POOLPTR), (AGEDS)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_PINNED_URL_AGE_S(URL, AGES) \
+        do \
+        { \
+            std::function<void(const std::string&, m_time_t&)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsPinnedUrlAgeS; \
+            } \
+            if (_fn) \
+                _fn((URL), (AGES)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_HONOUR_READ(CONN, URL) \
+        do \
+        { \
+            std::function<void(const void*, const std::string&)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsHonourRead; \
+            } \
+            if (_fn) \
+                _fn((CONN), (URL)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_MANAGER_POLL() \
+        do \
+        { \
+            std::function<void()> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsManagerPoll; \
+            } \
+            if (_fn) \
+                _fn(); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_PINNED_TURN_MAX_DS(TURNMAXDS) \
+        do \
+        { \
+            std::function<void(dstime&)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsPinnedTurnMaxDs; \
+            } \
+            if (_fn) \
+                _fn((TURNMAXDS)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_SEND_STUCK_WINDOW_DS(WINDOWDS) \
+        do \
+        { \
+            std::function<void(dstime&)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onWsSendStuckWindowDs; \
+            } \
+            if (_fn) \
+                _fn((WINDOWDS)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_TRANSFER_RESTORED(TAG, BEFORE, AFTER, WSKEPT, KEYFP, KEYZERO, IVZERO) \
+        do \
+        { \
+            std::function<void(int, m_time_t, m_time_t, bool, const std::string&, bool, bool)> \
+                _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onTransferRestored; \
+            } \
+            if (_fn) \
+                _fn((TAG), (BEFORE), (AFTER), (WSKEPT), (KEYFP), (KEYZERO), (IVZERO)); \
+        } \
+        while (0)
+
+#define DEBUG_TEST_HOOK_WS_URL_SEND_GATE(CONN, URL, ACCEPTED, OUT_BLOCKED) \
+        { \
+            if (globalMegaTestHooks.wsUrlSeamHook.anyArmed()) \
+                (OUT_BLOCKED) = \
+                    globalMegaTestHooks.wsUrlSeamHook.sendBlocked((CONN), (URL), (ACCEPTED)); \
+        }
+
+#define DEBUG_TEST_HOOK_WS_URL_SEND_BLOCK(CONN, URL, FRAME_BYTES, STOP_REQUESTED) \
+        { \
+            if (globalMegaTestHooks.wsUrlSeamHook.anyArmed()) \
+                globalMegaTestHooks.wsUrlSeamHook.sendBlockWait((CONN), \
+                                                                (URL), \
+                                                                (FRAME_BYTES), \
+                                                                (STOP_REQUESTED)); \
+        }
+
+#define DEBUG_TEST_HOOK_WS_URL_RECV_SWALLOW(CONN, URL, OUTBOOL) \
+        { \
+            if (!(OUTBOOL) && globalMegaTestHooks.wsUrlSeamHook.anyArmed()) \
+                (OUTBOOL) = globalMegaTestHooks.wsUrlSeamHook.swallowRecv((CONN), (URL)); \
+        }
+
 #define DEBUG_TEST_HOOK_FILEFINGERPRINT_USE_LEGACY_BUGGY_SPARSE_CRC(FLAG) \
         do \
         { \
@@ -1765,6 +2480,19 @@ namespace mega {
                 _fn((WASOWNED)); \
         } \
         while (0)
+
+#define DEBUG_TEST_HOOK_ACTION_PACKET_PROCESSED(CLIENT, NAME) \
+        do \
+        { \
+            std::function<void(MegaClient*, std::uint64_t)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onActionPacketProcessed; \
+            } \
+            if (_fn) \
+                _fn((CLIENT), (NAME)); \
+        } \
+        while (0)
 #else
     #define DEBUG_TEST_HOOK_HTTPREQ_POST(x)
     #define DEBUG_TEST_HOOK_RAIDBUFFERMANAGER_SETISRAID(x)
@@ -1781,6 +2509,8 @@ namespace mega {
 #define DEBUG_TEST_HOOK_INTERCEPT_LOCKLESS_CS_REQUEST(pendingLocklessCS)
 #define DEBUG_TEST_HOOK_INTERCEPT_CS_REQUEST(pendingCS)
 #define DEBUG_TEST_HOOK_HTTPREQ_FINISH(HTTPSTATUS, CURLCODE, FAILED)
+#define DEBUG_TEST_HOOK_CURL_GLOBAL_CLEANUP(REMAININGINSTANCES, PERFORMED)
+#define DEBUG_TEST_HOOK_WS_SEND_BOUNDARY(CONN, AFTERSEND, RES)
 #define DEBUG_TEST_HOOK_HEARTBEAT_RECEIVED(STATUSCODE, REQID)
 #define DEBUG_TEST_HOOK_WS_HANDSHAKE(URL, TIMEOUTMS, ERRSTRING, SHOULDFAIL)
 #define DEBUG_TEST_HOOK_WSUPLOAD_SUSTAINED_HANDSHAKE_FAILURE_WINDOW_DS(WINDOWDS)
@@ -1798,6 +2528,8 @@ namespace mega {
 #define DEBUG_TEST_HOOK_WSPOOL_RECONNECT_ATTEMPT(POOLPTR, RETRYCOUNT, FIRSTFAILUREDS)
 #define DEBUG_TEST_HOOK_WS_HANDSHAKE_FAILURE_CANDIDATE_VETO(POOLPTR, FILENO, OUTVETO)
 #define DEBUG_TEST_HOOK_WSUPLOAD_BLOCKING_READ(FILENO)
+#define DEBUG_TEST_HOOK_WS_PAST_STOP_GATE(SITE, ID)
+#define DEBUG_TEST_HOOK_WS_CLIENT_USE(SITE, ID, OUT_BAIL)
 #define DEBUG_TEST_HOOK_WS_CONFIRMED_MACS_QUEUED(FILENO, QUEUEDMAPS)
 #define DEBUG_TEST_HOOK_WS_ACKSTALL_FORCE_RECONNECT(CONNPTR, POOLPTR)
 #define DEBUG_TEST_HOOK_WS_TAILCOMPLETION_RECOVERY(FILENO, POOLPTR)
@@ -1817,6 +2549,21 @@ namespace mega {
 #define DEBUG_TEST_HOOK_WS_QUOTA_DEDUCTED(H, SIZE, REMAINING)
 #define DEBUG_TEST_HOOK_WS_GATE_BP_SAMPLE(POOLPTR, OPEN, BP)
 #define DEBUG_TEST_HOOK_WS_GATE_GOODPUT(POOLPTR, CONNS, BPS, OUT_OVERRIDDEN)
+#define DEBUG_TEST_HOOK_WS_CONN_OPENED(EV)
+#define DEBUG_TEST_HOOK_WS_CONN_CLOSED(EV, REASON)
+#define DEBUG_TEST_HOOK_WS_PINNED_INVALIDATED(URLH, REASON)
+#define DEBUG_TEST_HOOK_WS_ADMISSION_RELEASED(URLH, REASON)
+#define DEBUG_TEST_HOOK_WS_USC_SIZE_CLASSES(URLS, DROP)
+#define DEBUG_TEST_HOOK_WS_POOL_FRESHNESS_AGE_DS(POOLPTR, AGEDS)
+#define DEBUG_TEST_HOOK_WS_PINNED_URL_AGE_S(URL, AGES)
+#define DEBUG_TEST_HOOK_WS_HONOUR_READ(CONN, URL)
+#define DEBUG_TEST_HOOK_WS_MANAGER_POLL()
+#define DEBUG_TEST_HOOK_WS_PINNED_TURN_MAX_DS(TURNMAXDS)
+#define DEBUG_TEST_HOOK_WS_SEND_STUCK_WINDOW_DS(WINDOWDS)
+#define DEBUG_TEST_HOOK_TRANSFER_RESTORED(TAG, BEFORE, AFTER, WSKEPT, KEYFP, KEYZERO, IVZERO)
+#define DEBUG_TEST_HOOK_WS_URL_SEND_GATE(CONN, URL, ACCEPTED, OUT_BLOCKED)
+#define DEBUG_TEST_HOOK_WS_URL_SEND_BLOCK(CONN, URL, FRAME_BYTES, STOP_REQUESTED)
+#define DEBUG_TEST_HOOK_WS_URL_RECV_SWALLOW(CONN, URL, OUTBOOL)
 #define DEBUG_TEST_HOOK_FILEFINGERPRINT_USE_LEGACY_BUGGY_SPARSE_CRC(FLAG)
 #define DEBUG_TEST_HOOK_DEVICE_ID(DEVICEID)
 #define DEBUG_TEST_HOOK_HASHCASH_CALCULATION_STARTED
@@ -1828,6 +2575,7 @@ namespace mega {
 #define DEBUG_TEST_HOOK_PARTIAL_DOWNLOAD(H, L, O)
 #define DEBUG_TEST_HOOK_TCP_SERVER_SIMULATE_ACCEPT_FAILURE(OUT_FAIL)
 #define DEBUG_TEST_HOOK_TCP_SERVER_CONNECTION_CLOSED(WASOWNED)
+#define DEBUG_TEST_HOOK_ACTION_PACKET_PROCESSED(CLIENT, NAME)
 #endif
 
 } // namespace

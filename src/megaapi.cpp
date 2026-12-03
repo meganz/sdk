@@ -49,9 +49,9 @@ MegaProxy::MegaProxy()
 
 MegaProxy::~MegaProxy()
 {
-	delete username;
-	delete password;
-	delete proxyURL;
+    delete[] username;
+    delete[] password;
+    delete[] proxyURL;
 }
 
 void MegaProxy::setProxyType(int newProxyType)
@@ -62,7 +62,7 @@ void MegaProxy::setProxyType(int newProxyType)
 void MegaProxy::setProxyURL(const char* newProxyURL)
 {
     if (proxyURL)
-        delete proxyURL;
+        delete[] proxyURL;
 
     proxyURL = MegaApi::strdup(newProxyURL);
 }
@@ -70,10 +70,10 @@ void MegaProxy::setProxyURL(const char* newProxyURL)
 void MegaProxy::setCredentials(const char* newUsername, const char* newPassword)
 {
     if (username)
-        delete username;
+        delete[] username;
 
     if (password)
-        delete password;
+        delete[] password;
 
     username = MegaApi::strdup(newUsername);
     password = MegaApi::strdup(newPassword);
@@ -1281,6 +1281,11 @@ MegaBackupInfoList* MegaRequest::getMegaBackupInfoList() const
     return nullptr;
 }
 
+MegaPinnedItemList* MegaRequest::getMegaPinnedItemList() const
+{
+    return nullptr;
+}
+
 #ifdef ENABLE_SYNC
 
 MegaSyncStallList* MegaRequest::getMegaSyncStallList() const
@@ -2259,6 +2264,16 @@ void MegaApi::resetCredentials(MegaUser *user, MegaRequestListener *listener)
     pImpl->resetCredentials(user, listener);
 }
 
+int MegaApi::setFeatureToggleEnabled(int feature, bool enabled)
+{
+    return pImpl->setFeatureToggleEnabled(feature, enabled);
+}
+
+bool MegaApi::isFeatureToggleEnabled(int feature)
+{
+    return pImpl->isFeatureToggleEnabled(feature);
+}
+
 void MegaApi::setLogLevel(int logLevel)
 {
     MegaApiImpl::setLogLevel(logLevel);
@@ -3075,6 +3090,14 @@ bool MegaApi::isS4Enabled()
 MegaHandle MegaApi::getS4Container()
 {
     return pImpl->getS4Container();
+}
+
+void MegaApi::getS4TransferUsage(int fromDate,
+                                 int toDate,
+                                 bool overallUsage,
+                                 MegaRequestListener* listener)
+{
+    pImpl->getS4TransferUsage(fromDate, toDate, overallUsage, listener);
 }
 
 void MegaApi::setNodeLabel(MegaNode *node, int label, MegaRequestListener *listener)
@@ -4489,6 +4512,79 @@ void MegaApi::clearRecentActionHistory(MegaTimeStamp until, MegaRequestListener*
     pImpl->clearRecentActionHistory(until, listener);
 }
 
+void MegaApi::pinNode(MegaHandle nodeHandle, MegaRequestListener* listener)
+{
+    pImpl->pinNode(nodeHandle, listener);
+}
+
+void MegaApi::unpinNode(MegaHandle nodeHandle, MegaRequestListener* listener)
+{
+    pImpl->unpinNode(nodeHandle, listener);
+}
+
+void MegaApi::resetPinnedItems(const MegaHandleList* orderedHandles, MegaRequestListener* listener)
+{
+    pImpl->resetPinnedItems(orderedHandles, listener);
+}
+
+void MegaApi::getPinnedItems(MegaRequestListener* listener)
+{
+    pImpl->getPinnedItems(listener);
+}
+
+MegaPinnedItem::MegaPinnedItem() {}
+
+MegaPinnedItem::~MegaPinnedItem() {}
+
+MegaPinnedItem* MegaPinnedItem::copy() const
+{
+    return nullptr;
+}
+
+MegaHandle MegaPinnedItem::getNodeHandle() const
+{
+    return INVALID_HANDLE;
+}
+
+int64_t MegaPinnedItem::getTimestamp() const
+{
+    return 0;
+}
+
+int MegaPinnedItem::getPosition() const
+{
+    return 0;
+}
+
+bool MegaPinnedItem::isAccessible() const
+{
+    return false;
+}
+
+MegaNode* MegaPinnedItem::getMegaNode() const
+{
+    return nullptr;
+}
+
+MegaPinnedItemList::MegaPinnedItemList() {}
+
+MegaPinnedItemList::~MegaPinnedItemList() {}
+
+const MegaPinnedItem* MegaPinnedItemList::get(unsigned int) const
+{
+    return nullptr;
+}
+
+unsigned int MegaPinnedItemList::size() const
+{
+    return 0;
+}
+
+MegaPinnedItemList* MegaPinnedItemList::copy() const
+{
+    return nullptr;
+}
+
 bool MegaApi::processMegaTree(MegaNode* n, MegaTreeProcessor* processor, bool recursive)
 {
     return pImpl->processMegaTree(n, processor, recursive);
@@ -4896,6 +4992,13 @@ int MegaApi::getNumChildFiles(MegaNode* parent)
 int MegaApi::getNumChildFolders(MegaNode* parent)
 {
 	return pImpl->getNumChildFolders(parent);
+}
+
+MegaFolderChildInfo* MegaApi::getFolderDirectChildInfo(MegaNode* parent,
+                                                       bool excludeSensitives,
+                                                       bool queryMimeTypeNum)
+{
+    return pImpl->getFolderDirectChildInfo(parent, excludeSensitives, queryMimeTypeNum);
 }
 
 MegaNodeList *MegaApi::getChildren(const MegaSearchFilter* filter, int order, MegaCancelToken* cancelToken, const MegaSearchPage* searchPage)
@@ -8526,6 +8629,38 @@ long long MegaFolderInfo::getCurrentSize() const
 long long MegaFolderInfo::getVersionsSize() const
 {
     return 0;
+}
+
+MegaFolderChildInfo::~MegaFolderChildInfo() {}
+
+MegaFolderChildInfo* MegaFolderChildInfo::copy() const
+{
+    return NULL;
+}
+
+int MegaFolderChildInfo::getTotalNum() const
+{
+    return 0;
+}
+
+int MegaFolderChildInfo::getNumFolders() const
+{
+    return 0;
+}
+
+int MegaFolderChildInfo::getNumFiles() const
+{
+    return 0;
+}
+
+int MegaFolderChildInfo::getNumByMimeType(int) const
+{
+    return -1;
+}
+
+int MegaFolderChildInfo::getError() const
+{
+    return MegaError::API_OK;
 }
 
 MegaTimeZoneDetails::~MegaTimeZoneDetails()

@@ -21,6 +21,7 @@
 #include "mega/gfx.h"
 #include "mega/gfx/worker/comms.h"
 #include "mega/gfx/worker/comms_client.h"
+#include "mega/testhooks.h"
 
 #include <chrono>
 #include <memory>
@@ -46,6 +47,12 @@ public:
     GfxClient(std::unique_ptr<IGfxCommunicationsClient> comms);
 
     bool runHello(const std::string& text);
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+    // Asks the worker to abort and waits until it has exited. Returns false if the
+    // command couldn't be sent or the worker didn't exit in time.
+    bool runAbort();
+#endif
 
     bool runShutDown();
 

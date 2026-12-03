@@ -1465,6 +1465,16 @@ void SqliteAccountState::createIndexes(bool enableIndexesForSearching,
             LOG_err << "Data base error while creating index (listallnodesmediatsscopeidx): "
                     << sqlite3_errmsg(db);
         }
+
+        // Covers getDirectChildCounts
+        sql = "CREATE INDEX IF NOT EXISTS parenttypemimetypeidx on nodes "
+              "(parenthandle, type, mimetypeVirtual, flags)";
+        result = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+        if (result)
+        {
+            LOG_err << "Data base error while creating index (parenttypemimetypeidx): "
+                    << sqlite3_errmsg(db);
+        }
     }
     if (enableIndexesForLexicographicalList)
     {
@@ -1504,7 +1514,8 @@ void SqliteAccountState::dropSearchDBIndexes()
                    "listallnodeslabelidx",
                    "listallnodeslabeldescidx",
                    "listallnodesmediatsidx", // narrower predecessor, may linger in older DBs
-                   "listallnodesmediatsscopeidx"});
+                   "listallnodesmediatsscopeidx",
+                   "parenttypemimetypeidx"});
 }
 
 void SqliteAccountState::dropLexicographicDBIndexes()
@@ -1656,6 +1667,15 @@ void SqliteAccountState::finalise()
 
     sqlite3_finalize(mStmtGetChildrenWithName);
     mStmtGetChildrenWithName = nullptr;
+
+    sqlite3_finalize(mStmtDirectChildCountsByMimetype);
+    mStmtDirectChildCountsByMimetype = nullptr;
+
+    sqlite3_finalize(mStmtDirectChildCountsByType);
+    mStmtDirectChildCountsByType = nullptr;
+
+    sqlite3_finalize(mStmtDirectChildFileAndFolderCounts);
+    mStmtDirectChildFileAndFolderCounts = nullptr;
 }
 
 bool SqliteAccountState::put(Node *node)
@@ -4748,6 +4768,136 @@ uint64_t SqliteAccountState::getNumberOfChildrenByType(NodeHandle parentHandle, 
     sqlite3_reset(mStmtNumChild);
 
     return count;
+}
+
+bool SqliteAccountState::getDirectChildCounts(NodeHandle parentHandle,
+                                              bool excludeSensitive,
+                                              bool queryMimeTypeNum,
+                                              DirectChildCounts& counts)
+{
+    counts = DirectChildCounts{};
+    if (!db)
+    {
+        return false;
+    }
+
+    if (!excludeSensitive && !queryMimeTypeNum)
+    {
+        return getDirectChildFileAndFolderCounts(parentHandle, counts.files, counts.folders);
+    }
+
+    sqlite3_stmt*& stmt =
+        queryMimeTypeNum ? mStmtDirectChildCountsByMimetype : mStmtDirectChildCountsByType;
+    int sqlResult = SQLITE_OK;
+    if (!stmt)
+    {
+        const std::string sqlByMimetype = "SELECT type, mimetypeVirtual, count(*) FROM nodes "
+                                          "WHERE parenthandle = ?1 AND (?2 = 0 OR (flags & " +
+                                          kSensitiveFlagMask +
+                                          ") = 0) "
+                                          "GROUP BY type, mimetypeVirtual";
+        const std::string sqlByType = "SELECT type, 0, count(*) FROM nodes "
+                                      "WHERE parenthandle = ?1 AND (?2 = 0 OR (flags & " +
+                                      kSensitiveFlagMask +
+                                      ") = 0) "
+                                      "GROUP BY type";
+
+        sqlResult = sqlite3_prepare_v2(db,
+                                       (queryMimeTypeNum ? sqlByMimetype : sqlByType).c_str(),
+                                       -1,
+                                       &stmt,
+                                       nullptr);
+    }
+
+    if (sqlResult == SQLITE_OK)
+    {
+        if ((sqlResult =
+                 sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(parentHandle.as8byte()))) ==
+                SQLITE_OK &&
+            (sqlResult = sqlite3_bind_int(stmt, 2, excludeSensitive ? 1 : 0)) == SQLITE_OK)
+        {
+            while ((sqlResult = sqlite3_step(stmt)) == SQLITE_ROW)
+            {
+                const auto type = static_cast<nodetype_t>(sqlite3_column_int(stmt, 0));
+                const int mimetype = sqlite3_column_int(stmt, 1);
+                const auto n = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
+                if (type == FOLDERNODE)
+                {
+                    counts.folders += n;
+                }
+                else if (type == FILENODE)
+                {
+                    counts.files += n;
+
+                    if (queryMimeTypeNum && mimetype >= 0 && mimetype <= MIME_TYPE_MAX)
+                    {
+                        counts.filesByMimetype[static_cast<size_t>(mimetype)] = n;
+                    }
+                }
+            }
+        }
+    }
+
+    const bool ok = sqlResult == SQLITE_DONE;
+    if (!ok)
+    {
+        errorHandler(sqlResult, "Get direct child counts", false);
+        counts = DirectChildCounts{};
+    }
+
+    sqlite3_reset(stmt);
+    return ok;
+}
+
+bool SqliteAccountState::getDirectChildFileAndFolderCounts(NodeHandle parentHandle,
+                                                           uint64_t& files,
+                                                           uint64_t& folders)
+{
+    files = 0;
+    folders = 0;
+
+    if (!db)
+    {
+        return false;
+    }
+
+    int sqlResult = SQLITE_OK;
+    if (!mStmtDirectChildFileAndFolderCounts)
+    {
+        const std::string sql = "SELECT "
+                                "(SELECT count(*) FROM nodes WHERE parenthandle = ?1 AND type = " +
+                                std::to_string(FILENODE) +
+                                "), "
+                                "(SELECT count(*) FROM nodes WHERE parenthandle = ?1 AND type = " +
+                                std::to_string(FOLDERNODE) + ")";
+
+        sqlResult =
+            sqlite3_prepare_v2(db, sql.c_str(), -1, &mStmtDirectChildFileAndFolderCounts, nullptr);
+    }
+
+    if (sqlResult == SQLITE_OK)
+    {
+        if ((sqlResult = sqlite3_bind_int64(mStmtDirectChildFileAndFolderCounts,
+                                            1,
+                                            static_cast<sqlite3_int64>(parentHandle.as8byte()))) ==
+                SQLITE_OK &&
+            (sqlResult = sqlite3_step(mStmtDirectChildFileAndFolderCounts)) == SQLITE_ROW)
+        {
+            files =
+                static_cast<uint64_t>(sqlite3_column_int64(mStmtDirectChildFileAndFolderCounts, 0));
+            folders =
+                static_cast<uint64_t>(sqlite3_column_int64(mStmtDirectChildFileAndFolderCounts, 1));
+        }
+    }
+
+    const bool ok = sqlResult == SQLITE_ROW;
+    if (!ok)
+    {
+        errorHandler(sqlResult, "Get direct child file and folder counts", false);
+    }
+
+    sqlite3_reset(mStmtDirectChildFileAndFolderCounts);
+    return ok;
 }
 
 void SqliteAccountState::userRegexp(sqlite3_context* context, int argc, sqlite3_value** argv)

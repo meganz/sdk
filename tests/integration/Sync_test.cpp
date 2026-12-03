@@ -8609,6 +8609,80 @@ TEST_F(SyncTest, BasicSync_NewVersionsCreatedWhenFilesModified)
     ASSERT_TRUE(matched);
 }
 
+TEST_F(SyncTest, BasicSync_ReplacementMovesPreviousFileToSyncDebrisWhenVersionsDisabled)
+{
+    const auto TESTROOT = makeNewTestRoot();
+    const auto TIMEOUT = std::chrono::seconds(8);
+
+    auto c = g_clientManager->getCleanStandardClient(0, TESTROOT);
+    ASSERT_TRUE(CatchupClients(c));
+
+    c->logcb = true;
+
+    ASSERT_TRUE(c->resetBaseFolderMulticlient());
+    ASSERT_TRUE(c->makeCloudSubdirs("x", 0, 0));
+    ASSERT_TRUE(CatchupClients(c));
+
+    const auto id = c->setupSync_mainthread("s", "x", false, true);
+    ASSERT_NE(id, UNDEF);
+
+    const auto SYNCROOT = c->syncSet(id).localpath;
+
+    Model model;
+
+    model.addfile("f", "a");
+    model.generate(SYNCROOT);
+
+    c->triggerPeriodicScanEarly(id);
+    waitonsyncs(TIMEOUT, c);
+    ASSERT_TRUE(c->confirmModel_mainthread(model.root.get(), id));
+
+    // With versioning on the first overwrite gives the previous file a version, which must go to
+    // the debris with it.
+    c->client.versions_disabled = false;
+
+    model.addfile("f", "b");
+    model.generate(SYNCROOT);
+
+    c->triggerPeriodicScanEarly(id);
+    waitonsyncs(TIMEOUT, c);
+    ASSERT_TRUE(c->confirmModel_mainthread(model.root.get(), id));
+
+    auto previous = c->drillchildnodebyname(c->gettestbasenode(), "x/f");
+    ASSERT_TRUE(previous);
+    ASSERT_FALSE(c->client.getChildren(previous.get()).empty())
+        << "The first overwrite did not keep a version";
+    const NodeHandle previousHandle = previous->nodeHandle();
+    previous.reset();
+
+    c->client.versions_disabled = true;
+
+    model.addfile("f", "c");
+    model.generate(SYNCROOT);
+
+    c->triggerPeriodicScanEarly(id);
+    waitonsyncs(TIMEOUT, c);
+    ASSERT_TRUE(c->confirmModel_mainthread(model.root.get(), id));
+
+    auto replacement = c->drillchildnodebyname(c->gettestbasenode(), "x/f");
+    ASSERT_TRUE(replacement);
+    ASSERT_FALSE(replacement->nodeHandle() == previousHandle);
+    ASSERT_TRUE(*replacement == c->fingerprint(SYNCROOT / "f"));
+    ASSERT_TRUE(c->client.getChildren(replacement.get()).empty())
+        << "A version was created on an account that has versioning disabled";
+
+    ASSERT_TRUE(c->waitFor(
+        [previousHandle](StandardClient& sc)
+        {
+            const auto node = sc.client.nodeByHandle(previousHandle);
+            const auto debris = sc.getsyncdebrisnode();
+            return node && debris && node->isbelow(debris.get()) &&
+                   !sc.client.getChildren(node.get()).empty();
+        },
+        std::chrono::seconds(30)))
+        << "The previous file and its version are not in the SyncDebris";
+}
+
 #ifdef SRW_NEEDED_FOR_THIS_ONE
 TEST_F(SyncTest, DetectsAndReportsNameClashes)
 {

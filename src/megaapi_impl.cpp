@@ -31,6 +31,7 @@
 #include "mega/canceller.h"
 #include "mega/common/node_key_data.h"
 #include "mega/common/utility.h"
+#include "mega/feature_toggle.h"
 #include "mega/file_service/file.h"
 #include "mega/file_service/file_callbacks.h"
 #include "mega/file_service/file_id.h"
@@ -281,15 +282,9 @@ MegaNodePrivate::MegaNodePrivate(MegaNode *node)
     }
     this->mNewLinkFormat = np->isNewLinkFormat();
 
-    if (node->hasCustomAttrs())
+    if (np->customAttrs)
     {
-        this->customAttrs = new attr_map();
-        MegaStringList *names = node->getCustomAttrNames();
-        for (int i = 0; i < names->size(); i++)
-        {
-            (*customAttrs)[AttrMap::string2nameid(names->get(i))] = node->getCustomAttr(names->get(i));
-        }
-        delete names;
+        this->customAttrs = new attr_map(*np->customAttrs);
     }
 }
 
@@ -328,13 +323,23 @@ MegaNodePrivate::MegaNodePrivate(Node *node)
         buf[attrlen] = '\0';
         if (buf[0] == '_')
         {
-           if (!customAttrs)
-           {
-               customAttrs = new attr_map();
-           }
+            // getCustomAttr() looks a name up by its nameid, so skip a name it cannot find. That
+            // is an empty name, whose nameid is 0. It is also a name with non-ASCII bytes where
+            // char is signed, because its nameid does not convert back to the same nameid
+            const nameid id = AttrMap::string2nameid(&buf[1]);
+            if (!id || AttrMap::string2nameid(AttrMap::nameid2string(id)) != id)
+            {
+                LOG_debug << "Skipping a custom node attribute whose name cannot be read back"
+                          << " in node " << toNodeHandle(node->nodeHandle());
+                continue;
+            }
 
-           nameid id = AttrMap::string2nameid(&buf[1]);
-           (*customAttrs)[id] = it->second;
+            if (!customAttrs)
+            {
+                customAttrs = new attr_map();
+            }
+
+            (*customAttrs)[id] = it->second;
         }
         else
         {
@@ -2591,6 +2596,10 @@ MegaUserPrivate::MegaUserPrivate(User *user) : MegaUser()
     {
         changed |= MegaUser::CHANGE_TYPE_RECENT_CLEAR_TIMESTAMP;
     }
+    if (user->changed.pinnedItems)
+    {
+        changed |= MegaUser::CHANGE_TYPE_PINNED_ITEMS;
+    }
     // Don't need to notify about user->changed.enableTestSurveys
 }
 
@@ -4539,6 +4548,8 @@ MegaRequestPrivate::MegaRequestPrivate(MegaRequestPrivate *request)
     this->mHandleList.reset(request->mHandleList ? request->mHandleList->copy() : nullptr);
     this->mRecentActions.reset(request->mRecentActions ? request->mRecentActions->copy() : nullptr);
     this->mMegaBackupInfoList.reset(request->mMegaBackupInfoList ? request->mMegaBackupInfoList->copy() : nullptr);
+    this->mMegaPinnedItemList.reset(
+        request->mMegaPinnedItemList ? request->mMegaPinnedItemList->copy() : nullptr);
     this->mMegaSet.reset(request->mMegaSet ? request->mMegaSet->copy() : nullptr);
     this->mMegaSetElementList.reset(request->mMegaSetElementList ? request->mMegaSetElementList->copy() : nullptr);
     this->mMegaIntegerList.reset(request->mMegaIntegerList ? request->mMegaIntegerList->copy() : nullptr);
@@ -5235,6 +5246,16 @@ void MegaRequestPrivate::setMegaBackupInfoList(std::unique_ptr<MegaBackupInfoLis
     mMegaBackupInfoList.swap(bkps);
 }
 
+MegaPinnedItemList* MegaRequestPrivate::getMegaPinnedItemList() const
+{
+    return mMegaPinnedItemList.get();
+}
+
+void MegaRequestPrivate::setMegaPinnedItemList(std::unique_ptr<MegaPinnedItemList> items)
+{
+    mMegaPinnedItemList.swap(items);
+}
+
 MegaVpnRegionList* MegaRequestPrivate::getMegaVpnRegionsDetailed() const
 {
     return mMegaVpnRegions.get();
@@ -5502,6 +5523,8 @@ const char *MegaRequestPrivate::getRequestString() const
             return "TYPE_ADD_SYNC_PREVALIDATION";
         case TYPE_GET_MAX_CONNECTIONS:
             return "GET_MAX_CONNECTIONS";
+        case TYPE_GET_S4_TRANSFER_USAGE:
+            return "TYPE_GET_S4_TRANSFER_USAGE";
     }
     return "UNKNOWN";
 }
@@ -7638,6 +7661,41 @@ void MegaApiImpl::resetCredentials(MegaUser *user, MegaRequestListener *listener
     waiter->notify();
 }
 
+// MegaApi's public feature constants and mega::MegaFeature are two independent enumerations,
+// and set/isFeatureToggleEnabled cast straight between them. Every new feature needs its own
+// line here, otherwise a mismatched value silently toggles the wrong feature.
+static_assert(static_cast<int>(MegaApi::FEATURE_USER_ALERT) ==
+                  static_cast<int>(MegaFeature::FEATURE_USER_ALERT),
+              "Mega feature enum must match");
+
+int MegaApiImpl::setFeatureToggleEnabled(int feature, bool enabled)
+{
+    const auto f = static_cast<MegaFeature>(feature);
+    if (!FeatureToggle::isValid(f))
+    {
+        return API_EARGS;
+    }
+
+    SdkMutexGuard g(sdkMutex);
+    client->mFeatureToggle.setEnabled(f, enabled);
+    waiter->notify();
+
+    return API_OK;
+}
+
+bool MegaApiImpl::isFeatureToggleEnabled(int feature)
+{
+    const auto f = static_cast<MegaFeature>(feature);
+    if (!FeatureToggle::isValid(f))
+    {
+        LOG_warn << "Invalid feature for isFeatureToggleEnabled: " << feature
+                 << ". Reported as disabled.";
+        return false;
+    }
+
+    return client->mFeatureToggle.isEnabled(f);
+}
+
 void MegaApiImpl::setLogExtraForModules(bool networking, [[maybe_unused]] bool syncs)
 {
     g_netLoggingOn = networking;
@@ -9283,6 +9341,69 @@ MegaHandle MegaApiImpl::getS4Container()
     return client->mS4Container.load().as8byte();
 }
 
+void MegaApiImpl::getS4TransferUsage(int fromDate,
+                                     int toDate,
+                                     bool overallUsage,
+                                     MegaRequestListener* listener)
+{
+    MegaRequestPrivate* request =
+        new MegaRequestPrivate(MegaRequest::TYPE_GET_S4_TRANSFER_USAGE, listener);
+    request->setFlag(overallUsage);
+    request->setNumber(-1);
+
+    request->performRequest = [this, request, fromDate, toDate]()
+    {
+        // requires a logged-in full account; whether S4 is available is checked by the server
+        if (client->loggedin() != FULLACCOUNT)
+        {
+            return API_EACCESS;
+        }
+
+        if ((fromDate && !isValidYyyymmdd(fromDate)) || (toDate && !isValidYyyymmdd(toDate)) ||
+            (fromDate && toDate && fromDate > toDate))
+        {
+            return API_EARGS;
+        }
+
+        client->getS4TransferUsage(
+            fromDate,
+            toDate,
+            request->getFlag(),
+            [this, tag = request->getTag()](const Error& e,
+                                            std::map<std::string, int64_t>&& daily,
+                                            std::optional<int64_t> used,
+                                            int64_t maximumAllowance)
+            {
+                auto it = requestMap.find(tag);
+                if (it == requestMap.end() || !it->second ||
+                    it->second->getType() != MegaRequest::TYPE_GET_S4_TRANSFER_USAGE)
+                {
+                    return;
+                }
+                MegaRequestPrivate* request = it->second;
+
+                if (!e)
+                {
+                    MegaStringIntegerMapPrivate usage;
+                    for (const auto& [date, bytes]: daily)
+                    {
+                        usage.set(date, bytes);
+                    }
+                    request->setMegaStringIntegerMap(&usage);
+                    request->setNumber(used.value_or(-1));
+                    request->setTotalBytes(maximumAllowance);
+                }
+
+                fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(e));
+            });
+
+        return API_OK;
+    };
+
+    requestQueue.push(request);
+    waiter->notify();
+}
+
 void MegaApiImpl::setNodeLabel(MegaNode *node, int label, MegaRequestListener *listener)
 {
     MegaRequestPrivate *request = new MegaRequestPrivate(MegaRequest::TYPE_SET_ATTR_NODE, listener);
@@ -10002,6 +10123,8 @@ void MegaApiImpl::abortPendingActions(error preverror)
         delete it.second;
     }
     backupsMap.clear();
+
+    resetPinnedItemsState();
 
     // -- CS Requests in progress --
     deque<MegaRequestPrivate*> requests;
@@ -12714,6 +12837,11 @@ MegaUserAlertList* MegaApiImpl::getUserAlerts()
 {
     SdkMutexGuard g(sdkMutex);
 
+    if (!client->userAlertsEnabled())
+    {
+        return new MegaUserAlertListPrivate(nullptr, 0, client);
+    }
+
     vector<UserAlert::Base*> v;
     v.reserve(client->useralerts.alerts.size());
     for (UserAlerts::Alerts::iterator it = client->useralerts.alerts.begin(); it != client->useralerts.alerts.end(); ++it)
@@ -12730,6 +12858,10 @@ int MegaApiImpl::getNumUnreadUserAlerts()
 {
     int result = 0;
     SdkMutexGuard g(sdkMutex);
+    if (!client->userAlertsEnabled())
+    {
+        return 0;
+    }
     for (UserAlerts::Alerts::iterator it = client->useralerts.alerts.begin(); it != client->useralerts.alerts.end(); ++it)
     {
         if (!(*it)->removed() && !(*it)->seen())
@@ -15698,11 +15830,19 @@ void MegaApiImpl::users_updated(User** u, int count)
 
 void MegaApiImpl::useralerts_updated(UserAlert::Base** b, int count)
 {
-    if (count)
+    if (!client->userAlertsEnabled())
     {
-        MegaUserAlertList *userAlertList = b ? new MegaUserAlertListPrivate(b, count, client) : NULL;
-        fireOnUserAlertsUpdate(userAlertList);
-        delete userAlertList;
+        LOG_debug << "User alerts disabled, discarding useralerts_updated";
+    }
+    else
+    {
+        if (count)
+        {
+            MegaUserAlertList* userAlertList =
+                b ? new MegaUserAlertListPrivate(b, count, client) : NULL;
+            fireOnUserAlertsUpdate(userAlertList);
+            delete userAlertList;
+        }
     }
 }
 
@@ -16005,6 +16145,8 @@ void MegaApiImpl::putnodes_result(const Error& inputErr,
             n->setattr();
             h = n->nodehandle;
         }
+
+        updatePinnedItemsForReplacedNodes(nn);
     }
 
     MegaTransferPrivate* transfer = getMegaTransferPrivate(tag);
@@ -18522,6 +18664,7 @@ void MegaApiImpl::fireOnRequestStart(MegaRequestPrivate *request)
 {
     assert(threadId == std::this_thread::get_id());
     LOG_info << client->clientname << "Request (" << request->getRequestString() << ") starting";
+
     for(set<MegaRequestListener *>::iterator it = requestListeners.begin(); it != requestListeners.end() ;)
     {
         (*it++)->onRequestStart(api, request);
@@ -19925,6 +20068,44 @@ int MegaApiImpl::getNumChildFolders(MegaNode* p)
     }
 
     return static_cast<int>(client->mNodeManager.getNumberOfChildrenByType(parent->nodeHandle(), FOLDERNODE));
+}
+
+MegaFolderChildInfo* MegaApiImpl::getFolderDirectChildInfo(MegaNode* p,
+                                                           bool excludeSensitives,
+                                                           bool queryMimeTypeNum)
+{
+    DirectChildCounts counts;
+    if (!p || p->getType() == MegaNode::TYPE_FILE)
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_EARGS);
+    }
+
+    SdkMutexGuard lock(sdkMutex);
+    std::shared_ptr<Node> parent = client->nodebyhandle(p->getHandle());
+    if (!parent)
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_ENOENT);
+    }
+
+    if (parent->type == FILENODE)
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_EARGS);
+    }
+
+    if (excludeSensitives && parent->isSensitiveInherited())
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_OK);
+    }
+
+    if (!client->mNodeManager.getDirectChildCounts(parent->nodeHandle(),
+                                                   excludeSensitives,
+                                                   queryMimeTypeNum,
+                                                   counts))
+    {
+        return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_EREAD);
+    }
+
+    return new MegaFolderChildInfoPrivate(counts, queryMimeTypeNum, API_OK);
 }
 
 MegaNodeList *MegaApiImpl::getChildren(const MegaSearchFilter* filter, int order, CancelToken cancelToken, const MegaSearchPage* searchPage)
@@ -27380,11 +27561,17 @@ void MegaApiImpl::acknowledgeUserAlerts(MegaRequestListener* listener)
 {
     MegaRequestPrivate* request = new MegaRequestPrivate(MegaRequest::TYPE_USERALERT_ACKNOWLEDGE, listener);
 
-    request->performRequest = [this]()
+    request->performRequest = [this, request]()
+    {
+        if (!client->userAlertsEnabled())
         {
-            client->acknowledgeuseralerts();
+            fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_OK));
             return API_OK;
-        };
+        }
+
+        client->acknowledgeuseralerts();
+        return API_OK;
+    };
 
     requestQueue.push(request);
     waiter->notify();
@@ -27573,11 +27760,32 @@ error MegaApiImpl::performRequest_completeBackgroundUpload(MegaRequestPrivate* r
                 return API_ENOENT;
             }
 
-            const string megafingerprint = MegaNodePrivate::removeAppPrefixFromFingerprint(fingerprint);
+            m_off_t fileSize = 0;
+            const string megafingerprint =
+                MegaNodePrivate::removeAppPrefixFromFingerprint(fingerprint, &fileSize);
             if (megafingerprint.empty())
             {
                 LOG_err << "Bad fingerprint";
                 return API_EARGS;
+            }
+
+            // SDK-6795: never create a node whose key misses chunk MACs. With the SDK's state, the
+            // meta-MAC folds the MACs of the portions encrypted through it (encryptFile), so every
+            // chunk of the file must have been encrypted there. A state saved before the last
+            // portions were encrypted would give the node a key with gaps. Those MACs are computed
+            // at encryption and never confirmed (the app uploads the portions itself).
+            if (bgMediaUpload)
+            {
+                if (const auto coverage =
+                        bgMediaUpload->chunkmacs.coverage(fileSize,
+                                                          chunkmac_map::MacsNeeded::Computed);
+                    coverage.missing)
+                {
+                    LOG_err << "Background media upload state misses chunk MACs: size=" << fileSize
+                            << " firstMissing=" << coverage.firstMissing;
+                    client->reportIncompleteUploadMacs("BACKGROUND", coverage, 0, false);
+                    return API_EINCOMPLETE;
+                }
             }
 
             std::function<error(string&)> addFileAttrsFunc;
@@ -28294,6 +28502,539 @@ void MegaApiImpl::getRecentActionsAsyncInternal(unsigned days,
 
     requestQueue.push(request);
     waiter->notify();
+}
+
+namespace
+{
+
+// NodeHandle::set6byte asserts on anything wider than 6 bytes, so an app-supplied handle has to
+// be checked before it is turned into one.
+bool toCheckedNodeHandle(MegaHandle h, NodeHandle& out)
+{
+    if (h & 0xFFFF000000000000)
+    {
+        return false;
+    }
+
+    out.set6byte(h);
+    return !out.isUndef();
+}
+
+// Extract and validate the handles carried by a pinned-items request.
+error parsePinnedItemsRequest(const MegaRequestPrivate& request, std::vector<NodeHandle>& handles)
+{
+    handles.clear();
+    const auto op = static_cast<PinnedItemsOp>(request.getNumDetails());
+
+    switch (op)
+    {
+        case PinnedItemsOp::Pin:
+        case PinnedItemsOp::Unpin:
+        {
+            NodeHandle h;
+            if (!toCheckedNodeHandle(request.getNodeHandle(), h))
+            {
+                LOG_err << "Invalid node handle for a pinned items request: "
+                        << toHandle(request.getNodeHandle());
+                return API_EARGS;
+            }
+            handles.push_back(h);
+            break;
+        }
+
+        case PinnedItemsOp::Reset:
+        {
+            const MegaHandleList* requested = request.getMegaHandleList();
+            if (!requested)
+            {
+                LOG_err << "No handles given for a pinned items request";
+                return API_EARGS;
+            }
+
+            // Refuse an oversized order for its size, before converting handles the request
+            // cannot use anyway. validatePinnedItemsHandles checks it again for the callers that
+            // arrive with the handles already parsed.
+            if (requested->size() > PinnedItems::MAX_PIN_ITEMS)
+            {
+                LOG_err << "Too many handles for a pinned items reset: " << requested->size();
+                return API_ETOOMANY;
+            }
+
+            handles.reserve(requested->size());
+            for (unsigned i = 0; i < requested->size(); ++i)
+            {
+                NodeHandle h;
+                if (!toCheckedNodeHandle(requested->get(i), h))
+                {
+                    LOG_err << "Invalid handle in a pinned items request";
+                    return API_EARGS;
+                }
+                handles.push_back(h);
+            }
+            break;
+        }
+
+        case PinnedItemsOp::ResolveHandles:
+        case PinnedItemsOp::ReplaceHandle:
+            // Never carried by a request: the SDK queues these with the handles already parsed.
+            return API_EARGS;
+    }
+
+    return validatePinnedItemsHandles(op, handles);
+}
+
+} // namespace
+
+void MegaApiImpl::queuePinnedItemsRequest(PinnedItemsOp op,
+                                          MegaHandle nodeHandle,
+                                          const MegaHandleList* orderedHandles,
+                                          MegaRequestListener* listener)
+{
+    MegaRequestPrivate* request = new MegaRequestPrivate(MegaRequest::TYPE_SET_ATTR_USER, listener);
+    request->setParamType(MegaApi::USER_ATTR_PINNED_ITEMS);
+    request->setNumDetails(static_cast<int>(op));
+    request->setNodeHandle(nodeHandle);
+    if (orderedHandles)
+    {
+        request->setMegaHandleList(orderedHandles);
+    }
+
+    request->performRequest = [this, request]()
+    {
+        std::vector<NodeHandle> handles;
+        if (const error e = parsePinnedItemsRequest(*request, handles); e != API_OK)
+        {
+            return e;
+        }
+
+        const int tag = request->getTag();
+        queuePinnedItemsWrite({static_cast<PinnedItemsOp>(request->getNumDetails()),
+                               std::move(handles),
+                               tag,
+                               [this, tag](Error e)
+                               {
+                                   if (auto* pending = pinnedItemsRequestByTag(tag))
+                                   {
+                                       fireOnRequestFinish(pending,
+                                                           std::make_unique<MegaErrorPrivate>(e));
+                                   }
+                               }});
+        return API_OK;
+    };
+
+    requestQueue.push(request);
+    waiter->notify();
+}
+
+void MegaApiImpl::pinNode(MegaHandle nodeHandle, MegaRequestListener* listener)
+{
+    queuePinnedItemsRequest(PinnedItemsOp::Pin, nodeHandle, nullptr, listener);
+}
+
+void MegaApiImpl::unpinNode(MegaHandle nodeHandle, MegaRequestListener* listener)
+{
+    queuePinnedItemsRequest(PinnedItemsOp::Unpin, nodeHandle, nullptr, listener);
+}
+
+void MegaApiImpl::resetPinnedItems(const MegaHandleList* orderedHandles,
+                                   MegaRequestListener* listener)
+{
+    queuePinnedItemsRequest(PinnedItemsOp::Reset, INVALID_HANDLE, orderedHandles, listener);
+}
+
+MegaApiImpl::ResolvedPinnedNode MegaApiImpl::resolvePinnedNode(NodeHandle h) const
+{
+    std::shared_ptr<Node> n = client->nodeByHandle(h);
+    if (!n || n->changed.removed)
+    {
+        // Removed, or in an incoming share that was revoked: revoked shares are purged from the
+        // node tree, so the two look the same here. A node already marked as removed is still in
+        // the tree until notifyPurge() has finished reporting it, so a read that runs in that
+        // window finds it there.
+        return {nullptr, false};
+    }
+
+    // Overwriting a file makes a new node, so the record now names a node that is a version of it.
+    // Follow the chain, so that the item stands for the file the user pinned rather than for one
+    // of its past contents. This is not only the file versioning case: replacing a file with
+    // versioning off deletes the node it replaces but moves the versions already under it to the
+    // new node, so a record naming one of those still resolves. What versioning off does end is a
+    // record naming the node being replaced, and the lookup above has already failed for it.
+    n = n->latestFileVersion();
+    if (!n || n->changed.removed)
+    {
+        return {nullptr, false};
+    }
+
+    // Presence and accessibility are separate: return a node in the rubbish bin or a share that
+    // no longer grants read access so the app can still label the unavailable item.
+    const std::shared_ptr<Node> root = client->getrootnode(n);
+    if (root->type == RUBBISHNODE)
+    {
+        return {n, false};
+    }
+
+    if (!client->mNodeManager.isRootNode(root->nodeHandle()))
+    {
+        // An incoming share or folder link may still exist without granting read access.
+        return {n, client->checkaccess(n.get(), RDONLY) != 0}; // checkaccess answers an int
+    }
+
+    return {n, true}; // in our own Cloud drive or Vault
+}
+
+std::unique_ptr<MegaPinnedItemList> MegaApiImpl::buildPinnedItemList(bool& resolveHandles)
+{
+    resolveHandles = false;
+
+    const PinnedItems* const pinnedItems = client->pinnedItems();
+    if (!pinnedItems)
+    {
+        return nullptr; // not known right now, which is not the same as nothing being pinned
+    }
+
+    // The same rule the write path stores by, so that what a read reports is what a write would
+    // keep.
+    const NormalisedPinnedItems normalised =
+        normalisePinnedItems(pinnedItems->items(),
+                             [this](const NodeHandle h)
+                             {
+                                 const std::shared_ptr<Node> n = resolvePinnedNode(h).node;
+                                 return n ? n->nodeHandle() : NodeHandle();
+                             });
+
+    std::vector<MegaPinnedItemPrivate> items;
+    items.reserve(normalised.items.size());
+    for (const PinnedItem& item: normalised.items)
+    {
+        const ResolvedPinnedNode resolved = resolvePinnedNode(item.handle);
+        items.emplace_back(
+            item,
+            std::unique_ptr<MegaNode>{MegaNodePrivate::fromNode(resolved.node.get())},
+            resolved.accessible);
+    }
+
+    // When a pinned node is not the file's latest version, store the latest one's handle in
+    // the *!pin user attribute, so the pinned item always links to the latest version.
+    if (normalised.changed && !pinnedItems->isDecodedFrom(mPinnedItemsResolveVersion))
+    {
+        mPinnedItemsResolveVersion = pinnedItems->attributeVersion();
+        resolveHandles = true;
+        LOG_debug << "Pinned items: a pinned file was overwritten, updating stored handles";
+    }
+
+    return std::make_unique<MegaPinnedItemListPrivate>(std::move(items));
+}
+
+bool MegaApiImpl::completePinnedItemsRead(MegaRequestPrivate* request)
+{
+    bool resolveHandles = false;
+    std::unique_ptr<MegaPinnedItemList> items = buildPinnedItemList(resolveHandles);
+    if (!items)
+    {
+        return false;
+    }
+
+    request->setMegaPinnedItemList(std::move(items));
+    if (resolveHandles)
+    {
+        queuePinnedItemsWrite({PinnedItemsOp::ResolveHandles});
+    }
+
+    fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_OK));
+    return true;
+}
+
+void MegaApiImpl::getPinnedItems(MegaRequestListener* listener)
+{
+    MegaRequestPrivate* const request =
+        new MegaRequestPrivate(MegaRequest::TYPE_GET_ATTR_USER, listener);
+    request->setParamType(MegaApi::USER_ATTR_PINNED_ITEMS);
+
+    request->performRequest = [this, request]() -> error
+    {
+        User* const ownUser = client->ownuser();
+        if (!ownUser)
+        {
+            return API_EACCESS;
+        }
+
+        if (completePinnedItemsRead(request))
+        {
+            return API_OK; // already in memory, which is the ordinary case
+        }
+
+        // Nothing usable is cached. Ask for the value and answer once it lands. A fetch may
+        // already be on its way -- from the action packet that expired the value, or from a write
+        // that lost its race -- and this asks again rather than keep track of it, so reading
+        // repeatedly while the value is unknown costs a request each time.
+        auto answer = [this, request]()
+        {
+            if (!completePinnedItemsRead(request))
+            {
+                // Every path that caches a value validates it first, so the value that just
+                // arrived is readable. Report rather than wait for something that is not coming.
+                fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(API_EINTERNAL));
+            }
+        };
+
+        client->getua(
+            ownUser,
+            ATTR_PINNED_ITEMS,
+            request->getTag(),
+            [this, request, answer](Error e)
+            {
+                // API_ENOENT says the attribute does not exist, so nothing is pinned. That is now
+                // cached as such, and the read below turns it into an empty list.
+                if (e != API_OK && e != API_ENOENT)
+                {
+                    fireOnRequestFinish(request, std::make_unique<MegaErrorPrivate>(e));
+                    return;
+                }
+                answer();
+            },
+            nullptr,
+            [answer](std::unique_ptr<string_map>, attr_t)
+            {
+                answer();
+            });
+
+        return API_OK;
+    };
+
+    requestQueue.push(request);
+    waiter->notify();
+}
+
+void MegaApiImpl::queuePinnedItemsReplaceHandle(NodeHandle gone, NodeHandle took)
+{
+    queuePinnedItemsWrite({PinnedItemsOp::ReplaceHandle, {gone, took}});
+}
+
+void MegaApiImpl::resetPinnedItemsState()
+{
+    // An operation already handed to a command keeps the shared pointer it was started with, so
+    // dropping this one is what tells its callback to stop.
+    mPinnedItemsWriteQueue.active.reset();
+    mPinnedItemsWriteQueue.waiting.clear();
+    mPinnedItemsResolveVersion.clear();
+}
+
+void MegaApiImpl::updatePinnedItemsForReplacedNodes(const vector<NewNode>& nn)
+{
+    const PinnedItems* const pinnedItems = client->pinnedItems();
+
+    for (const NewNode& newNode: nn)
+    {
+        const NodeHandle replaced =
+            newNode.ovhandle.isUndef() ? newNode.mSyncDisplacedHandle : newNode.ovhandle;
+
+        // With versioning off nothing in the node tree leads from the replaced node to the one
+        // that took its place, and with versioning on this gets there before the next read does.
+        if (replaced.isUndef() || newNode.mAddedHandle == UNDEF)
+        {
+            continue;
+        }
+
+        // A null list means the pinned items are not known here, which is not the same as none
+        // being pinned. It cannot say whether the file is pinned, so the repair is queued rather
+        // than skipped: the operation reads the attribute before it decides, while skipping would
+        // lose the record for good once the replaced node is deleted.
+        if (pinnedItems && !pinnedItems->contains(replaced))
+        {
+            continue;
+        }
+
+        LOG_debug << "Pinned items: queueing a handle replacement for an overwritten file, to "
+                  << toHandle(newNode.mAddedHandle);
+        queuePinnedItemsReplaceHandle(replaced, NodeHandle().set6byte(newNode.mAddedHandle));
+    }
+}
+
+error MegaApiImpl::applyPinnedItemsChange(const PinnedItemsWrite& write, string_map& records) const
+{
+    return applyPinnedItemsOp(
+        records,
+        write.op,
+        write.handles,
+        [this](NodeHandle h) -> NodeHandle
+        {
+            const std::shared_ptr<Node> n = client->nodeByHandle(h);
+            if (!n || n->changed.removed) // being removed counts as gone, see above
+            {
+                return NodeHandle{};
+            }
+
+            // Identity only, so this deliberately does not ask whether the node can be reached:
+            // resolvePinnedNode does that for the read path, but a node in the rubbish bin still
+            // names a file and it is not this operation's place to refuse to pin or unpin it.
+            const std::shared_ptr<Node> latest = n->latestFileVersion();
+            return latest ? latest->nodeHandle() : n->nodeHandle();
+        },
+        m_time());
+}
+
+void MegaApiImpl::queuePinnedItemsWrite(PinnedItemsWrite write)
+{
+    mPinnedItemsWriteQueue.waiting.push_back(std::move(write));
+    nextPinnedItemsWrite();
+}
+
+void MegaApiImpl::nextPinnedItemsWrite()
+{
+    if (mPinnedItemsWriteQueue.draining)
+    {
+        return;
+    }
+    mPinnedItemsWriteQueue.draining = true;
+    const auto resetDraining = makeScopedDestructor(
+        [this]()
+        {
+            mPinnedItemsWriteQueue.draining = false;
+        });
+
+    while (!mPinnedItemsWriteQueue.active && !mPinnedItemsWriteQueue.waiting.empty())
+    {
+        auto write =
+            std::make_shared<PinnedItemsWrite>(std::move(mPinnedItemsWriteQueue.waiting.front()));
+        mPinnedItemsWriteQueue.waiting.pop_front();
+        mPinnedItemsWriteQueue.active = write;
+        startPinnedItemsWrite(write);
+    }
+}
+
+void MegaApiImpl::startPinnedItemsWrite(const std::shared_ptr<PinnedItemsWrite>& write)
+{
+    User* const ownUser = client->ownuser();
+    if (!ownUser)
+    {
+        completePinnedItemsWrite(write, API_EACCESS);
+        return;
+    }
+
+    // Read only when this operation reaches the front, after the preceding write has finished.
+    const UserAttribute* const attribute = ownUser->getAttribute(ATTR_PINNED_ITEMS);
+    if (attribute && (attribute->isValid() || attribute->isNotExisting()))
+    {
+        if (attribute->value().empty())
+        {
+            updatePinnedItemsAttribute(write, {});
+            return;
+        }
+
+        if (auto records = tlv::containerToRecords(attribute->value(), client->key))
+        {
+            updatePinnedItemsAttribute(write, *records);
+            return;
+        }
+
+        // Do not overwrite records we could not decode. Expire the cached value and refetch it.
+        LOG_err << "Cannot extract TLV records for " << User::attr2string(ATTR_PINNED_ITEMS);
+        ownUser->setAttributeExpired(ATTR_PINNED_ITEMS);
+    }
+
+    // Fetch ua from API if never fetched or expired -- including by the decode failure just above.
+    client->getua(
+        ownUser,
+        ATTR_PINNED_ITEMS,
+        write->tag,
+        [this, write](Error e)
+        {
+            if (e == API_ENOENT)
+            {
+                updatePinnedItemsAttribute(write, {});
+            }
+            else
+            {
+                completePinnedItemsWrite(write, e);
+            }
+        },
+        nullptr,
+        [this, write](std::unique_ptr<string_map> records, attr_t)
+        {
+            // A successfully fetched empty attribute has no TLV records.
+            const string_map empty;
+            updatePinnedItemsAttribute(write, records ? *records : empty);
+        });
+}
+
+void MegaApiImpl::updatePinnedItemsAttribute(const std::shared_ptr<PinnedItemsWrite>& write,
+                                             const string_map& records)
+{
+    if (mPinnedItemsWriteQueue.active != write)
+    {
+        return; // cancelled while the attribute was being fetched
+    }
+
+    string_map updated{records};
+    if (const error e = applyPinnedItemsChange(*write, updated); e != API_OK)
+    {
+        completePinnedItemsWrite(write, e);
+        return;
+    }
+
+    // Rewriting the same records would bump the version for nothing and make every other session
+    // refetch. The comparison is byte-wise, which is enough for records this SDK wrote.
+    if (updated == records)
+    {
+        LOG_debug << "Attribute " << User::attr2string(ATTR_PINNED_ITEMS)
+                  << " not changed, already up to date";
+        completePinnedItemsWrite(write, API_OK);
+        return;
+    }
+
+    client->putua(ATTR_PINNED_ITEMS,
+                  std::move(updated),
+                  write->tag,
+                  UNDEF,
+                  0,
+                  0,
+                  [this, write](Error e)
+                  {
+                      completePinnedItemsWrite(write, e);
+                  });
+}
+
+void MegaApiImpl::completePinnedItemsWrite(const std::shared_ptr<PinnedItemsWrite>& write, Error e)
+{
+    if (mPinnedItemsWriteQueue.active != write)
+    {
+        return; // cancelled by abortPendingActions(), at logout or at a new login
+    }
+
+    if (e == API_EEXPIRED && mPinnedItemsWriteQueue.waiting.empty())
+    {
+        // The value that won arrives with an action packet, which an app that paused them does
+        // not see. A read is not affected by that, so fetch it here. The operation is not
+        // replayed, because it was decided from the value that lost. An operation waiting behind
+        // this one fetches the expired attribute itself, so this is only for when there is none.
+        client->getua(client->ownuser(), ATTR_PINNED_ITEMS, 0);
+    }
+
+    if (write->completion)
+    {
+        write->completion(e);
+    }
+    else if (e != API_OK)
+    {
+        LOG_warn << "Pinned items: internal update failed: " << e;
+    }
+
+    assert(mPinnedItemsWriteQueue.active == write);
+    mPinnedItemsWriteQueue.active.reset();
+    nextPinnedItemsWrite();
+}
+
+MegaRequestPrivate* MegaApiImpl::pinnedItemsRequestByTag(int tag) const
+{
+    const auto it = requestMap.find(tag);
+    if (it == requestMap.end() || !it->second ||
+        it->second->getType() != MegaRequest::TYPE_SET_ATTR_USER ||
+        it->second->getParamType() != MegaApi::USER_ATTR_PINNED_ITEMS)
+    {
+        return nullptr;
+    }
+    return it->second;
 }
 
 void MegaApiImpl::clearRecentActionHistory(MegaTimeStamp until, MegaRequestListener* listener)
@@ -35422,6 +36163,12 @@ int MegaFolderDownloadBatchController::resolvedState(const Error& e, bool cancel
     return MegaRecursiveOperation::resolvedState(e, cancelledByUser);
 }
 
+static bool isFolderDownloadContainer(int type)
+{
+    return type == MegaNode::TYPE_FOLDER || type == MegaNode::TYPE_ROOT ||
+           type == MegaNode::TYPE_VAULT || type == MegaNode::TYPE_RUBBISH;
+}
+
 MegaFolderDownloadBatchController::scanFolder_result
     MegaFolderDownloadBatchController::scanItems(unsigned& fileAddedCount, Error& e)
 {
@@ -35529,6 +36276,14 @@ MegaFolderDownloadBatchController::scanFolder_result
             continue;
         }
 
+        if (!isFolderDownloadContainer(item->getType()))
+        {
+            LOG_warn << "Batch download: item " << i << " has unexpected node type "
+                     << item->getType() << ", skipping";
+
+            continue;
+        }
+
         // Only a file can be undeleted
         if (undelete)
         {
@@ -35632,14 +36387,16 @@ MegaFolderDownloadController::scanFolder_result MegaFolderDownloadController::sc
         return scanFolder_cancelled;
     }
 
-    recursive++;
-    size_t index = 0;
-    if (node->getType() == FOLDERNODE || node->getType() == ROOTNODE)
+    if (!isFolderDownloadContainer(node->getType()))
     {
-       // If node is a folder or root node, store it's localPath, along with a vector with it's children file nodes
-       mLocalTree.emplace_back(LocalTree(localpath, fsType));
-       index = mLocalTree.size() - 1;
+        LOG_err << "Folder download: unexpected node type " << node->getType() << ": " << localpath;
+        return scanFolder_failed;
     }
+
+    recursive++;
+
+    mLocalTree.emplace_back(LocalTree(localpath, fsType));
+    const size_t index = mLocalTree.size() - 1;
 
     // Total file count is reported during the collision checking, keep 0 here so the scan phase
     // only advances the folder count.
@@ -44171,6 +44928,60 @@ long long MegaFolderInfoPrivate::getVersionsSize() const
     return versionsSize;
 }
 
+MegaFolderChildInfoPrivate::MegaFolderChildInfoPrivate(const DirectChildCounts& counts,
+                                                       bool queryMimeTypeNum,
+                                                       int error):
+    mCounts(counts),
+    mQueryMimeTypeNum(queryMimeTypeNum),
+    mError(error)
+{}
+
+int MegaFolderChildInfoPrivate::getError() const
+{
+    return mError;
+}
+
+MegaFolderChildInfo* MegaFolderChildInfoPrivate::copy() const
+{
+    return new MegaFolderChildInfoPrivate(*this);
+}
+
+int MegaFolderChildInfoPrivate::getTotalNum() const
+{
+    return static_cast<int>(mCounts.folders + mCounts.files);
+}
+
+int MegaFolderChildInfoPrivate::getNumFolders() const
+{
+    return static_cast<int>(mCounts.folders);
+}
+
+int MegaFolderChildInfoPrivate::getNumFiles() const
+{
+    return static_cast<int>(mCounts.files);
+}
+
+int MegaFolderChildInfoPrivate::getNumByMimeType(int mimeType) const
+{
+    if (!mQueryMimeTypeNum || mimeType <= MegaApi::FILE_TYPE_DEFAULT ||
+        mimeType > MegaApi::FILE_TYPE_LAST)
+    {
+        return -1;
+    }
+
+    const auto wanted = static_cast<MimeType_t>(mimeType);
+    uint64_t total = 0;
+    for (size_t i = 0; i < mCounts.filesByMimetype.size(); ++i)
+    {
+        if (NodeSearchFilter::categoryMatches(wanted, static_cast<MimeType_t>(i)))
+        {
+            total += mCounts.filesByMimetype[i];
+        }
+    }
+
+    return static_cast<int>(total);
+}
+
 MegaTimeZoneDetailsPrivate::MegaTimeZoneDetailsPrivate(vector<std::string> *timeZones, vector<int> *timeZoneOffsets, int defaultTimeZone)
 {
     this->timeZones = *timeZones;
@@ -45279,6 +46090,11 @@ bool MegaMountFlagsPrivate::getEnableAtStartup() const
     return mFlags.mEnableAtStartup;
 }
 
+bool MegaMountFlagsPrivate::getIntegrityMode() const
+{
+    return mFlags.mIntegrityMode;
+}
+
 const fuse::MountFlags& MegaMountFlagsPrivate::getFlags() const
 {
     return mFlags;
@@ -45303,6 +46119,11 @@ void MegaMountFlagsPrivate::setEnableAtStartup(bool enable)
 {
     mFlags.mEnableAtStartup = enable;
     mFlags.mPersistent |= true;
+}
+
+void MegaMountFlagsPrivate::setIntegrityMode(bool enable)
+{
+    mFlags.mIntegrityMode = enable;
 }
 
 void MegaMountFlagsPrivate::setName(const char* name)

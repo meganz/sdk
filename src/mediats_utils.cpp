@@ -22,6 +22,7 @@
 #include "mega/mediats_utils.h"
 
 #include "mega/node.h"
+#include "mega/utils.h"
 
 #include <algorithm>
 
@@ -60,21 +61,6 @@ int getDigits(const std::string& s, size_t& pos, size_t n)
     }
     pos += n;
     return val;
-}
-
-bool isLeapYear(int y)
-{
-    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
-}
-
-int daysInMonth(int y, int mo)
-{
-    static const int kDays[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (mo < 1 || mo > 12)
-        return 0;
-    if (mo == 2 && isLeapYear(y))
-        return 29;
-    return kDays[mo];
 }
 
 // Convert UTC calendar fields to milliseconds since Unix epoch.

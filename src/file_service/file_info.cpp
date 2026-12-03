@@ -107,5 +107,10 @@ FileStructureMutex& FileInfo::structureMutex() const
     return mContext->structureMutex();
 }
 
+FileVerification FileInfo::verification() const
+{
+    return mContext->verification();
+}
+
 } // file_service
 } // mega

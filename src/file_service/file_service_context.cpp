@@ -386,6 +386,7 @@ auto FileServiceContext::fileContextFromCloud(FileInfoContextPtr info)
     query.param(":removed").set(false);
     query.param(":reported_size").set(0u);
     query.param(":size").set(size);
+    query.param(":verified").set(false);
 
     query.execute();
 
@@ -674,7 +675,8 @@ auto FileServiceContext::infoContextFromCloud(FileID id) -> FileServiceResultOr<
                                                   node->mModified,
                                                   reportedSize,
                                                   *this,
-                                                  size);
+                                                  size,
+                                                  false);
 
     // Make sure this file's info is in our index.
     mInfoContexts.emplace(id, info);
@@ -729,6 +731,7 @@ auto FileServiceContext::infoContextFromDatabase(FileID id)
     auto modified = query.field("modified").get<std::int64_t>();
     auto reportedSize = query.field("reported_size").get<std::uint64_t>();
     auto size = query.field("size").get<std::uint64_t>();
+    auto verified = query.field("verified").get<bool>();
 
     if (!query.field("handle").null())
         handle = query.field("handle").get<NodeHandle>();
@@ -758,7 +761,8 @@ auto FileServiceContext::infoContextFromDatabase(FileID id)
                                                   modified,
                                                   reportedSize,
                                                   *this,
-                                                  size);
+                                                  size,
+                                                  verified);
 
     // Add the context to our index.
     mInfoContexts.emplace(id, info);
@@ -1356,6 +1360,9 @@ FileServiceContext::~FileServiceContext()
 
             // Cancel any in-memory pins on the context.
             context->pinUntil(context, when);
+
+            // Abort any verification in progress.
+            context->cancelVerifyInProgress();
         }
     }
 
@@ -1406,6 +1413,7 @@ try
     query.param(":removed").set(false);
     query.param(":reported_size").set(0u);
     query.param(":size").set(size);
+    query.param(":verified").set(false);
 
     query.execute();
 
@@ -1526,6 +1534,7 @@ try
     query.param(":removed").set(false);
     query.param(":reported_size").set(0u);
     query.param(":size").set(size);
+    query.param(":verified").set(false);
 
     query.execute();
 
@@ -1559,7 +1568,8 @@ try
                                                   modified,
                                                   reportedSize,
                                                   *this,
-                                                  size);
+                                                  size,
+                                                  false);
 
     // Instantiate a file context to manipulate our new file.
     auto file = std::make_shared<FileContext>(mContextMonitor.begin(),
@@ -1963,6 +1973,11 @@ catch (...)
     FSErrorF("Unable to determine storage footprint: %s", exceptionMessage().c_str());
 
     return unexpected(FILE_SERVICE_UNEXPECTED);
+}
+
+FileAccessPtr FileServiceContext::openFileForMacRead(FileID id) const
+{
+    return mStorage.openFileForMacRead(id);
 }
 
 LocalPath FileServiceContext::userFilePath(FileID id) const
