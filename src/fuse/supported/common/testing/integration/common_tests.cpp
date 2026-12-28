@@ -4,7 +4,13 @@
 #include <mega/common/node_info.h>
 #include <mega/common/testing/cloud_path.h>
 #include <mega/common/testing/file.h>
+#include <mega/common/utility.h>
+#include <mega/file_service/file.h>
+#include <mega/file_service/file_result.h>
+#include <mega/file_service/file_service.h>
+#include <mega/file_service/file_service_result_or.h>
 #include <mega/fuse/common/constants.h>
+#include <mega/fuse/common/inode_info.h>
 #include <mega/fuse/common/mount_event.h>
 #include <mega/fuse/common/mount_event_type.h>
 #include <mega/fuse/common/mount_info.h>
@@ -37,6 +43,294 @@ using common::testing::Path;
 using common::testing::randomBytes;
 using common::testing::randomName;
 using common::testing::waitFor;
+
+// Create a client with a persistent mount of /x/s below its storage path.
+static Test::ClientPtr createMountedClient(MountInfo& mount, const std::string& name)
+{
+    auto client = Test::CreateClient(name);
+
+    if (!client)
+        return nullptr;
+
+    // Log the client in.
+    if (client->login(1) != API_OK)
+        return nullptr;
+
+    auto handle = client->handle("/x/s");
+
+    if (!handle)
+        return nullptr;
+
+    // Describe the mount.
+    mount.mHandle = *handle;
+    mount.name("s");
+    mount.mFlags.mPersistent = true;
+    mount.mPath = client->storagePath() / "s";
+
+    UNIX_ONLY(fs::create_directories(Path(mount.mPath)));
+
+    // Add and enable the mount.
+    if (client->addMount(mount) != MOUNT_SUCCESS)
+        return nullptr;
+
+    if (client->enableMount(mount.name(), false) != MOUNT_SUCCESS)
+        return nullptr;
+
+    return client;
+}
+
+// Disable a client's mounts and wait for them to be disabled.
+static bool disableMounts(Client& client, const MountInfo& mount, std::chrono::minutes timeout)
+{
+    auto observer = client.mountEventObserver();
+
+    observer->expect({mount.name(), MOUNT_SUCCESS, MOUNT_DISABLED});
+
+    if (client.disableMounts(false) != MOUNT_SUCCESS)
+        return false;
+
+    return observer->wait(timeout);
+}
+
+// Push a file's content to the cloud via the File Service.
+static bool flushViaFileService(Client& client, const Path& path, std::chrono::minutes timeout)
+{
+    using file_service::FILE_SUCCESS;
+    using file_service::FileResult;
+
+    // Which file are we flushing?
+    auto info = client.describe(path);
+
+    if (!info)
+        return false;
+
+    // Open the file for IO.
+    auto file = client.fileService().open(info->mID);
+
+    if (!file)
+        return false;
+
+    // Flush the file.
+    auto notifier = makeSharedPromise<FileResult>();
+    auto waiter = notifier->get_future();
+
+    file->flush(
+        [notifier](auto result)
+        {
+            notifier->set_value(result);
+        },
+        false);
+
+    // Wait for the flush to complete.
+    if (waiter.wait_for(timeout) == std::future_status::timeout)
+        return false;
+
+    return waiter.get() == FILE_SUCCESS;
+}
+
+// True if name is present in a directory's listing.
+static bool listed(const Path& path, const std::string& name)
+{
+    std::error_code error;
+    auto result = false;
+
+    for (auto& entry: fs::directory_iterator(path, error))
+        result |= entry.path().filename() == name;
+
+    return result && !error;
+}
+
+// Purge every inode from memory while retaining the client's local state.
+//
+// Disables the client's mounts so the kernel forgets its inodes, logs the
+// client out and back in again so the FUSE service is recreated and then
+// re-enables the mount.
+static bool purgeInodes(Client& client, const MountInfo& mount, std::chrono::minutes timeout)
+{
+    if (!disableMounts(client, mount, timeout))
+        return false;
+
+    auto sessionToken = client.sessionToken();
+
+    if (!sessionToken)
+        return false;
+
+    if (client.logout(true) != API_OK)
+        return false;
+
+    if (client.login(*sessionToken) != API_OK)
+        return false;
+
+    return client.enableMount(mount.name(), false) == MOUNT_SUCCESS;
+}
+
+// Wait for a file to appear in the cloud and return its handle.
+static bool
+    waitForFile(Client& client, const char* path, NodeHandle& handle, std::chrono::minutes timeout)
+{
+    return waitFor(
+        [&]()
+        {
+            auto info = client.get(path);
+
+            if (!info || info->mIsDirectory)
+                return false;
+
+            handle = info->mHandle;
+
+            return true;
+        },
+        timeout);
+}
+
+// Rewrite a locally created file that has already been uploaded and make
+// sure the new content reaches the cloud. Then remove the file and make sure
+// it stays gone once inodes have been purged from memory again.
+//
+// Verifies that the file's inode is bound to the file's local state whichever
+// way the inode was instantiated. Callers should wrap this in
+// ASSERT_NO_FATAL_FAILURE(...).
+static void rewriteAndRemove(Client& client,
+                             const MountInfo& mount,
+                             const Path& directory,
+                             const std::string& name,
+                             const char* cloudPath,
+                             handle id,
+                             std::chrono::minutes timeout)
+{
+    // Convenience.
+    auto path = directory / name;
+
+    // Rewrite the file's content.
+    auto data = randomBytes(64);
+
+    ASSERT_TRUE(makeFile(path, data));
+
+    // The file's ID should be unchanged.
+    EXPECT_EQ(fsidOf(path), id);
+
+    // The new content should be readable.
+    EXPECT_EQ(readFile(path), data);
+
+    // Upload the new content.
+    ASSERT_TRUE(flushViaFileService(client, path, timeout));
+
+    // The cloud should see the new content.
+    EXPECT_TRUE(waitFor(
+        [&]()
+        {
+            auto info = client.get(cloudPath);
+
+            return info && !info->mIsDirectory && info->mSize == static_cast<m_off_t>(data.size());
+        },
+        timeout));
+
+    // Remove the file.
+    std::error_code error;
+
+    ASSERT_TRUE(fs::remove(path, error));
+    ASSERT_FALSE(error);
+
+    // The file should disappear from the cloud.
+    EXPECT_TRUE(waitFor(
+        [&]()
+        {
+            return !client.get(cloudPath);
+        },
+        timeout));
+
+    // The file should stay gone once inodes are purged again.
+    ASSERT_TRUE(purgeInodes(client, mount, timeout));
+
+    EXPECT_FALSE(listed(directory, name));
+    EXPECT_FALSE(fs::exists(path, error));
+    EXPECT_FALSE(error);
+}
+
+// How a purged inode is brought back into memory.
+enum InstantiateBy : std::size_t
+{
+    // By looking the file up by name.
+    INSTANTIATE_BY_LOOKUP,
+    // By listing the file's parent directory.
+    INSTANTIATE_BY_READDIR
+}; // InstantiateBy
+
+// A file created locally is assigned a synthetic inode ID. Once uploaded and
+// purged from memory, it must keep that ID however its inode is instantiated,
+// the other way of reaching it must agree, and it must remain bound to its
+// local state: writes must land in the same file and reach the cloud, and
+// removing it must remove it from the cloud for good.
+//
+// Callers should wrap this in ASSERT_NO_FATAL_FAILURE(...).
+static void checkLocalFileRetainsID(InstantiateBy instantiateBy, std::chrono::minutes timeout)
+{
+    // Create a new client so not to interfere with later tests.
+    MountInfo mount;
+
+    auto client = createMountedClient(mount, "inode_id_" + randomName());
+    ASSERT_TRUE(client);
+
+    // Create a new file.
+    auto sPath = client->storagePath() / "s";
+    auto sfxPath = sPath / "sfx";
+
+    ASSERT_TRUE(makeFile(sfxPath, 32));
+
+    // Capture the file's ID.
+    auto id = fsidOf(sfxPath);
+    ASSERT_NE(id, UNDEF);
+
+    // Upload the file.
+    ASSERT_TRUE(flushViaFileService(*client, sfxPath, timeout));
+
+    auto handle = NodeHandle();
+    ASSERT_TRUE(waitForFile(*client, "/x/s/sfx", handle, timeout));
+
+    // The file's ID should not be derived from its handle.
+    ASSERT_NE(id, handle.as8byte());
+
+    // Listing or looking up the file while its inode is still in memory
+    // shouldn't change its ID.
+    ASSERT_TRUE(listed(sPath, "sfx"));
+    EXPECT_EQ(fsidOf(sfxPath), id);
+
+    // Purge the file's inode from memory.
+    ASSERT_TRUE(purgeInodes(*client, mount, timeout));
+
+    // Bring the file's inode back into memory.
+    if (instantiateBy == INSTANTIATE_BY_READDIR)
+        ASSERT_TRUE(listed(sPath, "sfx"));
+    else
+        EXPECT_EQ(fsidOf(sfxPath), id);
+
+    // Reaching the file the other way shouldn't change its ID.
+    ASSERT_TRUE(listed(sPath, "sfx"));
+
+    EXPECT_EQ(fsidOf(sfxPath), id);
+
+    auto described = client->describe(sfxPath);
+    ASSERT_EQ(described.errorOr(API_OK), API_OK);
+    EXPECT_EQ(described->mID.toU64(), id);
+
+    // The file should be writable and removable.
+    ASSERT_NO_FATAL_FAILURE(
+        rewriteAndRemove(*client, mount, sPath, "sfx", "/x/s/sfx", id, timeout));
+
+    // Clean up.
+    ASSERT_TRUE(disableMounts(*client, mount, timeout));
+    ASSERT_EQ(client->logout(false), API_OK);
+}
+
+TEST_F(FUSECommonTests, local_file_retains_id_after_upload_and_lookup)
+{
+    ASSERT_NO_FATAL_FAILURE(checkLocalFileRetainsID(INSTANTIATE_BY_LOOKUP, mDefaultTimeout));
+}
+
+TEST_F(FUSECommonTests, local_file_retains_id_after_upload_and_readdir)
+{
+    ASSERT_NO_FATAL_FAILURE(checkLocalFileRetainsID(INSTANTIATE_BY_READDIR, mDefaultTimeout));
+}
 
 TEST_F(FUSECommonTests, cloud_add)
 {

@@ -46,8 +46,10 @@ Some common development tools should be available in the system to be able to bu
 Ensure you have installed Visual Studio, with the necessary components for building C++ sources, and the Windows SDK on your system:
 
  - [Visual Studio 2022](https://visualstudio.microsoft.com/vs/)
- - MSVC v142
+ - MSVC v143
  - Windows 10 SDK (10.0.22621.0)
+
+**Note**: ARM64 builds require MSVC v143 14.40 (Visual Studio 2022 17.10) or newer.
 
 #### MacOS
 
@@ -136,11 +138,11 @@ To run the example app `megacli`, go to the `examples/megacli` directory in the 
 ### GNU/Linux
 
 - Arch
-- Debian 11
-- Fedora 40
-- OpenSUSE Leap 15.6
+- Debian 12
+- Fedora 43
+- OpenSUSE Leap 16.0
 - Raspberry Pi OS Lite (Debian 12)
-- Ubuntu 20.04 LTS
+- Ubuntu 22.04 LTS
 
 ### iOS
 

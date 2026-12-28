@@ -58,6 +58,9 @@ public:
     FileAccessPtr openFileForMacRead(FileID id) const;
 
     // Remove a file from our storage area.
+    //
+    // The nothrow overload returns false only if something still exists at
+    // the file's path: a file that was already missing counts as removed.
     bool removeFile(FileID id, std::nothrow_t);
     void removeFile(FileID id);
 

@@ -6,6 +6,10 @@ find_dependency(Freetype)
 find_dependency(ICU COMPONENTS uc)
 find_dependency(JPEG)
 find_dependency(OpenJPEG)
+find_dependency(lcms2 CONFIG)
+find_dependency(PNG)
+find_dependency(ZLIB)
+find_dependency(harfbuzz CONFIG)
 
 include(${CMAKE_CURRENT_LIST_DIR}/pdfiumTargets.cmake)
 

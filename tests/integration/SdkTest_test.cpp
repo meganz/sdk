@@ -6585,6 +6585,152 @@ TEST_F(SdkTest, SdkTestWritableLinkForFileIsRejected)
     ASSERT_EQ(nullptr, fileNode->getWritableLinkAuthKey()) << "Auth key stored for a file node";
 }
 
+/**
+ * @brief TEST_F SdkTest.SdkTestWritableFolderLinkKeepsAuthKeyWhenExpiryChanges
+ *
+ * - Login 1 account (made PRO: link expiry is PRO-only) and a second session of the same account
+ * - Create a folder and a writable link to it, which gives the write key
+ * - Export it again, still writable, with an expiry:
+ *   - the request must report the same write key
+ *   - both sessions must keep the write key and see the new expiry
+ * - A guest logged into the link with the write key can create a subfolder
+ *
+ * The API answers a second "w":"1" on a link that already has a write key with an error code in
+ * the 'w' field ("-2"), which was stored and reported as the write key. Found by QA as FILE-27
+ * (ATT-3175): `rclone link --expire 720h` on a writable folder link.
+ */
+TEST_F(SdkTest, SdkTestWritableFolderLinkKeepsAuthKeyWhenExpiryChanges)
+{
+    LOG_info << "___TEST WritableFolderLinkKeepsAuthKeyWhenExpiryChanges___";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    // link expiry is a PRO feature
+    auto accountRestorer = scopedToPro(*megaApi[0]);
+    ASSERT_EQ(result(accountRestorer), API_OK);
+
+    // a second session of the same account, to check what other sessions store
+    ASSERT_NO_FATAL_FAILURE(loginSameAccountsForTest(0));
+    const unsigned otherIdx = 1;
+
+    std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+    const MegaHandle folderHandle = createFolder(0, "writable-link-expiry", rootnode.get());
+    ASSERT_NE(UNDEF, folderHandle);
+    std::unique_ptr<MegaNode> folderNode{megaApi[0]->getNodeByHandle(folderHandle)};
+    ASSERT_THAT(folderNode, ::testing::NotNull());
+
+    // writable link without expiry: the API creates the write key
+    RequestTracker createTracker(megaApi[0].get());
+    megaApi[0]->exportNode(folderNode.get(),
+                           0,
+                           true /*writable*/,
+                           false /*megaHosted*/,
+                           &createTracker);
+    ASSERT_EQ(API_OK, createTracker.waitForResult());
+    ASSERT_NE(nullptr, createTracker.request->getPrivateKey()) << "No write key for a new link";
+    const std::string authKey{createTracker.request->getPrivateKey()};
+    const std::string link{createTracker.request->getLink()};
+
+    // same link, still writable, now with an expiry
+    const int64_t expiry = m_time() + 30 * 24 * 3600;
+    RequestTracker expiryTracker(megaApi[0].get());
+    megaApi[0]->exportNode(folderNode.get(),
+                           expiry,
+                           true /*writable*/,
+                           false /*megaHosted*/,
+                           &expiryTracker);
+    ASSERT_EQ(API_OK, expiryTracker.waitForResult());
+    ASSERT_NE(nullptr, expiryTracker.request->getPrivateKey()) << "Write key lost";
+    EXPECT_EQ(authKey, expiryTracker.request->getPrivateKey()) << "Write key not reported";
+
+    folderNode.reset(megaApi[0]->getNodeByHandle(folderHandle));
+    ASSERT_THAT(folderNode, ::testing::NotNull());
+    EXPECT_EQ(expiry, folderNode->getExpirationTime());
+    ASSERT_NE(nullptr, folderNode->getWritableLinkAuthKey()) << "Write key lost";
+    EXPECT_EQ(authKey, folderNode->getWritableLinkAuthKey()) << "Write key not kept";
+
+    // the other session gets the same update through the ph action packet
+    ASSERT_TRUE(WaitFor(
+        [this, folderHandle, expiry]()
+        {
+            std::unique_ptr<MegaNode> n{megaApi[otherIdx]->getNodeByHandle(folderHandle)};
+            return n && n->getExpirationTime() == expiry;
+        },
+        60 * 1000))
+        << "Second session did not see the new expiry";
+    std::unique_ptr<MegaNode> otherNode{megaApi[otherIdx]->getNodeByHandle(folderHandle)};
+    ASSERT_THAT(otherNode, ::testing::NotNull());
+    ASSERT_NE(nullptr, otherNode->getWritableLinkAuthKey()) << "Second session lost the write key";
+    EXPECT_EQ(authKey, otherNode->getWritableLinkAuthKey()) << "Second session: wrong write key";
+
+    // the kept key is the real write key: a guest logged into the link with it can write
+    const unsigned guestIdx = 2;
+    mApi.resize(guestIdx + 1);
+    megaApi.resize(guestIdx + 1);
+    configureTestInstance(guestIdx, "", "", false /*checkCredentials*/);
+
+    RequestTracker loginToFolderTracker{megaApi[guestIdx].get()};
+    megaApi[guestIdx]->loginToFolder(link.c_str(), authKey.c_str(), &loginToFolderTracker);
+    ASSERT_EQ(API_OK, loginToFolderTracker.waitForResult()) << "Guest: login to " << link;
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(guestIdx));
+
+    std::unique_ptr<MegaNode> guestRoot{megaApi[guestIdx]->getRootNode()};
+    ASSERT_THAT(guestRoot, ::testing::NotNull());
+    ASSERT_EQ(folderHandle, guestRoot->getHandle());
+    RequestTracker createSubfolderTracker(megaApi[guestIdx].get());
+    megaApi[guestIdx]->createFolder("written-by-guest", guestRoot.get(), &createSubfolderTracker);
+    ASSERT_EQ(API_OK, createSubfolderTracker.waitForResult()) << "Guest: cannot write with the key";
+}
+
+/**
+ * @brief TEST_F SdkTest.SdkTestFolderLinkReadOnlyToWritableGivesAuthKey
+ *
+ * - Login 1 account
+ * - Create a folder and a read-only link to it, without expiry: no write key
+ * - Export it again as writable, still without expiry:
+ *   - the link stays the same
+ *   - the request reports the write key, and the node has the same key
+ *
+ * The second export changes nothing in the link itself. Older API versions sent no ph action
+ * packet for it, so the write key came only in the response to the "l" command.
+ */
+TEST_F(SdkTest, SdkTestFolderLinkReadOnlyToWritableGivesAuthKey)
+{
+    LOG_info << "___TEST FolderLinkReadOnlyToWritableGivesAuthKey___";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+
+    std::unique_ptr<MegaNode> rootnode{megaApi[0]->getRootNode()};
+    const MegaHandle folderHandle = createFolder(0, "read-only-to-writable-link", rootnode.get());
+    ASSERT_NE(UNDEF, folderHandle);
+    std::unique_ptr<MegaNode> folderNode{megaApi[0]->getNodeByHandle(folderHandle)};
+    ASSERT_THAT(folderNode, ::testing::NotNull());
+
+    RequestTracker readOnlyTracker(megaApi[0].get());
+    megaApi[0]->exportNode(folderNode.get(),
+                           0,
+                           false /*writable*/,
+                           false /*megaHosted*/,
+                           &readOnlyTracker);
+    ASSERT_EQ(API_OK, readOnlyTracker.waitForResult());
+    ASSERT_EQ(nullptr, readOnlyTracker.request->getPrivateKey()) << "Write key for read-only link";
+    const std::string link{readOnlyTracker.request->getLink()};
+
+    RequestTracker writableTracker(megaApi[0].get());
+    megaApi[0]->exportNode(folderNode.get(),
+                           0,
+                           true /*writable*/,
+                           false /*megaHosted*/,
+                           &writableTracker);
+    ASSERT_EQ(API_OK, writableTracker.waitForResult());
+    EXPECT_EQ(link, writableTracker.request->getLink()) << "Link changed";
+    ASSERT_NE(nullptr, writableTracker.request->getPrivateKey()) << "Write key not reported";
+    const std::string authKey{writableTracker.request->getPrivateKey()};
+
+    folderNode.reset(megaApi[0]->getNodeByHandle(folderHandle));
+    ASSERT_THAT(folderNode, ::testing::NotNull());
+    ASSERT_NE(nullptr, folderNode->getWritableLinkAuthKey()) << "Write key not stored";
+    EXPECT_EQ(authKey, folderNode->getWritableLinkAuthKey());
+}
+
 string localpathToUtf8Leaf(const LocalPath& itemlocalname)
 {
     return itemlocalname.leafName().toPath(false);
@@ -7801,9 +7947,21 @@ namespace mega
             return true;
         }
 
+        // The countdown hooks below inject errors only into binary requests sent to storage
+        // servers: transfer and streaming chunks, and file attribute uploads. The reqstat request
+        // is also a binary POST, but it goes to the API server. Normally it is sent once and the
+        // client then keeps a GET open to the reqstat server, which does not pass through the
+        // hook. While the reqstat server fails, the client sends a new reqstat POST after every
+        // failure, and those must not consume the countdowns.
+        static bool isStorageServerRequest(const HttpReq& req)
+        {
+            const bool toApiServer = req.httpio && req.posturl.rfind(req.httpio->APIURL, 0) == 0;
+            return req.type == REQ_BINARY && !toApiServer;
+        }
+
         static bool onHttpReqPost509(HttpReq* req)
         {
-            if (!req || req->type != REQ_BINARY || countdownToOverquota-- != 0)
+            if (!req || !isStorageServerRequest(*req) || countdownToOverquota-- != 0)
                 return false;
 
             req->httpstatus = 509;
@@ -7817,7 +7975,7 @@ namespace mega
             if (!req)
                 return false;
 
-            if (req->type == REQ_BINARY)
+            if (isStorageServerRequest(*req))
             {
                 if (countdownTo404-- == 0) {
                     req->httpstatus = 404;
@@ -7850,7 +8008,10 @@ namespace mega
 
         static bool onHttpReqPostTimeout(HttpReq* req)
         {
-            if (req->type == REQ_BINARY)
+            if (!req)
+                return false;
+
+            if (isStorageServerRequest(*req))
             {
                 if (countdownToTimeout-- == 0) {
                     req->lastdata = Waiter::ds;
@@ -8351,7 +8512,7 @@ public:
         for (unsigned attempt = 0; attempt <= m_config.maxRetries && !passed; ++attempt)
         {
             LOG_debug << m_logPrefix << "Running test attempt " << (attempt + 1) << " of "
-                      << m_config.maxRetries;
+                      << (m_config.maxRetries + 1);
             resetAttempt();
 
             runDownloadAndWait();
@@ -8907,6 +9068,78 @@ TEST_F(SdkTest, SdkTestCloudraidTransferResumeFromNonRaid)
 }
 #endif
 
+/**
+ * @brief TEST_F SdkTestDebugHooksIgnoreReqstatRequests
+ *
+ * The hooks that inject errors into transfer requests after a countdown must not count the
+ * reqstat request. During a reqstat outage the client sends it again after every failure, and
+ * counting those retries made SdkTestOverquotaCloudraid and SdkTestOverquotaNonCloudraid fail.
+ */
+#ifdef DEBUG
+TEST_F(SdkTest, SdkTestDebugHooksIgnoreReqstatRequests)
+{
+    LOG_info << "___TEST SdkTestDebugHooksIgnoreReqstatRequests";
+    ASSERT_TRUE(DebugTestHook::resetForTests()) << "SDK test hooks are not enabled in release mode";
+    const auto hooksCleanup = makeScopedDestructor(
+        []
+        {
+            DebugTestHook::resetForTests();
+        });
+
+    // HttpReq::post() sets the request's HttpIO before it calls the hook, and the hooks only read
+    // its API URL, so an HttpIO that sends nothing is enough: no client or login is needed.
+    struct NoopHttpIO: HttpIO
+    {
+        void post(HttpReq*, const char*, size_t) override {}
+
+        void cancel(HttpReq*) override {}
+
+        m_off_t postpos(void*) override
+        {
+            return 0;
+        }
+
+        bool doio() override
+        {
+            return false;
+        }
+
+        void setuseragent(string*) override {}
+
+        void addevents(Waiter*, int) override {}
+    } httpio;
+
+    // Same URL and content type as the reqstat request sent by MegaClient::exec().
+    HttpReq reqstat(true);
+    reqstat.type = REQ_BINARY;
+    reqstat.httpio = &httpio;
+    reqstat.posturl = httpio.APIURL + "cs/rs?sid=x";
+
+    // A download chunk request to a storage server.
+    HttpReq chunk(true);
+    chunk.type = REQ_BINARY;
+    chunk.httpio = &httpio;
+    chunk.posturl = "https://gfs.userstorage.mega.co.nz/dl/x/0-1023";
+
+    DebugTestHook::countdownToOverquota = 0;
+    EXPECT_FALSE(DebugTestHook::onHttpReqPost509(&reqstat));
+    EXPECT_EQ(DebugTestHook::countdownToOverquota, 0);
+    EXPECT_TRUE(DebugTestHook::onHttpReqPost509(&chunk));
+    EXPECT_EQ(DebugTestHook::countdownToOverquota, -1);
+
+    DebugTestHook::countdownTo404 = 0;
+    EXPECT_FALSE(DebugTestHook::onHttpReqPostError(&reqstat));
+    EXPECT_EQ(DebugTestHook::countdownTo404, 0);
+    EXPECT_TRUE(DebugTestHook::onHttpReqPostError(&chunk));
+    EXPECT_EQ(DebugTestHook::countdownTo404, -1);
+
+    DebugTestHook::countdownToTimeout = 0;
+    EXPECT_FALSE(DebugTestHook::onHttpReqPostTimeout(&reqstat));
+    EXPECT_EQ(DebugTestHook::countdownToTimeout, 0);
+    EXPECT_TRUE(DebugTestHook::onHttpReqPostTimeout(&chunk));
+    EXPECT_EQ(DebugTestHook::countdownToTimeout, -1);
+}
+#endif
 
 /**
 * @brief TEST_F SdkTestOverquotaNonCloudraid
@@ -21555,6 +21788,32 @@ TEST_F(SdkTest, CreateNodeTreeWithMalformedNodeTree)
     ASSERT_EQ(API_EARGS, synchronousCreateNodeTree(apiIndex, parentNode.get(), nodeTree.get()));
 }
 
+// Upload data whose file key is not 32 bytes must be rejected, not read past its end.
+TEST_F(SdkTest, CreateNodeTreeWithInvalidFileKeyLength)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(1));
+    const unsigned int apiIndex{0};
+
+    std::unique_ptr<MegaNode> parentNode{megaApi[apiIndex]->getRootNode()};
+    ASSERT_THAT(parentNode, ::testing::NotNull());
+
+    // Valid-length token so the key length is the only invalid input.
+    const std::string rawToken(::mega::UPLOADTOKENLEN, 'x');
+    const std::unique_ptr<char[]> token{
+        megaApi[apiIndex]->binaryToBase64(rawToken.data(), rawToken.size())};
+
+    // "", 3 bytes, 33 bytes
+    for (const char* key: {"", "AAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})
+    {
+        SCOPED_TRACE(key);
+        std::unique_ptr<const MegaCompleteUploadData> uploadData{
+            MegaCompleteUploadData::createInstance("fingerprint", token.get(), key)};
+        std::unique_ptr<MegaNodeTree> nodeTree{
+            MegaNodeTree::createInstance(nullptr, "file.bin", nullptr, uploadData.get())};
+        EXPECT_EQ(API_EARGS, synchronousCreateNodeTree(apiIndex, parentNode.get(), nodeTree.get()));
+    }
+}
+
 /**
  * @brief Create node tree with source-handle and child-tree
  */
@@ -24900,21 +25159,36 @@ TEST_F(SdkTest, SdkTransferCopyRemote)
             });
 
         // --- Setup a global listener to capture dbid and tag on next transfer ---
+        // A logged-out remote copy is resumed on the next login, so start and finish fire
+        // once for the pre-logout attempt and again for the resumed copy. Allow the second
+        // pair and set each promise only on the first call.
+        const auto callCount = localLogout ? testing::Between(1, 2) : testing::Exactly(1);
         std::promise<uint32_t> dbidAndTagOnStart;
-        EXPECT_CALL(mockGlobalListener, onTransferStart)
-            .WillOnce(
-                [&dbidAndTagOnStart](MegaApi*, MegaTransfer* transfer)
-                {
-                    dbidAndTagOnStart.set_value({transfer->getUniqueId()});
-                });
+        auto& startExpectation = EXPECT_CALL(mockGlobalListener, onTransferStart)
+                                     .Times(callCount)
+                                     .WillOnce(
+                                         [&dbidAndTagOnStart](MegaApi*, MegaTransfer* transfer)
+                                         {
+                                             dbidAndTagOnStart.set_value({transfer->getUniqueId()});
+                                         });
 
         std::promise<void> transferFinishPromise;
-        EXPECT_CALL(mockGlobalListener, onTransferFinish)
-            .WillOnce(
-                [&transferFinishPromise](MegaApi*, MegaTransfer*, MegaError*)
-                {
-                    transferFinishPromise.set_value();
-                });
+        auto& finishExpectation =
+            EXPECT_CALL(mockGlobalListener, onTransferFinish)
+                .Times(callCount)
+                .WillOnce(
+                    [&transferFinishPromise](MegaApi*, MegaTransfer*, MegaError*)
+                    {
+                        transferFinishPromise.set_value();
+                    });
+
+        // Only the logout case can deliver a second pair; absorb it so the fixed single
+        // action does not trip a "too many actions" warning in the non-logout case.
+        if (localLogout)
+        {
+            startExpectation.WillRepeatedly(testing::Return());
+            finishExpectation.WillRepeatedly(testing::Return());
+        }
 
         megaApi[0]->addListener(&mockGlobalListener);
 
@@ -25121,6 +25395,23 @@ TEST_F(SdkTest, SdkTestGetPricingAndGetDiscountCode)
             << discountCode;
     }
     ASSERT_TRUE(discountCodeFound) << "No discount code found in pricing";
+
+    // A quote, backslash or control character in a code must not break the command batch or add
+    // a command to it: the server must still parse the request and answer that the code is unknown.
+    CASE_info << " Checking malformed discount codes reach the server intact";
+    for (const char* malformed: {"a\"b", "a\\b", "a\nb", "a\x01z", R"(X"},{"a":"uq","x":")"})
+    {
+        RequestTracker tracker{megaApi[index].get()};
+        megaApi[index]->getDiscountCodeInformation(malformed, &tracker);
+        ASSERT_EQ(tracker.waitForResult(), API_ENOENT)
+            << "Malformed discount code was not sent intact: '" << malformed << "'";
+    }
+
+    CASE_info << " Checking an implausibly long discount code is rejected";
+    RequestTracker tooLong{megaApi[index].get()};
+    megaApi[index]->getDiscountCodeInformation(std::string(1025, 'a').c_str(), &tooLong);
+    ASSERT_EQ(tooLong.waitForResult(), API_EARGS) << "Overlong discount code was not rejected";
+
     CASE_info << " Finished";
 }
 
@@ -25208,4 +25499,45 @@ SdkTest::GetDevOptAttrResult SdkTest::getDevOptUserAttribute(uint32_t index) con
     EXPECT_TRUE(error == API_OK || error == API_ENOENT);
 
     return {error, value};
+}
+
+bool runOnSdkThread(MegaApi& api, std::function<void(MegaClient&)> fn)
+{
+    // The callers capture their locals by reference, so the function must not run after this
+    // returns, also when the wait times out
+    struct State
+    {
+        std::mutex mutex;
+        bool cancelled = false;
+        std::promise<void> done;
+    };
+
+    MegaApiImpl* impl = MegaApiImpl::ImplOf(&api);
+    auto state = std::make_shared<State>();
+    auto future = state->done.get_future();
+    impl->executeOnThreadForTesting(std::make_shared<ExecuteOnce>(
+        [impl, state, fn = std::move(fn)]()
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->cancelled)
+            {
+                return;
+            }
+            fn(*impl->getClientForTesting());
+            state->done.set_value();
+        }));
+
+    if (future.wait_for(std::chrono::seconds(30)) == std::future_status::ready)
+    {
+        return true;
+    }
+
+    // A function that already started holds the mutex, so this waits until it finishes
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (future.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        return true;
+    }
+    state->cancelled = true;
+    return false;
 }

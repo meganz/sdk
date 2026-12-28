@@ -20,6 +20,7 @@
 #include <mega/fuse/platform/file_context.h>
 #include <mega/fuse/platform/mount.h>
 #include <mega/fuse/platform/mount_db.h>
+#include <mega/testhooks.h>
 
 #include <functional>
 
@@ -55,6 +56,8 @@ class ReadContext
     {
         // Sanity: context should reference this instance.
         assert(context.get() == this);
+
+        DEBUG_TEST_HOOK_FUSE_REQUEST("read callback");
 
         // Couldn't read data from the file.
         if (!result)
@@ -175,6 +178,8 @@ void FileContext::append(std::function<void(common::ErrorOr<std::size_t>)> callb
     // Called when our append has completed.
     auto appended = [](auto& callback, auto id, auto& mount, auto result)
     {
+        DEBUG_TEST_HOOK_FUSE_REQUEST("write callback");
+
         // Couldn't append data to the file.
         if (!result)
             return callback(unexpected(API_EWRITE));
@@ -239,6 +244,8 @@ void FileContext::flush(std::function<void(Error)> callback)
     mFile.flush(
         [callback = std::move(callback)](auto result)
         {
+            DEBUG_TEST_HOOK_FUSE_REQUEST("flush callback");
+
             // Couldn't flush the file to the cloud.
             if (result != FILE_SUCCESS)
                 return callback(API_EFAILED);
@@ -467,6 +474,8 @@ void FileContext::write(std::function<void(ErrorOr<std::size_t>)> callback,
     // Called when our write has completed.
     auto written = [](auto& callback, auto id, auto& mount, auto result)
     {
+        DEBUG_TEST_HOOK_FUSE_REQUEST("write callback");
+
         // Couldn't write any data to the file.
         if (!result)
             return callback(unexpected(API_EWRITE));

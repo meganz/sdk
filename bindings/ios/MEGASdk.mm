@@ -3653,6 +3653,28 @@ using namespace mega;
     return ret;
 }
 
+- (void)httpServerRemoveAllowedNode:(uint64_t)handle {
+    if (self.megaApi) {
+        self.megaApi->httpServerRemoveAllowedNode(handle);
+    }
+}
+
+- (NSString *)httpServerGetLocalLinkToken:(uint64_t)handle {
+    if (self.megaApi == nil) return nil;
+    const char *val = self.megaApi->httpServerGetLocalLinkToken(handle);
+    if (!val) return nil;
+
+    NSString *ret = [NSString stringWithUTF8String:val];
+
+    delete [] val;
+    return ret;
+}
+
+- (MEGAErrorType)httpServerRestoreLocalLink:(uint64_t)handle token:(NSString *)token {
+    if (self.megaApi == nil) return MEGAErrorTypeApiEAccess;
+    return (MEGAErrorType)self.megaApi->httpServerRestoreLocalLink(handle, token.UTF8String);
+}
+
 - (void)httpServerSetMaxBufferSize:(NSInteger)bufferSize {
     if (self.megaApi) {
         self.megaApi->httpServerSetMaxBufferSize((int)bufferSize);
@@ -3684,6 +3706,17 @@ using namespace mega;
 - (unsigned long long)httpServerGetThrottleBitrate {
     if (self.megaApi == nil) return 0;
     return self.megaApi->httpServerGetThrottleBitrate();
+}
+
+- (void)httpServerSetLinkTtl:(NSInteger)ttlSeconds {
+    if (self.megaApi) {
+        self.megaApi->httpServerSetLinkTtl((int)ttlSeconds);
+    }
+}
+
+- (NSInteger)httpServerGetLinkTtl {
+    if (self.megaApi == nil) return 0;
+    return (NSInteger)self.megaApi->httpServerGetLinkTtl();
 }
 
 #endif
@@ -4536,6 +4569,32 @@ using namespace mega;
 - (void)setLastPurgeAcknowledgedWithTimestamp:(int64_t)timestamp delegate:(id<MEGARequestDelegate>)delegate {
     if (self.megaApi) {
         self.megaApi->setLastPurgeAcknowledged(timestamp, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+#pragma mark - Pinned items
+
+- (void)pinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->pinNode(nodeHandle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)unpinNodeWithHandle:(uint64_t)nodeHandle delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->unpinNode(nodeHandle, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)resetPinnedItemsWithOrderedHandles:(MEGAHandleList *)orderedHandles delegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->resetPinnedItems(orderedHandles.getCPtr, [self createDelegateMEGARequestListener:delegate singleListener:YES]);
+    }
+}
+
+- (void)pinnedItemsWithDelegate:(id<MEGARequestDelegate>)delegate {
+    if (self.megaApi != nil) {
+        self.megaApi->getPinnedItems([self createDelegateMEGARequestListener:delegate singleListener:YES]);
     }
 }
 

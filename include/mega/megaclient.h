@@ -350,8 +350,35 @@ public:
     void setPrivRSA(std::string privRSA);
     std::string getPrivRSA();
     bool promotePendingShares();
+
+    // Promotes (or discards) the entries of pending inshares only. Returns true if ^!keys was
+    // modified, so the caller can decide whether a commit is needed.
+    bool promotePendingInShares();
+
+    // Result of checking whether a pending inshare key received from 'sender' is bound to a
+    // node that 'sender' has actually shared with us.
+    enum class PendingInShareBinding
+    {
+        VALID, // nearest inshare ancestor was shared by 'sender'
+        OWN_NODE, // node in our own tree -> never valid, the key can be discarded
+        SENDER_MISMATCH, // nearest inshare ancestor shared by someone else -> not applied,
+                         // but kept pending (nested shares may involve other accounts, or
+                         // the local tree may not be up to date yet)
+        UNKNOWN, // node not available, inshare not merged yet or sharer unknown
+                 // -> keep it pending
+    };
+    PendingInShareBinding checkPendingInShareBinding(handle nodeHandle, handle sender);
+
     bool isUnverifiedOutShare(handle nodeHandle, const string& uid) const;
     bool isUnverifiedInShare(handle nodeHandle, handle userHandle);
+
+    void requestPendingInSharesPromotion()
+    {
+        mPendingInSharesPromotionRequested = true;
+    }
+
+    // Returns true if a promotion was requested since the last call, and clears the request.
+    bool takePendingInSharesPromotionRequest();
 
     void loadShareKeys();
 
@@ -454,6 +481,10 @@ private:
     // maps base64 node handles to pairs of source user handle and share key
     map<string, pair<handle, string>> mPendingInShares;
 
+    // Requests to retry the promotion of pending inshares once the current batch of action
+    // packets has been processed.
+    bool mPendingInSharesPromotionRequested = false;
+
     // warnings as stored as a key-value map
     map<string, string> mWarnings;
 
@@ -492,6 +523,9 @@ private:
     static string warningsToString(const KeyManager& km);
 
     std::string computeSymmetricKey(handle user);
+
+    // true if pubKey is the Cu25519 key whose signature the live authring has verified
+    bool isCachedCu25519Verified(handle user, const std::string& pubKey) const;
 
     // validates data in `km`: ie. downgrade attack, tampered keys...
     bool isValidKeysContainer(const KeyManager& km);

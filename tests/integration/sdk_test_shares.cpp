@@ -1,8 +1,58 @@
 #include "sdk_test_shares.h"
 
 #include "env_var_accounts.h"
+#include "mega/command.h"
 
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+
+namespace
+{
+
+constexpr const char* kCollisionName = "collision.bin";
+constexpr int64_t kCollisionMtime = 1700000000;
+
+// Two same-size files differing in one byte that the sparse fingerprint does not sample.
+bool createFingerprintCollision(MegaApi& api, const std::string& pathA, const std::string& pathB)
+{
+    constexpr size_t size = 1024 * 1024;
+    const std::string data(size, 'X');
+
+    const auto write = [](const std::string& path, const std::string& bytes)
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        return static_cast<bool>(out);
+    };
+
+    if (!write(pathA, data))
+    {
+        return false;
+    }
+    const auto mtime = std::filesystem::last_write_time(pathA);
+    const std::unique_ptr<char[]> fpA{api.getFingerprint(pathA.c_str())};
+
+    for (size_t offset = size / 2 + 1; offset < size; offset += 4099)
+    {
+        std::string other = data;
+        other[offset] = static_cast<char>(~other[offset]);
+        if (!write(pathB, other))
+        {
+            return false;
+        }
+        std::filesystem::last_write_time(pathB, mtime);
+        const std::unique_ptr<char[]> fpB{api.getFingerprint(pathB.c_str())};
+        if (fpA && fpB && !strcmp(fpA.get(), fpB.get()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 void SdkTestShares::SetUp()
 {
@@ -316,6 +366,42 @@ void SdkTestShares::moveNodeToOwnCloud(const std::string& sourceNodePath,
     auto result =
         doMoveNode(mShareeIndex, movedNodeHandle, source.get(), dest.get(), destNodeName.c_str());
     ASSERT_EQ(result, API_OK);
+}
+
+MegaHandle SdkTestShares::uploadCollisionFile(unsigned apiIndex,
+                                              const std::string& localPath,
+                                              MegaNode* parent)
+{
+    MegaHandle handle = INVALID_HANDLE;
+    EXPECT_EQ(API_OK,
+              doStartUpload(apiIndex,
+                            &handle,
+                            localPath.c_str(),
+                            parent,
+                            kCollisionName,
+                            kCollisionMtime,
+                            nullptr /*appData*/,
+                            false /*isSourceTemporary*/,
+                            false /*startFirst*/,
+                            nullptr /*cancelToken*/))
+        << "Cannot upload " << localPath;
+    return handle;
+}
+
+void SdkTestShares::expectHeadVersion(unsigned apiIndex,
+                                      MegaHandle parent,
+                                      MegaHandle expectedHead,
+                                      MegaHandle preExisting)
+{
+    auto api = megaApi[apiIndex].get();
+    const std::unique_ptr<MegaNode> parentNode{api->getNodeByHandle(parent)};
+    ASSERT_TRUE(parentNode);
+    const std::unique_ptr<MegaNode> head{api->getChildNode(parentNode.get(), kCollisionName)};
+    ASSERT_TRUE(head);
+    EXPECT_NE(preExisting, head->getHandle())
+        << "The pre-existing file with a colliding fingerprint is still the latest version";
+
+    EXPECT_EQ(expectedHead, head->getHandle());
 }
 
 // Initialize a test scenario : create some folders/files to share
@@ -1775,4 +1861,647 @@ TEST_F(SdkTestShares, SdkTestShareKeys)
     ASSERT_EQ(2, bView2->size());
     ASSERT_STREQ(bView2->get(0)->getName(), "folderByC1");
     ASSERT_STREQ(bView2->get(1)->getName(), "folderByC2");
+
+    // The share keys received from A must have been promoted: nothing left pending, the key is
+    // in ^!keys and set in the node. For B this includes the key of sub-folder-A, which A
+    // propagates to B when sharing it with C (nested share), although it is not an inshare of B.
+    const MegaHandle userA = megaApi[0]->getMyUserHandleBinary();
+    auto checkPromotedKey = [this, userA](unsigned apiIndex, MegaHandle h, const char* what)
+    {
+        bool pending = true;
+        bool keyInKeyManager = false;
+        bool keyInNode = false;
+        auto readState = [&]()
+        {
+            return runOnSdkThread(*megaApi[apiIndex],
+                                  [&](MegaClient& client)
+                                  {
+                                      pending = client.mKeyManager.isUnverifiedInShare(h, userA);
+                                      keyInKeyManager = client.mKeyManager.getShareKey(h).size() ==
+                                                        static_cast<size_t>(SymmCipher::KEYLENGTH);
+                                      auto n = client.nodebyhandle(h);
+                                      keyInNode = n && n->sharekey;
+                                  });
+        };
+        // The keys are received and promoted asynchronously
+        WaitFor(
+            [&]()
+            {
+                return readState() && !pending && keyInKeyManager && keyInNode;
+            },
+            60000);
+        EXPECT_FALSE(pending) << what << " still pending in account " << apiIndex;
+        EXPECT_TRUE(keyInKeyManager) << what << " key not in ^!keys of account " << apiIndex;
+        EXPECT_TRUE(keyInNode) << what << " sharekey not set in account " << apiIndex;
+    };
+    ASSERT_NO_FATAL_FAILURE(checkPromotedKey(1, shareFolderA->getHandle(), "share-folder-A"));
+    ASSERT_NO_FATAL_FAILURE(checkPromotedKey(1, subFolderA->getHandle(), "sub-folder-A (nested)"));
+    ASSERT_NO_FATAL_FAILURE(checkPromotedKey(2, subFolderA->getHandle(), "sub-folder-A"));
+}
+
+/**
+ * @brief Sends a pending share key ("pk") from the account 'fromApiIndex' to the user
+ * 'toUserHandle' for the node 'nodeHandle', as KeyManager::sendPendingKey() does, and returns
+ * the result of the command.
+ *
+ * The key must be known to the sender's KeyManager (it is encrypted with the recipient's keys).
+ * Returns API_EKEY if it cannot be encrypted (recipient's keys not verified).
+ */
+static int sendPendingShareKey(SdkTest& test,
+                               unsigned fromApiIndex,
+                               MegaHandle toUserHandle,
+                               MegaHandle nodeHandle,
+                               const std::string& shareKey)
+{
+    std::promise<int> result;
+    auto future = result.get_future();
+    bool posted = runOnSdkThread(
+        *test.megaApi[fromApiIndex],
+        [&](MegaClient& client)
+        {
+            std::string encryptedKey = client.mKeyManager.encryptShareKeyTo(toUserHandle, shareKey);
+            if (encryptedKey.empty())
+            {
+                result.set_value(API_EKEY);
+                return;
+            }
+            client.queueCommand(
+                new CommandPendingKeys(&client,
+                                       toUserHandle,
+                                       nodeHandle,
+                                       reinterpret_cast<::mega::byte*>(encryptedKey.data()),
+                                       [&result](Error e)
+                                       {
+                                           result.set_value(static_cast<int>(e));
+                                       }));
+        });
+    if (!posted || future.wait_for(std::chrono::seconds(60)) != std::future_status::ready)
+    {
+        return LOCAL_ETIMEOUT;
+    }
+    return future.get();
+}
+
+// Reads, on the SDK thread, how a share key for 'h' is seen by the account 'apiIndex'
+struct ShareKeyState
+{
+    bool pendingFrom = false; // pending inshare key from 'fromUser'
+    std::string keyInKeyManager;
+    bool keyInNode = false;
+};
+
+static bool getShareKeyState(SdkTest& test,
+                             unsigned apiIndex,
+                             MegaHandle h,
+                             MegaHandle fromUser,
+                             ShareKeyState& state)
+{
+    return runOnSdkThread(*test.megaApi[apiIndex],
+                          [&](MegaClient& client)
+                          {
+                              state.pendingFrom =
+                                  client.mKeyManager.isUnverifiedInShare(h, fromUser);
+                              state.keyInKeyManager = client.mKeyManager.getShareKey(h);
+                              auto n = client.nodebyhandle(h);
+                              state.keyInNode = n && n->sharekey;
+                          });
+}
+
+/**
+ * @brief After revoking the last outshare of a folder, its sharekey is kept in ^!keys (so it is
+ * reused if the folder is shared again) but it must not be set in the node when the share keys
+ * of ^!keys are loaded (on every update of ^!keys, including the login).
+ */
+TEST_F(SdkTestShares, ShareKeyNotSetOnFolderAfterRevokingShares)
+{
+    LOG_info << "___TEST ShareKeyNotSetOnFolderAfterRevokingShares___";
+
+    ASSERT_NO_FATAL_FAILURE(createNewContactAndVerify());
+    ASSERT_NO_FATAL_FAILURE(createNodeTrees());
+    const MegaHandle hfolder = getHandle("/sharedfolder");
+    ASSERT_NO_FATAL_FAILURE(createOutgoingShare(hfolder));
+    ASSERT_NO_FATAL_FAILURE(getInshare(hfolder));
+
+    const MegaHandle sharerHandle = mSharerApi->getMyUserHandleBinary();
+    ShareKeyState state;
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    ASSERT_EQ(static_cast<size_t>(SymmCipher::KEYLENGTH), state.keyInKeyManager.size());
+    ASSERT_TRUE(state.keyInNode) << "sharekey not set in the shared folder";
+    const std::string shareKey = state.keyInKeyManager;
+
+    ASSERT_NO_FATAL_FAILURE(revokeOutShares(hfolder));
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+
+    ASSERT_NO_FATAL_FAILURE(logout(mSharerIndex, false, maxTimeout));
+    ASSERT_NO_FATAL_FAILURE(login(mSharerIndex));
+    ASSERT_NO_FATAL_FAILURE(fetchnodes(mSharerIndex));
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+
+    LOG_info << "Load the share keys of ^!keys into the nodes (as done on every update of "
+                "^!keys): the unshared folder is skipped";
+    ASSERT_TRUE(runOnSdkThread(*mSharerApi,
+                               [hfolder](MegaClient& client)
+                               {
+                                   if (auto n = client.nodebyhandle(hfolder))
+                                   {
+                                       n->sharekey.reset();
+                                   }
+                                   client.mKeyManager.loadShareKeys();
+                               }));
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    EXPECT_FALSE(state.keyInNode);
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+
+    LOG_info << "Share the folder again: the key is reused and set in the node";
+    ASSERT_NO_FATAL_FAILURE(createOutgoingShare(hfolder));
+    ASSERT_NO_FATAL_FAILURE(getInshare(hfolder));
+    ASSERT_TRUE(getShareKeyState(*this, mSharerIndex, hfolder, sharerHandle, state));
+    EXPECT_TRUE(state.keyInNode);
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+}
+
+/**
+ * @brief A share key received before the shared node itself (the "pk" is processed before the
+ * node arrives by action packets) is kept pending until the inshare arrives, and promoted then.
+ *
+ * The order is forced by sending the key manually (as KeyManager::sendPendingKey() does when a
+ * pending outshare is promoted) before creating the share.
+ */
+TEST_F(SdkTestShares, PendingShareKeyReceivedBeforeTheInshareIsPromotedOnArrival)
+{
+    LOG_info << "___TEST PendingShareKeyReceivedBeforeTheInshareIsPromotedOnArrival___";
+
+    ASSERT_NO_FATAL_FAILURE(createNewContactAndVerify());
+    std::unique_ptr<MegaNode> rootnode{mSharerApi->getRootNode()};
+    const MegaHandle hfolder = createFolder(mSharerIndex, "sharedfolder", rootnode.get());
+    ASSERT_NE(hfolder, UNDEF);
+    const MegaHandle sharerHandle = mSharerApi->getMyUserHandleBinary();
+    const MegaHandle shareeHandle = mShareeApi->getMyUserHandleBinary();
+
+    LOG_info << "Add a share key for the folder to the sharer's ^!keys without sharing it";
+    std::string shareKey(SymmCipher::KEYLENGTH, '\0');
+    std::promise<int> committed;
+    auto committedFuture = committed.get_future();
+    ASSERT_TRUE(runOnSdkThread(
+        *mSharerApi,
+        [&](MegaClient& client)
+        {
+            client.rng.genblock(reinterpret_cast<::mega::byte*>(shareKey.data()), shareKey.size());
+            client.mKeyManager.commit(
+                [&client, hfolder, shareKey]()
+                {
+                    client.mKeyManager.addShareKey(hfolder, shareKey, true);
+                },
+                [&committed](error e)
+                {
+                    committed.set_value(e);
+                });
+        }));
+    ASSERT_EQ(std::future_status::ready, committedFuture.wait_for(std::chrono::seconds(60)));
+    ASSERT_EQ(API_OK, committedFuture.get());
+
+    LOG_info << "Send the key to the sharee before sharing the folder";
+    const int sendResult =
+        sendPendingShareKey(*this, mSharerIndex, shareeHandle, hfolder, shareKey);
+    if (sendResult != API_OK)
+    {
+        // The API may reject keys for nodes that are not shared with the recipient. In that case
+        // this order of events cannot happen and there is nothing to test.
+        GTEST_SKIP() << "API did not accept the key for a node not shared yet: " << sendResult;
+    }
+
+    LOG_info << "The sharee keeps the key pending, since the node is not available";
+    ShareKeyState state;
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return getShareKeyState(*this, mShareeIndex, hfolder, sharerHandle, state) &&
+                   state.pendingFrom;
+        },
+        60000))
+        << "Pending key not received by the sharee";
+    EXPECT_TRUE(state.keyInKeyManager.empty());
+    EXPECT_FALSE(state.keyInNode);
+
+    LOG_info << "Share the folder: the key in ^!keys is reused, and the sharee promotes the "
+                "pending key when the inshare arrives";
+    ASSERT_NO_FATAL_FAILURE(createOutgoingShare(hfolder));
+    ASSERT_NO_FATAL_FAILURE(getInshare(hfolder)); // waits for the node to be decrypted
+
+    ASSERT_TRUE(WaitFor(
+        [&]()
+        {
+            return getShareKeyState(*this, mShareeIndex, hfolder, sharerHandle, state) &&
+                   !state.pendingFrom;
+        },
+        60000))
+        << "Pending key not promoted by the sharee";
+    EXPECT_EQ(shareKey, state.keyInKeyManager);
+    EXPECT_TRUE(state.keyInNode);
+}
+
+/**
+ * @brief A contact sending a share key for a node that is not shared with us by that contact:
+ * one of our own folders, or a node in a share from someone else. The key must not be applied.
+ *
+ */
+TEST_F(SdkTestShares, PendingShareKeyForNodeNotSharedBySenderIsNotApplied)
+{
+    LOG_info << "___TEST PendingShareKeyForNodeNotSharedBySenderIsNotApplied___";
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(3));
+
+    constexpr unsigned victim = 0;
+    constexpr unsigned sender = 1;
+    constexpr unsigned owner = 2;
+
+    // make sure the victim has no inshares (since before this test was started)
+    {
+        unique_ptr<MegaShareList> inShares(megaApi[victim]->getInSharesList());
+        for (int i = 0; i < inShares->size(); ++i)
+        {
+            unique_ptr<MegaNode> n(
+                megaApi[victim]->getNodeByHandle(inShares->get(i)->getNodeHandle()));
+            ASSERT_EQ(API_OK, synchronousRemove(victim, n.get()));
+        }
+    }
+
+    LOG_info << "Make the sender and the owner contacts of the victim, with verified credentials";
+    for (unsigned contact: {sender, owner})
+    {
+        ASSERT_EQ(API_OK,
+                  synchronousInviteContact(victim,
+                                           mApi[contact].email.c_str(),
+                                           "PendingShareKey test contact request",
+                                           MegaContactRequest::INVITE_ACTION_ADD));
+        ASSERT_TRUE(WaitFor(
+            [this, contact]()
+            {
+                return unique_ptr<MegaContactRequestList>(
+                           megaApi[contact]->getIncomingContactRequests())
+                           ->size() == 1;
+            },
+            60000));
+        ASSERT_NO_FATAL_FAILURE(getContactRequest(contact, false));
+        ASSERT_EQ(API_OK,
+                  synchronousReplyContactRequest(contact,
+                                                 mApi[contact].cr.get(),
+                                                 MegaContactRequest::REPLY_ACTION_ACCEPT));
+    }
+    WaitMillisec(3000);
+    for (unsigned contact: {sender, owner})
+    {
+        if (!areCredentialsVerified(victim, mApi[contact].email))
+        {
+            ASSERT_NO_FATAL_FAILURE(SdkTest::verifyCredentials(victim, mApi[contact].email));
+        }
+        if (!areCredentialsVerified(contact, mApi[victim].email))
+        {
+            ASSERT_NO_FATAL_FAILURE(SdkTest::verifyCredentials(contact, mApi[victim].email));
+        }
+    }
+
+    LOG_info << "The owner shares a folder with the victim; the victim creates an own folder";
+    unique_ptr<MegaNode> ownerRoot(megaApi[owner]->getRootNode());
+    const MegaHandle hShared = createFolder(owner, "folder-shared-by-owner", ownerRoot.get());
+    ASSERT_NE(hShared, UNDEF);
+    unique_ptr<MegaNode> sharedNode(megaApi[owner]->getNodeByHandle(hShared));
+    ASSERT_NO_FATAL_FAILURE(
+        shareFolder(sharedNode.get(), mApi[victim].email.c_str(), MegaShare::ACCESS_FULL, owner));
+    ASSERT_TRUE(WaitFor(
+        [this, hShared]()
+        {
+            unique_ptr<MegaNode> n(megaApi[victim]->getNodeByHandle(hShared));
+            return n && n->isNodeKeyDecrypted();
+        },
+        60000))
+        << "Inshare not received or not decrypted by the victim";
+
+    unique_ptr<MegaNode> victimRoot(megaApi[victim]->getRootNode());
+    const MegaHandle hOwn = createFolder(victim, "own-folder-of-victim", victimRoot.get());
+    ASSERT_NE(hOwn, UNDEF);
+
+    const MegaHandle victimHandle = megaApi[victim]->getMyUserHandleBinary();
+    const MegaHandle senderHandle = megaApi[sender]->getMyUserHandleBinary();
+    const MegaHandle ownerHandle = megaApi[owner]->getMyUserHandleBinary();
+
+    ShareKeyState sharedState;
+    ASSERT_TRUE(getShareKeyState(*this, victim, hShared, ownerHandle, sharedState));
+    ASSERT_EQ(static_cast<size_t>(SymmCipher::KEYLENGTH), sharedState.keyInKeyManager.size());
+    const std::string ownerKey = sharedState.keyInKeyManager;
+
+    LOG_info << "The sender sends keys for both nodes to the victim";
+    const std::string bogusKey(SymmCipher::KEYLENGTH, 'X');
+    const int resultOwn = sendPendingShareKey(*this, sender, victimHandle, hOwn, bogusKey);
+    const int resultShared = sendPendingShareKey(*this, sender, victimHandle, hShared, bogusKey);
+    ASSERT_NE(API_EKEY, resultOwn) << "sender cannot encrypt keys for the victim";
+    ASSERT_NE(LOCAL_ETIMEOUT, resultOwn);
+    ASSERT_NE(LOCAL_ETIMEOUT, resultShared);
+    LOG_info << "API result for the key of the victim's own folder: " << resultOwn
+             << ", for the key of the folder shared by someone else: " << resultShared;
+
+    ShareKeyState ownState;
+    if (resultShared == API_OK)
+    {
+        // Kept pending (not applied) by the victim: the sender is not the sharer of that folder
+        ASSERT_TRUE(WaitFor(
+            [&]()
+            {
+                return getShareKeyState(*this, victim, hShared, senderHandle, sharedState) &&
+                       sharedState.pendingFrom;
+            },
+            60000))
+            << "Pending key from the sender not received by the victim";
+    }
+    else if (resultOwn == API_OK)
+    {
+        // Nothing observable to wait for (the key is dropped on reception), give it some time
+        WaitMillisec(10000);
+    }
+    else
+    {
+        LOG_info << "The API rejected both keys";
+    }
+
+    LOG_info << "Check the key for the victim's own folder: dropped, never applied";
+    ASSERT_TRUE(getShareKeyState(*this, victim, hOwn, senderHandle, ownState));
+    EXPECT_FALSE(ownState.pendingFrom);
+    EXPECT_TRUE(ownState.keyInKeyManager.empty());
+    EXPECT_FALSE(ownState.keyInNode);
+
+    LOG_info << "Check the key for the folder shared by the owner: not applied";
+    ASSERT_TRUE(getShareKeyState(*this, victim, hShared, ownerHandle, sharedState));
+    EXPECT_EQ(ownerKey, sharedState.keyInKeyManager);
+    EXPECT_TRUE(sharedState.keyInNode);
+    EXPECT_FALSE(sharedState.pendingFrom); // no pending key from the owner
+    unique_ptr<MegaNode> sharedInVictim(megaApi[victim]->getNodeByHandle(hShared));
+    ASSERT_TRUE(sharedInVictim);
+    EXPECT_TRUE(sharedInVictim->isNodeKeyDecrypted());
+    // The kept entry does not make the inshare appear as unverified, since it is not from the
+    // sharer
+    EXPECT_EQ(0, unique_ptr<MegaShareList>(megaApi[victim]->getUnverifiedInShares())->size());
+
+    LOG_info << "New nodes in both folders are still decryptable by the victim";
+    unique_ptr<MegaNode> ownNode(megaApi[victim]->getNodeByHandle(hOwn));
+    ASSERT_NE(createFolder(victim, "sub-own", ownNode.get()), UNDEF);
+    ASSERT_NE(createFolder(victim, "sub-shared", sharedInVictim.get()), UNDEF);
+    ASSERT_TRUE(getShareKeyState(*this, victim, hOwn, senderHandle, ownState));
+    EXPECT_FALSE(ownState.keyInNode);
+}
+
+// A link colliding with a same-name file must be imported; the same link twice still dedups.
+TEST_F(SdkTestShares, CollidingFingerprintPublicLinkImportCreatesNewVersion)
+{
+    const std::string localA{"collision_a.bin"};
+    const std::string localB{"collision_b.bin"};
+    const ::mega::MrProper localCleanup(
+        [this, &localA, &localB]
+        {
+            deleteFile(localA);
+            deleteFile(localB);
+        });
+    ASSERT_TRUE(createFingerprintCollision(*mSharerApi, localA, localB))
+        << "Could not build two files with the same sparse fingerprint";
+
+    const std::unique_ptr<MegaNode> sharerRoot{mSharerApi->getRootNode()};
+    const MegaHandle hB = uploadCollisionFile(mSharerIndex, localB, sharerRoot.get());
+    ASSERT_NE(hB, INVALID_HANDLE);
+    const std::unique_ptr<MegaNode> nodeB{mSharerApi->getNodeByHandle(hB)};
+    ASSERT_TRUE(nodeB);
+    const std::string link = createPublicLink(mSharerIndex, nodeB.get(), 0, maxTimeout, false);
+    ASSERT_FALSE(link.empty());
+
+    const std::unique_ptr<MegaNode> shareeRoot{mShareeApi->getRootNode()};
+    const MegaHandle hImportDir = createFolder(mShareeIndex, "import_link", shareeRoot.get());
+    const MegaHandle hCopyDir = createFolder(mShareeIndex, "copy_public_node", shareeRoot.get());
+    ASSERT_NE(hImportDir, UNDEF);
+    ASSERT_NE(hCopyDir, UNDEF);
+    const std::unique_ptr<MegaNode> importDir{mShareeApi->getNodeByHandle(hImportDir)};
+    const std::unique_ptr<MegaNode> copyDir{mShareeApi->getNodeByHandle(hCopyDir)};
+    const MegaHandle hA1 = uploadCollisionFile(mShareeIndex, localA, importDir.get());
+    const MegaHandle hA2 = uploadCollisionFile(mShareeIndex, localA, copyDir.get());
+    ASSERT_NE(hA1, INVALID_HANDLE);
+    ASSERT_NE(hA2, INVALID_HANDLE);
+
+    const std::unique_ptr<MegaNode> nodeA{mShareeApi->getNodeByHandle(hA1)};
+    ASSERT_TRUE(nodeA);
+    ASSERT_TRUE(nodeA->getFingerprint());
+    ASSERT_STREQ(nodeA->getFingerprint(), nodeB->getFingerprint())
+        << "Precondition: the two uploads must have colliding fingerprints";
+    ASSERT_STRNE(std::unique_ptr<char[]>(nodeA->getBase64Key()).get(),
+                 std::unique_ptr<char[]>(nodeB->getBase64Key()).get())
+        << "Precondition: the two uploads must have different file keys";
+
+    LOG_info << "importFileLink into a folder holding a colliding file";
+    const MegaHandle hImported = SdkTest::importPublicLink(mShareeIndex, link, importDir.get());
+    ASSERT_NE(hImported, INVALID_HANDLE);
+    EXPECT_NE(hImported, hA1) << "Import returned the pre-existing file";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mShareeIndex, hImportDir, hImported, hA1));
+
+    LOG_info << "Importing the same link again returns the first import";
+    EXPECT_EQ(hImported, SdkTest::importPublicLink(mShareeIndex, link, importDir.get()));
+
+    LOG_info << "getPublicNode + copyNode into a folder holding a colliding file";
+    const std::unique_ptr<MegaNode> publicNode = getPublicNode(mShareeIndex, link);
+    ASSERT_TRUE(publicNode);
+    MegaHandle hCopied = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doCopyNode(mShareeIndex, &hCopied, publicNode.get(), copyDir.get()));
+    ASSERT_NE(hCopied, INVALID_HANDLE);
+    EXPECT_NE(hCopied, hA2) << "Copy of the public node returned the pre-existing file";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mShareeIndex, hCopyDir, hCopied, hA2));
+
+    LOG_info << "Copying the same public node again returns the first copy";
+    const std::unique_ptr<MegaNode> copied{mShareeApi->getNodeByHandle(hCopied)};
+    ASSERT_TRUE(copied);
+    const int versionsBefore = mShareeApi->getNumVersions(copied.get());
+    MegaHandle hCopiedAgain = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doCopyNode(mShareeIndex, &hCopiedAgain, publicNode.get(), copyDir.get()));
+    EXPECT_EQ(hCopied, hCopiedAgain) << "A duplicate copy of the public node was not deduplicated";
+    const std::unique_ptr<MegaNode> headAfter{
+        mShareeApi->getChildNode(copyDir.get(), kCollisionName)};
+    ASSERT_TRUE(headAfter);
+    EXPECT_EQ(hCopied, headAfter->getHandle()) << "A duplicate copy replaced the latest version";
+
+    EXPECT_EQ(versionsBefore, mShareeApi->getNumVersions(headAfter.get()))
+        << "A duplicate copy of the public node added a version";
+}
+
+// Copy/move from an inshare over a colliding file must copy it, not reuse it or drop the source.
+TEST_F(SdkTestShares, CollidingFingerprintInshareCopyAndMoveCreateNewVersion)
+{
+    const std::string localA{"collision_a.bin"};
+    const std::string localB{"collision_b.bin"};
+    const ::mega::MrProper localCleanup(
+        [this, &localA, &localB]
+        {
+            deleteFile(localA);
+            deleteFile(localB);
+        });
+    ASSERT_TRUE(createFingerprintCollision(*mSharerApi, localA, localB))
+        << "Could not build two files with the same sparse fingerprint";
+
+    ASSERT_NO_FATAL_FAILURE(createNewContactAndVerify());
+
+    const std::unique_ptr<MegaNode> sharerRoot{mSharerApi->getRootNode()};
+    const MegaHandle hShared = createFolder(mSharerIndex, "sharedfolder", sharerRoot.get());
+    ASSERT_NE(hShared, UNDEF);
+    const std::unique_ptr<MegaNode> sharedDir{mSharerApi->getNodeByHandle(hShared)};
+    const MegaHandle hB = uploadCollisionFile(mSharerIndex, localB, sharedDir.get());
+    ASSERT_NE(hB, INVALID_HANDLE);
+
+    ASSERT_NO_FATAL_FAILURE(createOutgoingShare(hShared));
+    ASSERT_NO_FATAL_FAILURE(getInshare(hShared));
+    ASSERT_TRUE(WaitFor(
+        [this, hB]()
+        {
+            const std::unique_ptr<MegaNode> n{mShareeApi->getNodeByHandle(hB)};
+            return n && n->isNodeKeyDecrypted();
+        },
+        60 * 1000))
+        << "Shared file not available to the sharee";
+
+    const std::unique_ptr<MegaNode> shareeRoot{mShareeApi->getRootNode()};
+    const MegaHandle hCopyDir = createFolder(mShareeIndex, "copy_from_inshare", shareeRoot.get());
+    const MegaHandle hMoveDir = createFolder(mShareeIndex, "move_from_inshare", shareeRoot.get());
+    ASSERT_NE(hCopyDir, UNDEF);
+    ASSERT_NE(hMoveDir, UNDEF);
+    const std::unique_ptr<MegaNode> copyDir{mShareeApi->getNodeByHandle(hCopyDir)};
+    const std::unique_ptr<MegaNode> moveDir{mShareeApi->getNodeByHandle(hMoveDir)};
+    const MegaHandle hA1 = uploadCollisionFile(mShareeIndex, localA, copyDir.get());
+    const MegaHandle hA2 = uploadCollisionFile(mShareeIndex, localA, moveDir.get());
+    ASSERT_NE(hA1, INVALID_HANDLE);
+    ASSERT_NE(hA2, INVALID_HANDLE);
+
+    const std::unique_ptr<MegaNode> nodeA{mShareeApi->getNodeByHandle(hA1)};
+    const std::unique_ptr<MegaNode> nodeB{mShareeApi->getNodeByHandle(hB)};
+    ASSERT_TRUE(nodeA);
+    ASSERT_TRUE(nodeB);
+    ASSERT_TRUE(nodeA->getFingerprint());
+    ASSERT_STREQ(nodeA->getFingerprint(), nodeB->getFingerprint())
+        << "Precondition: the two uploads must have colliding fingerprints";
+    ASSERT_STRNE(std::unique_ptr<char[]>(nodeA->getBase64Key()).get(),
+                 std::unique_ptr<char[]>(nodeB->getBase64Key()).get())
+        << "Precondition: the two uploads must have different file keys";
+
+    const std::unique_ptr<char[]> keyB{nodeB->getBase64Key()};
+    ASSERT_TRUE(keyB);
+
+    LOG_info << "Copy the inshare file into a folder holding a colliding file";
+    MegaHandle hCopied = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doCopyNode(mShareeIndex, &hCopied, nodeB.get(), copyDir.get()));
+    ASSERT_NE(hCopied, INVALID_HANDLE);
+    EXPECT_NE(hCopied, hA1) << "Copy returned the pre-existing file";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mShareeIndex, hCopyDir, hCopied, hA1));
+
+    LOG_info << "Move the inshare file into a folder holding a colliding file";
+    MegaHandle hMoved = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doMoveNode(mShareeIndex, &hMoved, nodeB.get(), moveDir.get()));
+    ASSERT_NE(hMoved, INVALID_HANDLE) << "Move did not copy the file";
+    ASSERT_TRUE(WaitFor(
+        [this, hB]()
+        {
+            return !std::unique_ptr<MegaNode>(mShareeApi->getNodeByHandle(hB));
+        },
+        60 * 1000))
+        << "Move did not remove the source from the inshare";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mShareeIndex, hMoveDir, hMoved, hA2));
+    const std::unique_ptr<MegaNode> moved{mShareeApi->getNodeByHandle(hMoved)};
+    ASSERT_TRUE(moved);
+    EXPECT_STREQ(keyB.get(), std::unique_ptr<char[]>(moved->getBase64Key()).get())
+        << "The moved file does not hold the content of the source";
+
+    LOG_info << "Move a copy of the same upload back over it: deduplicated, source removed";
+    const std::unique_ptr<MegaNode> sharedDirForSharee{mShareeApi->getNodeByHandle(hShared)};
+    ASSERT_TRUE(sharedDirForSharee);
+    MegaHandle hCopyBack = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doCopyNode(mShareeIndex, &hCopyBack, moved.get(), sharedDirForSharee.get()));
+    ASSERT_NE(hCopyBack, INVALID_HANDLE);
+    const std::unique_ptr<MegaNode> copyBack{mShareeApi->getNodeByHandle(hCopyBack)};
+    ASSERT_TRUE(copyBack);
+    const int versionsBefore = mShareeApi->getNumVersions(moved.get());
+
+    MegaHandle hMovedAgain = INVALID_HANDLE;
+    ASSERT_EQ(API_OK, doMoveNode(mShareeIndex, &hMovedAgain, copyBack.get(), moveDir.get()));
+    EXPECT_EQ(INVALID_HANDLE, hMovedAgain) << "A duplicate move should not copy the file";
+    ASSERT_TRUE(WaitFor(
+        [this, hCopyBack]()
+        {
+            return !std::unique_ptr<MegaNode>(mShareeApi->getNodeByHandle(hCopyBack));
+        },
+        60 * 1000))
+        << "Duplicate move did not remove the source from the inshare";
+    const std::unique_ptr<MegaNode> headAfter{
+        mShareeApi->getChildNode(moveDir.get(), kCollisionName)};
+    ASSERT_TRUE(headAfter);
+    EXPECT_EQ(hMoved, headAfter->getHandle()) << "A duplicate move replaced the latest version";
+    EXPECT_EQ(versionsBefore, mShareeApi->getNumVersions(headAfter.get()))
+        << "A duplicate move added a version";
+}
+
+// Completing an upload over a same-name file with a colliding fingerprint must add a version.
+TEST_F(SdkTestShares, CollidingFingerprintCompleteUploadCreatesNewVersion)
+{
+    const std::string localA{"collision_a.bin"};
+    const std::string localB{"collision_b.bin"};
+    const std::string encryptedA{localA + "_encr"};
+    const std::string encryptedB{localB + "_encr"};
+    const ::mega::MrProper localCleanup(
+        [this, &localA, &localB, &encryptedA, &encryptedB]
+        {
+            for (const auto* path: {&localA, &localB, &encryptedA, &encryptedB})
+            {
+                deleteFile(*path);
+            }
+        });
+    ASSERT_TRUE(createFingerprintCollision(*mSharerApi, localA, localB))
+        << "Could not build two files with the same sparse fingerprint";
+
+    const std::unique_ptr<char[]> fpA{mSharerApi->getFingerprint(localA.c_str())};
+    const std::unique_ptr<char[]> fpB{mSharerApi->getFingerprint(localB.c_str())};
+    ASSERT_TRUE(fpA);
+    ASSERT_STREQ(fpA.get(), fpB.get()) << "Precondition: colliding fingerprints";
+
+    const std::unique_ptr<MegaNode> root{mSharerApi->getRootNode()};
+    ASSERT_TRUE(root);
+
+    // Upload without completing, then complete into root as kCollisionName with the given fp.
+    const auto uploadAndComplete = [this, &root](const std::string& local,
+                                                 const std::string& encrypted,
+                                                 const char* fingerprint,
+                                                 MegaHandle& result)
+    {
+        std::string encryptedFp;
+        std::string token;
+        std::string key;
+        ASSERT_NO_FATAL_FAILURE(synchronousMediaUploadIncomplete(mSharerIndex,
+                                                                 getFilesize(local),
+                                                                 local.c_str(),
+                                                                 encrypted.c_str(),
+                                                                 encryptedFp,
+                                                                 token,
+                                                                 key));
+        const std::unique_ptr<const MegaCompleteUploadData> data{
+            MegaCompleteUploadData::createInstance(fingerprint, token.c_str(), key.c_str())};
+        const std::unique_ptr<MegaNodeTree> tree{
+            MegaNodeTree::createInstance(nullptr, kCollisionName, nullptr, data.get())};
+
+        RequestTracker tracker(mSharerApi);
+        mSharerApi->createNodeTree(root.get(), tree.get(), &tracker);
+        ASSERT_EQ(API_OK, tracker.waitForResult()) << "createNodeTree failed";
+        const MegaNodeTree* resultTree = tracker.request->getMegaNodeTree();
+        ASSERT_TRUE(resultTree);
+        result = resultTree->getNodeHandle();
+    };
+
+    MegaHandle hA = INVALID_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(uploadAndComplete(localA, encryptedA, fpA.get(), hA));
+    ASSERT_NE(hA, INVALID_HANDLE);
+
+    LOG_info << "Complete a different upload with a colliding fingerprint over the same name";
+    MegaHandle hB = INVALID_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(uploadAndComplete(localB, encryptedB, fpB.get(), hB));
+    ASSERT_NE(hB, INVALID_HANDLE);
+    EXPECT_NE(hA, hB) << "Completing the upload returned the pre-existing file";
+    ASSERT_NO_FATAL_FAILURE(expectHeadVersion(mSharerIndex, root->getHandle(), hB, hA));
 }

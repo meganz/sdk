@@ -42,6 +42,13 @@ protected:
 
     [[nodiscard]] std::pair<MegaHandle, std::unique_ptr<MegaNode>>
         createFolder(unsigned int apiIndex, const char* name, MegaNode* parent);
+
+    // Waits until A has B's keys cached, B's Ed25519 SEEN and B's Cu25519 SIGNATURE
+    void prepareTrustedContact(unsigned apiIndexA, unsigned apiIndexB, MegaHandle& contactHandle);
+
+    AuthMethod liveAuthMethod(unsigned apiIndex, attr_t authringType, MegaHandle contactHandle);
+
+    bool contactKeysCached(unsigned apiIndex, MegaHandle contactHandle);
 };
 
 #endif // SDK_TEST_SHARE_H

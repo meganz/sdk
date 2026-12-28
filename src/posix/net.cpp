@@ -539,10 +539,13 @@ void CurlHttpIO::processcurlevents(direction_t d)
 #endif
 
     int dummy = 0;
-    SockInfoMap *socketmap = &curlsockets[d];
-    bool *paused = &arerequestspaused[d];
+    SockInfoMap* socketmap = &curlsockets[d];
 
-    for (SockInfoMap::iterator it = socketmap->begin(); !(*paused) && it != socketmap->end();)
+    // Keep going after a transfer pauses itself for the speed limit. curl stops polling the socket
+    // of a paused transfer, so the sockets left here belong to transfers that still run, and to new
+    // connections that are resolving, connecting or negotiating TLS, which must not wait for the
+    // speed limit.
+    for (SockInfoMap::iterator it = socketmap->begin(); it != socketmap->end();)
     {
         SockInfo &info = (it++)->second;
         if (!info.mode)
@@ -850,6 +853,7 @@ void CurlHttpIO::addevents(Waiter* w, int)
 
     for (int d = GET; d == GET || d == PUT; d += PUT - GET)
     {
+        // Paused transfers are resumed by doio(), so wake up soon enough to do it.
         if (arerequestspaused[d])
         {
             if (curltimeoutms < 0 || curltimeoutms > 100)
@@ -857,22 +861,20 @@ void CurlHttpIO::addevents(Waiter* w, int)
                 curltimeoutms = 100;
             }
         }
-        else
+
+        addcurlevents(waiter, (direction_t)d);
+        if (curltimeoutreset[d] >= 0)
         {
-            addcurlevents(waiter, (direction_t)d);
-            if (curltimeoutreset[d] >= 0)
+            m_time_t ds = curltimeoutreset[d] - Waiter::ds;
+            if (ds <= 0)
             {
-                m_time_t ds = curltimeoutreset[d] - Waiter::ds;
-                if (ds <= 0)
+                curltimeoutms = 0;
+            }
+            else
+            {
+                if (curltimeoutms < 0 || curltimeoutms > ds * 100)
                 {
-                    curltimeoutms = 0;
-                }
-                else
-                {
-                    if (curltimeoutms < 0 || curltimeoutms > ds * 100)
-                    {
-                        curltimeoutms = long(ds * 100);
-                    }
+                    curltimeoutms = long(ds * 100);
                 }
             }
         }
@@ -1511,11 +1513,9 @@ bool CurlHttpIO::doio()
             }
         }
 
-        if (!arerequestspaused[d])
-        {
-            processcurlevents((direction_t)d);
-            result |= multidoio(curlm[d]);
-        }
+        // Also while some transfers stay paused, see processcurlevents().
+        processcurlevents((direction_t)d);
+        result |= multidoio(curlm[d]);
     }
 
     return result;

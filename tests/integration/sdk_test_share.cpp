@@ -1,5 +1,8 @@
 #include "sdk_test_share.h"
 
+#include "mega/user_attribute.h"
+#include "megaapi_impl.h"
+
 #include <gmock/gmock.h>
 
 #include <chrono>
@@ -184,6 +187,81 @@ std::pair<MegaHandle, std::unique_ptr<MegaNode>> SdkTestShare::createFolder(unsi
     MegaHandle nh = SdkTest::createFolder(apiIndex, name, parent);
     std::unique_ptr<MegaNode> node{megaApi[apiIndex]->getNodeByHandle(nh)};
     return {nh, std::move(node)};
+}
+
+void SdkTestShare::prepareTrustedContact(unsigned apiIndexA,
+                                         unsigned apiIndexB,
+                                         MegaHandle& contactHandle)
+{
+    // Promotion must depend on the authrings only, not on manual verification.
+    megaApi[apiIndexA]->setManualVerificationFlag(false);
+
+    std::unique_ptr<MegaUser> contact{
+        megaApi[apiIndexA]->getContact(mApi[apiIndexB].email.c_str())};
+    if (!contact || contact->getVisibility() != MegaUser::VISIBILITY_VISIBLE)
+    {
+        ASSERT_NO_FATAL_FAILURE(
+            inviteTestAccount(apiIndexA, apiIndexB, "SdkTestShare trusted contact request"));
+
+        contact.reset(megaApi[apiIndexA]->getContact(mApi[apiIndexB].email.c_str()));
+    }
+
+    ASSERT_TRUE(contact);
+    contactHandle = contact->getHandle();
+
+    ASSERT_TRUE(WaitFor(
+        [this, apiIndexA, contactHandle]()
+        {
+            return liveAuthMethod(apiIndexA, ATTR_AUTHRING, contactHandle) >= AUTH_METHOD_SEEN &&
+                   liveAuthMethod(apiIndexA, ATTR_AUTHCU255, contactHandle) ==
+                       AUTH_METHOD_SIGNATURE &&
+                   contactKeysCached(apiIndexA, contactHandle);
+        },
+        60000))
+        << "Contact's Ed25519 key never became SEEN or its Cu25519 key signature-verified";
+}
+
+AuthMethod SdkTestShare::liveAuthMethod(unsigned apiIndex,
+                                        attr_t authringType,
+                                        MegaHandle contactHandle)
+{
+    AuthMethod method = AUTH_METHOD_UNKNOWN;
+    if (!runOnSdkThread(*megaApi[apiIndex],
+                        [&](MegaClient& client)
+                        {
+                            auto it = client.mAuthRings.find(authringType);
+                            if (it != client.mAuthRings.end())
+                            {
+                                method = it->second.getAuthMethod(contactHandle);
+                            }
+                        }))
+    {
+        ADD_FAILURE() << "SDK thread did not read the authring within 30s";
+    }
+
+    return method;
+}
+
+bool SdkTestShare::contactKeysCached(unsigned apiIndex, MegaHandle contactHandle)
+{
+    bool cached = false;
+    if (!runOnSdkThread(*megaApi[apiIndex],
+                        [&](MegaClient& client)
+                        {
+                            User* user = client.finduser(contactHandle);
+                            auto valid = [user](attr_t at)
+                            {
+                                const UserAttribute* a = user ? user->getAttribute(at) : nullptr;
+                                return a && a->isValid();
+                            };
+                            cached = valid(ATTR_ED25519_PUBK) && valid(ATTR_CU25519_PUBK) &&
+                                     valid(ATTR_SIG_CU255_PUBK);
+                        }))
+    {
+        ADD_FAILURE() << "SDK thread did not read the user cache within 30s";
+    }
+
+    return cached;
 }
 
 std::vector<SdkTestShareOrder::HandleUserPair>
@@ -1230,4 +1308,116 @@ TEST_F(SdkTestShare, TestSharesPermission)
         megaApi[2]->setNodeLabel(sharedNode.get(), 1, &listener);
         ASSERT_TRUE(API_EACCESS == listener.waitForResult());
     }
+}
+
+namespace
+{
+const std::string FAKE_CU25519_KEY(32, '\x42');
+const std::string SHARE_KEY(16, '\x11');
+
+// Runs check with a fake Cu25519 key cached; false if no real key is cached
+bool withFakeCuKey(MegaClient& client, handle uh, const std::function<void(User&)>& check)
+{
+    User* user = client.finduser(uh);
+    const UserAttribute* cu = user ? user->getAttribute(ATTR_CU25519_PUBK) : nullptr;
+    if (!cu || !cu->isValid())
+    {
+        return false;
+    }
+    const std::string realKey = cu->value();
+    const std::string realVersion = cu->version();
+
+    user->setAttribute(ATTR_CU25519_PUBK, FAKE_CU25519_KEY, realVersion);
+    check(*user);
+    user->setAttribute(ATTR_CU25519_PUBK, realKey, realVersion);
+    return true;
+}
+}
+
+TEST_F(SdkTestShare, SwappedCachedCuKeyIsNotUsedForShareKeys)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(2));
+    MegaHandle uh = UNDEF;
+    ASSERT_NO_FATAL_FAILURE(prepareTrustedContact(0, 1, uh));
+
+    bool keyCached = false;
+    size_t before = 0;
+    size_t swapped = 0;
+    size_t restored = 0;
+
+    ASSERT_TRUE(runOnSdkThread(
+        *megaApi[0],
+        [&](MegaClient& client)
+        {
+            before = client.mKeyManager.encryptShareKeyTo(uh, SHARE_KEY).size();
+            keyCached =
+                withFakeCuKey(client,
+                              uh,
+                              [&](User&)
+                              {
+                                  swapped =
+                                      client.mKeyManager.encryptShareKeyTo(uh, SHARE_KEY).size();
+                              });
+            restored = client.mKeyManager.encryptShareKeyTo(uh, SHARE_KEY).size();
+        }));
+
+    ASSERT_TRUE(keyCached) << "Contact's Cu25519 key is not cached";
+    EXPECT_EQ(SHARE_KEY.size(), before);
+    EXPECT_EQ(0u, swapped)
+        << "Share key wrapped with a Cu25519 key the authring does not vouch for";
+    EXPECT_EQ(SHARE_KEY.size(), restored);
+}
+
+TEST_F(SdkTestShare, ChangedCuKeyIsDowngradedBeforeSignatureCheck)
+{
+    ASSERT_NO_FATAL_FAILURE(getAccountsForTest(2));
+    MegaHandle uh = UNDEF;
+    ASSERT_NO_FATAL_FAILURE(prepareTrustedContact(0, 1, uh));
+
+    bool keyCached = false;
+    AuthMethod methodAfterChange = AUTH_METHOD_SIGNATURE;
+
+    // Restored in the same task, so a failure here cannot leave the fake key cached.
+    ASSERT_TRUE(runOnSdkThread(
+        *megaApi[0],
+        [&](MegaClient& client)
+        {
+            keyCached = withFakeCuKey(client,
+                                      uh,
+                                      [&](User& user)
+                                      {
+                                          // Without it, only the trackKey block can downgrade
+                                          user.removeAttribute(ATTR_SIG_CU255_PUBK);
+                                          client.trackKey(ATTR_CU25519_PUBK, uh, FAKE_CU25519_KEY);
+
+                                          auto it = client.mAuthRings.find(ATTR_AUTHCU255);
+                                          if (it != client.mAuthRings.end())
+                                          {
+                                              methodAfterChange = it->second.getAuthMethod(uh);
+                                          }
+                                      });
+
+            if (!keyCached)
+            {
+                return;
+            }
+
+            // Fetches the signature again, which verifies against the restored real key
+            client.trackKey(ATTR_CU25519_PUBK,
+                            uh,
+                            client.finduser(uh)->getAttribute(ATTR_CU25519_PUBK)->value());
+        }));
+
+    ASSERT_TRUE(keyCached) << "Contact's Cu25519 key is not cached";
+    EXPECT_EQ(AUTH_METHOD_UNKNOWN, methodAfterChange)
+        << "Changed Cu25519 key kept its verified status";
+
+    // The real key is signature-verified again once the change is saved and loaded back.
+    ASSERT_TRUE(WaitFor(
+        [this, uh]()
+        {
+            return liveAuthMethod(0, ATTR_AUTHCU255, uh) == AUTH_METHOD_SIGNATURE;
+        },
+        60000))
+        << "Cu25519 entry did not return to SIGNATURE after the real key was restored";
 }

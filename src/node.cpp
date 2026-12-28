@@ -35,6 +35,9 @@
 #include "mega/transfer.h"
 #include "mega/transferslot.h"
 #include "megafs.h"
+
+#include <charconv>
+
 #ifdef __ANDROID__
 #include "mega/android/androidFileSystem.h"
 #endif
@@ -556,6 +559,12 @@ void Node::setkey(const byte* newkey)
     setattr();
 }
 
+bool Node::matchesKeyAndFingerprint(const FileFingerprint& fp, const string& fileKey) const
+{
+    return type == FILENODE && fileKey.size() == FILENODEKEYLENGTH && fp == fingerprint() &&
+           nodekeydata == fileKey && !hasZeroKey();
+}
+
 // set the node key (encrypted or decrypted)
 void Node::setKey(const string& key)
 {
@@ -768,6 +777,12 @@ bool Node::serialize(string* d) const
 // decrypt attrstring and check magic number prefix
 byte* Node::decryptattr(SymmCipher* key, const char* attrstring, size_t attrstrlen)
 {
+    if (!key)
+    {
+        LOG_err << "decryptattr: no cipher available to decrypt node attributes";
+        return nullptr;
+    }
+
     if (attrstrlen)
     {
         int l = int(attrstrlen * 3 / 4 + 3);
@@ -1196,9 +1211,13 @@ int Node::hasfileattribute(const string *fileattrstring, fatype t)
 // attempt to apply node key - sets nodekey to a raw key if successful
 bool Node::applykey()
 {
-    if (type > FOLDERNODE)
+    if (type > FOLDERNODE && nodekeydata.empty())
     {
-        //Root nodes contain an empty attrstring
+        // Root/special nodes carry no key and an empty attrstring. Only clear
+        // attrstring when the key really is empty: a special-typed node that still
+        // holds a (raw, unapplied) key is not a decrypted root node, and clearing
+        // its attrstring unconditionally would let that oversized key be treated as
+        // applied downstream (e.g. by ShareNodeKeys).
         attrstring.reset();
     }
 
@@ -1487,10 +1506,18 @@ bool Node::isbelow(NodeHandle p) const
 
 void Node::setpubliclink(handle ph, m_time_t cts, m_time_t ets, bool takendown, const string &authKey)
 {
+    // Some API versions send an error code (a negative int) in 'w' instead of a key, and one can
+    // also arrive from an old treecache snapshot or the local DB. A real key never parses as an
+    // int. An error code says nothing about the key: keep the one the folder has if any.
+    int errorCode = 0;
+    const char* end = authKey.data() + authKey.size();
+    const auto [p, ec] = std::from_chars(authKey.data(), end, errorCode);
+    const bool isErrorCode = ec == std::errc{} && p == end && errorCode < 0;
+
     // An auth key belongs to a writable link, which only a shared folder can have. A file must
     // never keep one, whatever the API sent - for a plain file link it sends its error code in
     // the 'w' field.
-    const bool keepAuthKey = !authKey.empty() && type != FILENODE;
+    const bool keepAuthKey = !authKey.empty() && !isErrorCode && type != FILENODE;
 
     if (!plink) // creation
     {
@@ -1507,7 +1534,7 @@ void Node::setpubliclink(handle ph, m_time_t cts, m_time_t ets, bool takendown, 
         {
             plink->mAuthKey = authKey;
         }
-        else
+        else if (authKey.empty())
         {
             plink->mAuthKey.clear();
         }

@@ -1,0 +1,15 @@
+diff --git a/cryptopp/CMakeLists.txt b/cryptopp/CMakeLists.txt
+index 7a78807..c004f22 100644
+--- a/cryptopp/CMakeLists.txt
++++ b/cryptopp/CMakeLists.txt
+@@ -1241,7 +1241,9 @@ set_source_files_properties(
+ # Compiler: MSVC
+ # ------------------------------------------------------------------------------
+ if(MSVC AND NOT CRYPTOPP_DISABLE_ASM)
+-    if(${CMAKE_GENERATOR_PLATFORM} MATCHES "ARM")
++    # The MASM sources are x86/x64 only. CMAKE_GENERATOR_PLATFORM is empty with Ninja (vcpkg),
++    # so also check the detected target architecture.
++    if("${CMAKE_GENERATOR_PLATFORM}" MATCHES "ARM" OR CRYPTOPP_ARM32 OR CRYPTOPP_ARMV8)
+         message(
+             STATUS
+             "[cryptopp] Disabling ASM because ARM is specified as target platform."

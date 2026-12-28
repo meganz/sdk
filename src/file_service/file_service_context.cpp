@@ -996,7 +996,7 @@ catch (...)
 void FileServiceContext::purgeRemovedFiles()
 try
 {
-    // Tracks synthetic file IDs that we need to deallocate.
+    // Tracks the files whose data we've purged from storage.
     FileIDVector ids;
 
     // So we can safely access the database.
@@ -1013,12 +1013,14 @@ try
         // Latch the file's ID.
         auto id = query.field("id").get<FileID>();
 
-        // File's ID is synthetic and needs to be deallocated.
-        if (synthetic(id))
-            ids.emplace_back(id);
+        // Couldn't remove the file's data from storage.
+        //
+        // Leave the file marked as removed so that we try again the next
+        // time we start: forgetting it now would orphan its data on disk.
+        if (!mStorage.removeFile(id, std::nothrow))
+            continue;
 
-        // Remove the file's data from storage.
-        mStorage.removeFile(id);
+        ids.emplace_back(id);
     }
 
     // Deallocate synthetic file IDs.
@@ -1026,15 +1028,24 @@ try
 
     for (auto id: ids)
     {
+        // Only synthetic IDs need to be deallocated.
+        if (!synthetic(id))
+            continue;
+
         query.param(":id").set(id);
         query.execute();
+        query.reset();
     }
 
-    // Removed removed files from the database.
-    query = transaction.query(mQueries.mRemoveFiles);
+    // Remove the files we purged from the database.
+    query = transaction.query(mQueries.mRemoveFile);
 
-    query.param(":removed").set(true);
-    query.execute();
+    for (auto id: ids)
+    {
+        query.param(":id").set(id);
+        query.execute();
+        query.reset();
+    }
 
     // Persist database changes.
     transaction.commit();

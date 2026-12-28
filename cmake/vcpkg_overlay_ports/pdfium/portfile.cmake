@@ -27,36 +27,48 @@ endfunction()
 
 vcpkg_find_acquire_program(GIT)
 
+# Head of the chromium/8078 release branch (Chrome 156 stable).
+# When bumping: take the new revision from https://pdfium.googlesource.com/pdfium/+refs
+# (branch chromium/NNNN of the current Chrome stable), update the sub-repository
+# revisions below from the DEPS file of that revision, then regenerate the source
+# list in CMakeLists.txt with generate_sources.py (see its header for the steps).
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL https://pdfium.googlesource.com/pdfium.git
-    REF 7a8409531fbb58d7d15ae331e645977b113d7ced # chromium/6778
+    REF fa4d5f8fbd89ea07273529daf9fd24fe1c7f6b9a # chromium/8078
     PATCHES
-        gcc_parentheses_init.patch # gcc9, no aggregate initialization with parentheses in C++20.
-        win-compilation-v142.patch # Compiler fails auto type deduction in v142 platform
-        include_gcc16.patch # gcc16 requires to inclde cstdint
+        msvc-support.patch # Upstream only supports clang-cl on Windows; restore the cl.exe code paths.
 )
 
 message(STATUS "Working on submodules and other dependencies...")
 
+# Sub-repositories: the revisions are the ones in the pdfium DEPS file.
+
 pdfium_from_git(
     DESTINATION build
     URL https://chromium.googlesource.com/chromium/src/build.git
-    REF 9b11bd3a6a523134ac35bcc9d1f59d04cc6f5821  # The one in pdfium DEPS file, field 'build_revision'
+    REF 2cd94c0abeada712aeea6906d99021913c9fc28d  # DEPS field 'build_revision'. Only build/build_config.h is used.
     SOURCE ${SOURCE_PATH}
 )
 
 pdfium_from_git(
     DESTINATION third_party/abseil-cpp
     URL https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp.git
-    REF d2ea9f0eb1a31f0e5a0ab11837ed19333700ab4c  # The one in pdfium DEPS file, field 'abseil_revision'
+    REF 435e7d977fb36fb47854a4c552c0706dad0bd7cf  # DEPS field 'abseil_revision'
     SOURCE ${SOURCE_PATH}
 )
 
 pdfium_from_git(
     DESTINATION third_party/fast_float/src
     URL https://chromium.googlesource.com/external/github.com/fastfloat/fast_float.git
-    REF 3e57d8dcfb0a04b5a8a26b486b54490a2e9b310f  # The one in pdfium DEPS file, field 'abseil_revision'
+    REF 34164f547b7df3f5d794ff67e9f885c36819ebfc  # DEPS field 'fast_float_revision'
+    SOURCE ${SOURCE_PATH}
+)
+
+pdfium_from_git(
+    DESTINATION third_party/dragonbox/src
+    URL https://chromium.googlesource.com/external/github.com/jk-jeon/dragonbox.git
+    REF beeeef91cf6fef89a4d4ba5e95d47ca64ccb3a44  # DEPS field 'dragonbox_revision'
     SOURCE ${SOURCE_PATH}
 )
 

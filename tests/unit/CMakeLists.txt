@@ -9,6 +9,7 @@ target_sources(test_unit
     DefaultedFileAccess.h
     DefaultedFileSystemAccess.h
     FsNode.h
+    NodeManagerTestBase.h
     NotImplemented.h
     utils.h
     WsUploadFilenoHarness.h
@@ -43,6 +44,7 @@ target_sources(test_unit
     Logging_test.cpp
     MediaProperties_test.cpp
     MegaApi_test.cpp
+    KeyManagerPendingInShares_test.cpp
     NodeKeyValidation_test.cpp
     NodesMatchedByFsid_test.cpp
     JSON_test.cpp
@@ -54,6 +56,7 @@ target_sources(test_unit
     proxy_test.cpp
     Scoped_timer_test.cpp
     Serialization_test.cpp
+    SetsAndElements_test.cpp
     Share_test.cpp
     Sync_conflict_test.cpp
     Sync_test.cpp
@@ -63,6 +66,7 @@ target_sources(test_unit
     Transfer_test.cpp
     TransferKey_test.cpp
     Transferstats_test.cpp
+    UserAlerts_test.cpp
     User_test.cpp
     user_attributes_test.cpp
     impl/share_test.cpp
@@ -72,6 +76,7 @@ target_sources(test_unit
     pwm_file_parser_test.cpp
     pwm_import_validation.cpp
     LRUCache_test.cpp
+    PublicNodeCache_test.cpp
     MacComparison_test.cpp
     totp_test.cpp
     localpath_test.cpp
@@ -114,6 +119,12 @@ target_sources_conditional(test_unit
 )
 
 target_sources_conditional(test_unit
+    FLAG USE_PDFIUM
+    PRIVATE
+    PdfiumReader_test.cpp
+)
+
+target_sources_conditional(test_unit
     FLAG ENABLE_ISOLATED_GFX
     PRIVATE
     Isolatedprocess_test.cpp
@@ -123,6 +134,7 @@ target_sources_conditional(test_unit
 target_sources_conditional(test_unit
     FLAG UNIX
     PRIVATE
+    CurlHttpIoSpeedLimit_test.cpp
     FdWatchSet_test.cpp
     PosixWaiter_test.cpp
     PosixConsoleWaiter_test.cpp

@@ -80,7 +80,7 @@ using namespace mega;
 }
 
 - (BOOL)hasChangedType:(MEGAUserChangeType)changeType {
-    return self.megaUser ? self.megaUser->hasChanged((int)changeType) : NO;
+    return self.megaUser ? self.megaUser->hasChanged((uint64_t)changeType) : NO;
 }
 
 @end

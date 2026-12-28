@@ -24,15 +24,24 @@
 #include <mega/fuse/platform/testing/printers.h>
 #include <mega/fuse/platform/testing/wrappers.h>
 #include <mega/logging.h>
+#include <mega/testhooks.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <fcntl.h>
 #include <filesystem>
+#include <future>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <unistd.h>
 
 namespace mega
 {
@@ -2406,6 +2415,217 @@ TEST_P(FUSEPlatformTests, write_succeeds)
 
     ASSERT_FALSE(unlink(MountPathW() / "sfx"));
 }
+
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+
+// Makes the specified step of FUSE request processing throw while alive.
+class ScopedFUSERequestThrower
+{
+public:
+    explicit ScopedFUSERequestThrower(std::string step)
+    {
+        auto hook = [step = std::move(step)](const char* current)
+        {
+            if (step == current)
+                throw std::runtime_error("Injected exception");
+        }; // hook
+
+        std::lock_guard<std::mutex> guard(globalMegaTestHooks.mMutex);
+
+        globalMegaTestHooks.onFuseRequest = std::move(hook);
+    }
+
+    ~ScopedFUSERequestThrower()
+    {
+        std::lock_guard<std::mutex> guard(globalMegaTestHooks.mMutex);
+
+        globalMegaTestHooks.onFuseRequest = nullptr;
+    }
+}; // ScopedFUSERequestThrower
+
+// Executes a system call on a detached thread so that the test doesn't hang
+// forever when FUSE never replies to the kernel.
+//
+// Returns the call's error number or nothing if the call didn't finish in time.
+template<typename Function, typename Duration>
+std::optional<int> errorWithin(Function function, Duration timeout)
+{
+    auto promise = std::make_shared<std::promise<int>>();
+    auto future = promise->get_future();
+
+    auto execute = [function = std::move(function), promise]() mutable
+    {
+        promise->set_value(function() < 0 ? errno : 0);
+    }; // execute
+
+    std::thread(std::move(execute)).detach();
+
+    if (future.wait_for(timeout) != std::future_status::ready)
+        return std::nullopt;
+
+    return future.get();
+}
+
+TEST_P(FUSEPlatformTests, fsync_fails_with_eio_when_callback_throws)
+{
+    auto sf0 = open(MountPathW() / "sf0", O_WRONLY);
+    ASSERT_TRUE(sf0);
+
+    ScopedFUSERequestThrower thrower("flush callback");
+
+    auto descriptor = sf0.get();
+
+    auto error = errorWithin(
+        [descriptor]()
+        {
+            return ::fsync(descriptor);
+        },
+        mDefaultTimeout);
+
+    ASSERT_TRUE(error) << "The kernel never received a reply";
+    ASSERT_EQ(*error, EIO);
+}
+
+TEST_P(FUSEPlatformTests, getattr_fails_with_eio_when_handler_throws)
+{
+#ifndef __linux__
+    GTEST_SKIP() << "Needs statx() to bypass the kernel's attribute cache";
+#else
+    ScopedFUSERequestThrower thrower("getattr");
+
+    auto path = (MountPathW() / "sf0").string();
+
+    // Without AT_STATX_FORCE_SYNC the kernel could use cached attributes.
+    auto error = errorWithin(
+        [path]()
+        {
+            struct statx buffer;
+
+            return statx(AT_FDCWD, path.c_str(), AT_STATX_FORCE_SYNC, STATX_BASIC_STATS, &buffer);
+        },
+        mDefaultTimeout);
+
+    ASSERT_TRUE(error) << "The kernel never received a reply";
+    ASSERT_EQ(*error, EIO);
+#endif // __linux__
+}
+
+TEST_P(FUSEPlatformTests, lookup_fails_with_eio_when_handler_throws)
+{
+    ScopedFUSERequestThrower thrower("lookup");
+
+    // The kernel doesn't cache a lookup that fails so this always reaches FUSE.
+    auto path = MountPathW() / "x";
+
+    auto error = errorWithin(
+        [path]()
+        {
+            Stat buffer;
+
+            return stat(path, buffer);
+        },
+        mDefaultTimeout);
+
+    ASSERT_TRUE(error) << "The kernel never received a reply";
+    ASSERT_EQ(*error, EIO);
+}
+
+TEST_P(FUSEPlatformTests, mknod_fails_with_eio_when_handler_throws)
+{
+    ScopedFUSERequestThrower thrower("mknod");
+
+    // We don't implement create() so the kernel creates files with mknod().
+    auto file = MountPathW() / "sfx";
+
+    auto error = errorWithin(
+        [file]()
+        {
+            return open(file, O_CREAT | O_WRONLY, 0600) ? 0 : -1;
+        },
+        mDefaultTimeout);
+
+    ASSERT_TRUE(error) << "The kernel never received a reply";
+    ASSERT_EQ(*error, EIO);
+
+    // mkdir() calls mknod() so both of their guards see the same exception.
+    auto directory = MountPathW() / "sdx";
+
+    error = errorWithin(
+        [directory]()
+        {
+            return mkdir(directory, 0700);
+        },
+        mDefaultTimeout);
+
+    ASSERT_TRUE(error) << "The kernel never received a reply";
+    ASSERT_EQ(*error, EIO);
+}
+
+TEST_P(FUSEPlatformTests, read_fails_with_eio_when_callback_throws)
+{
+    auto sf0 = open(MountPathR() / "sf0", O_RDONLY);
+    ASSERT_TRUE(sf0);
+
+    ScopedFUSERequestThrower thrower("read callback");
+
+    auto descriptor = sf0.get();
+
+    auto error = errorWithin(
+        [descriptor]()
+        {
+            char buffer;
+
+            return ::read(descriptor, &buffer, sizeof(buffer));
+        },
+        mDefaultTimeout);
+
+    ASSERT_TRUE(error) << "The kernel never received a reply";
+    ASSERT_EQ(*error, EIO);
+}
+
+TEST_P(FUSEPlatformTests, read_fails_with_eio_when_handler_throws)
+{
+    auto sf0 = open(MountPathR() / "sf0", O_RDONLY);
+    ASSERT_TRUE(sf0);
+
+    ScopedFUSERequestThrower thrower("read");
+
+    auto descriptor = sf0.get();
+
+    auto error = errorWithin(
+        [descriptor]()
+        {
+            char buffer;
+
+            return ::read(descriptor, &buffer, sizeof(buffer));
+        },
+        mDefaultTimeout);
+
+    ASSERT_TRUE(error) << "The kernel never received a reply";
+    ASSERT_EQ(*error, EIO);
+}
+
+TEST_P(FUSEPlatformTests, write_fails_with_eio_when_callback_throws)
+{
+    auto sf0 = open(MountPathW() / "sf0", O_WRONLY);
+    ASSERT_TRUE(sf0);
+
+    ScopedFUSERequestThrower thrower("write callback");
+
+    auto descriptor = sf0.get();
+
+    auto error = errorWithin(
+        [descriptor]()
+        {
+            return ::write(descriptor, "x", 1);
+        },
+        mDefaultTimeout);
+
+    ASSERT_TRUE(error) << "The kernel never received a reply";
+    ASSERT_EQ(*error, EIO);
+}
+
+#endif // MEGASDK_DEBUG_TEST_HOOKS_ENABLED
 
 } // testing
 } // fuse

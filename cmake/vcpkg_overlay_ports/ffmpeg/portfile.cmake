@@ -1,14 +1,9 @@
 # This overlay port is the upstream vcpkg ffmpeg port 8.1.2#3 (vcpkg baseline
-# 9e593bb18ea69cc5095e012465dcd675a822ed0d) with two changes:
-#
-# 1. REF/SHA512 point at FFmpeg 8.1.3 (release/8.1 maintenance tag, 2026-09-21). vcpkg has no
-#    port for it: upstream vcpkg went from 8.1.2#3 straight to 9.0.x, which is a major ABI break.
-#    8.1.3 carries the HLS demuxer, mbedTLS certificate validation, VVC sh_entry_points and
-#    lcldec/rscc/tiff fixes on top of 8.1.2. The vcpkg patches 0002-0050 apply unchanged.
-# 2. Extra patch 0060 that works around a bug in the MSVC v142 toolset (cl 19.29): the global
-#    optimizer needs exponential time and memory when compiling codec4_gen_tiles() in
-#    libavcodec/sanm.c and fails with fatal error C1002. Drop it once the Windows triplets
-#    move to the v143 toolset.
+# 9e593bb18ea69cc5095e012465dcd675a822ed0d) with one change: REF/SHA512 point at FFmpeg 8.1.3
+# (release/8.1 maintenance tag, 2026-09-21). vcpkg has no port for it: upstream vcpkg went from
+# 8.1.2#3 straight to 9.0.x, which is a major ABI break. 8.1.3 carries the HLS demuxer, mbedTLS
+# certificate validation, VVC sh_entry_points and lcldec/rscc/tiff fixes on top of 8.1.2. The
+# vcpkg patches 0002-0050 apply unchanged.
 
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
@@ -31,7 +26,6 @@ vcpkg_from_github(
         0048-backport-23039.patch
         0049-fix-twolame-pkgconfig.patch
         0050-fix-test-ld-absolute-lib-paths.patch
-        0060-fix-msvc-v142-c1002-sanm-codec4.patch # Workaround for MSVC v142 (cl 19.29) C1002 in sanm.c. Remove with the overlay once CI is on v143.
 )
 
 if(SOURCE_PATH MATCHES " ")

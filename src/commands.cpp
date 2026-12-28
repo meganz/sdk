@@ -1026,6 +1026,14 @@ bool CommandGetFile::procresult(Result r, JSON& json)
     }
 }
 
+CommandSetAttr::~CommandSetAttr()
+{
+    if (mNode)
+    {
+        mNode->mPendingChanges.erase(this);
+    }
+}
+
 CommandSetAttr::CommandSetAttr(MegaClient*,
                                std::shared_ptr<Node> n,
                                attr_map&& attrMapUpdates,
@@ -1077,25 +1085,19 @@ const char* CommandSetAttr::getJSON(MegaClient* clientOfRequest)
         }
         else
         {
-            h.setUndef();  // dummy command to generate an error, with no effect
-            mNode.reset();
-            generationError = API_EKEY;
+            failGeneration(API_EKEY);
         }
 
         if (at.size() > MAX_NODE_ATTRIBUTE_SIZE)
         {
             clientOfRequest->sendevent(99484, "Node attribute exceed maximun size");
             LOG_err << "Node attribute exceed maximun size";
-            h.setUndef();  // dummy command to generate an error, with no effect
-            mNode.reset();
-            generationError =  API_EARGS;
+            failGeneration(API_EARGS);
         }
     }
     else
     {
-        h.setUndef();  // dummy command to generate an error, with no effect
-        mNode.reset();
-        generationError = API_ENOENT;
+        failGeneration(API_ENOENT);
     }
 
     arg("n", (byte*)&h, MegaClient::NODEHANDLE);
@@ -1107,6 +1109,18 @@ const char* CommandSetAttr::getJSON(MegaClient* clientOfRequest)
     }
 
     return jsonWriter.getstring().c_str();
+}
+
+void CommandSetAttr::failGeneration(error e)
+{
+    if (mNode)
+    {
+        mNode->mPendingChanges.erase(this);
+        mNode.reset();
+    }
+
+    h.setUndef(); // dummy command to generate an error, with no effect
+    generationError = e;
 }
 
 bool CommandSetAttr::procresult(Result r, JSON&)
@@ -6882,13 +6896,51 @@ bool CommandSetPH::procresult(Result r, JSON& json)
 
             case EOO:
             {
-                if (!authKey.empty() && !ISUNDEF(ph))
+                if (authKey.empty() || ISUNDEF(ph))
                 {
-                    completion(API_OK, h, ph);
+                    exit = true;
+                    break;
+                }
+
+                std::shared_ptr<Node> n = client->nodebyhandle(h);
+                if (!n)
+                {
+                    completion(API_ENOENT, h, ph);
                     return true;
                 }
-                exit = true;
-                break;
+
+                // Normally the ph action packet with the same seqtag has already stored the
+                // write key on the node. When this command changes nothing in the link, the API
+                // sends no action packet for it and the key may arrive only in this reply, so
+                // store it here.
+                const bool linkMatches = n->plink && n->plink->ph == ph;
+                if (linkMatches)
+                {
+                    const std::string oldAuthKey = n->plink->mAuthKey;
+                    n->setpubliclink(ph,
+                                     n->plink->cts,
+                                     n->plink->ets,
+                                     n->plink->takendown,
+                                     authKey);
+                    if (n->plink->mAuthKey != oldAuthKey)
+                    {
+                        n->changed.publiclink = true;
+                        client->mNodeManager.notifyNode(n);
+                    }
+                }
+
+                // A writable export must report the write key of this link. Fail rather than
+                // finish with API_OK and no key: the API replied with an error code and this
+                // session had no key before, or the node no longer has this link.
+                if (!linkMatches || n->plink->mAuthKey.empty())
+                {
+                    LOG_err << "Writable export of " << toNodeHandle(h)
+                            << " has no write key for link " << toNodeHandle(ph);
+                    completion(API_EKEY, h, ph);
+                    return true;
+                }
+                completion(API_OK, h, ph);
+                return true;
             }
             default:
                 if (!json.storeobject())
@@ -6961,14 +7013,17 @@ bool CommandGetPH::procresult(Result r, JSON& json)
         switch (json.getnameid())
         {
             case makeNameid("s"):
+                // Size of the file in bytes.
                 s = json.getint();
                 break;
 
             case makeNameid("at"):
+                // Encrypted node attributes, AES-encrypted with the file key
                 json.storeobject(&a);
                 break;
 
             case makeNameid("fa"):
+                // File attributes: references to the thumbnail and preview stored on the server
                 json.storeobject(&fa);
                 break;
 
@@ -13544,7 +13599,8 @@ CommandDiscountCodeGetInfo::CommandDiscountCodeGetInfo(MegaClient* client,
 {
     assert(completion);
     cmd("dci");
-    arg("dc", discountCode.c_str());
+    // caller-supplied text, so escape it to keep it from breaking the batch
+    jsonWriter.arg_stringWithEscapes("dc", discountCode);
     // [TODO]: For now this will be always true, but in case we want to send false, we may need to
     // start parsing some fields that will only be received in case extra is false.
     arg("extra", 1); // request extended info

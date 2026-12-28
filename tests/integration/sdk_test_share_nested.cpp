@@ -303,6 +303,65 @@ TEST_F(SdkTestShareNested, BasicNestedShares)
     ASSERT_NO_FATAL_FAILURE(
         matchTree(sharerFolderBNode->getHandle(), shareeAliceIndex, shareeBobIndex));
 
+    // The share keys received from the sharer must have been promoted: nothing left pending,
+    // key in ^!keys and set in the node. For Alice this includes the key of folderB, which the
+    // sharer propagates to her when sharing it with Bob, although it is not an inshare of Alice.
+    const MegaHandle sharerHandle = megaApi[sharerIndex]->getMyUserHandleBinary();
+    auto checkPromotedKey = [this, sharerHandle](unsigned apiIndex,
+                                                 MegaHandle h,
+                                                 const char* what,
+                                                 bool expectKeyInNode = true)
+    {
+        bool pending = true;
+        bool keyInKeyManager = false;
+        bool keyInNode = false;
+        auto readState = [&]()
+        {
+            return runOnSdkThread(*megaApi[apiIndex],
+                                  [&](MegaClient& client)
+                                  {
+                                      pending =
+                                          client.mKeyManager.isUnverifiedInShare(h, sharerHandle);
+                                      keyInKeyManager = client.mKeyManager.getShareKey(h).size() ==
+                                                        static_cast<size_t>(SymmCipher::KEYLENGTH);
+                                      auto n = client.nodebyhandle(h);
+                                      keyInNode = n && n->sharekey;
+                                  });
+        };
+        // The keys are received and promoted asynchronously (nothing else in the test waits for
+        // the key of a node that is not an inshare of the account)
+        WaitFor(
+            [&]()
+            {
+                return readState() && !pending && keyInKeyManager &&
+                       (keyInNode || !expectKeyInNode);
+            },
+            60000);
+        EXPECT_FALSE(pending) << what << " still pending in account " << apiIndex;
+        EXPECT_TRUE(keyInKeyManager) << what << " key not in ^!keys of account " << apiIndex;
+        if (expectKeyInNode)
+        {
+            EXPECT_TRUE(keyInNode) << what << " sharekey not set in account " << apiIndex;
+        }
+    };
+    auto checkPromotedKeys = [&](bool afterRelogin)
+    {
+        ASSERT_NO_FATAL_FAILURE(
+            checkPromotedKey(shareeAliceIndex, sharerFolderANode->getHandle(), "folderA"));
+        // After a re-login, the sharekey of folderB is set in Alice's node only if the node came
+        // with the fetchnodes response. If the response is behind the account state and the node
+        // arrives by action packets instead, it is not (the key remains available in ^!keys).
+        // This will be addressed in SDK-6845.
+        ASSERT_NO_FATAL_FAILURE(checkPromotedKey(shareeAliceIndex,
+                                                 sharerFolderBNode->getHandle(),
+                                                 "folderB (nested)",
+                                                 !afterRelogin));
+        ASSERT_NO_FATAL_FAILURE(
+            checkPromotedKey(shareeBobIndex, sharerFolderBNode->getHandle(), "folderB"));
+    };
+    LOG_info << logPre << "Check that the share keys have been promoted in the sharees.";
+    ASSERT_NO_FATAL_FAILURE(checkPromotedKeys(false));
+
     LOG_info << logPre << "Logout and login to ensure that all is correct after fetching nodes.";
     ASSERT_NO_FATAL_FAILURE(reloginAllAccounts());
 
@@ -314,6 +373,7 @@ TEST_F(SdkTestShareNested, BasicNestedShares)
     ASSERT_NO_FATAL_FAILURE(matchTree(sharerFolderBNode->getHandle(), sharerIndex, shareeBobIndex));
     ASSERT_NO_FATAL_FAILURE(
         matchTree(sharerFolderBNode->getHandle(), shareeAliceIndex, shareeBobIndex));
+    ASSERT_NO_FATAL_FAILURE(checkPromotedKeys(true));
 }
 
 /**

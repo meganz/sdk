@@ -1,0 +1,49 @@
+Readline-Release: 8.3
+Patch-ID: readline83-004
+
+Bug-Reported-by:	Lennart Ackermans <lennart@ackermans.ch>
+Bug-Reference-ID:	<d6f36c30-633a-4e5e-8212-806db6441bf1@ackermans.ch>
+Bug-Reference-URL:	https://lists.gnu.org/archive/html/bug-bash/2026-05/msg00066.html
+
+Bug-Description:
+
+If readline is invoked with the cursor somewhere other than column 0, and
+the prompt contains multibyte characters, the display algorithm needs to
+use a buffer offset, instead of the physical prompt length, to determine
+whether or not to reprint the prompt from column 0 because the cursor is
+before the last invisible character in the prompt string.
+
+diff --git a/display.c b/display.c
+index edb525d..57a4790 100644
+--- a/display.c
++++ b/display.c
+@@ -1497,7 +1497,6 @@ rl_redisplay (void)
+ 	     the characters from the current cursor position.  But we
+ 	     only need to reprint it if the cursor is before the last
+ 	     invisible character in the prompt string. */
+-	  /* XXX - why not use local_prompt_len? */
+ 	  nleft = prompt_visible_length + wrap_offset;
+ 	  if (cursor_linenum == prompt_last_screen_line)
+ 	    {
+@@ -1509,11 +1508,7 @@ rl_redisplay (void)
+ 	         on the current screen line begins in the buffer. It is a
+ 	         buffer position, an index into curline
+ 	         (local_prompt + pmt_offset) */
+-	      cursor_bufpos = pmt_offset;
+-	      if (mb_cur_max == 1 || rl_byte_oriented)
+-		cursor_bufpos += _rl_last_c_pos;
+-	      else
+-		cursor_bufpos += _rl_last_c_pos + curline_invchars;
++	      cursor_bufpos = pmt_offset + local_prompt_len;
+ 
+ 	      if (local_prompt && local_prompt_invis_chars[cursor_linenum] &&
+ 		    _rl_last_c_pos > 0 &&
+diff --git a/patchlevel b/patchlevel
+index ce3e355..626a945 100644
+--- a/patchlevel
++++ b/patchlevel
+@@ -1,3 +1,3 @@
+ # Do not edit -- exists only for use by patch
+ 
+-3
++4

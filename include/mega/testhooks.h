@@ -1077,6 +1077,9 @@ namespace mega {
         // introduced.
         std::function<void(std::unique_ptr<HttpReq>&)> interceptSCRequest;
         std::function<void(std::unique_ptr<HttpReq>&)> interceptSCChunk;
+        // Per-client, read on the client thread before a successful sc50 (user alerts) response
+        // is parsed. It can change the response body.
+        std::function<void(std::string&)> interceptSCUserAlertsResponse;
         // Called when an HTTP 1xx (e.g. the 103 heartbeat) is received, with the status code and
         // the receiving request's id. Used to observe server heartbeats from tests (the id lets a
         // test tell heartbeats on one request from another).
@@ -1399,6 +1402,10 @@ namespace mega {
         // the invariant that keeps the context alive while its close callbacks are pending.
         std::function<void(bool wasOwnedByServer)> onTcpServerConnectionClosed;
 
+        // Called when FUSE starts a step of request processing, with the name of the step
+        // (for example "getattr" or "read callback"). Allows tests to throw from that step.
+        std::function<void(const char* step)> onFuseRequest;
+
     private:
         // Helper used by the move ctor/op=; callers MUST already hold the relevant mutex(es).
         // Must mention EVERY field above — missing one leaks on reset.
@@ -1414,6 +1421,7 @@ namespace mega {
             onDownloadFailed = std::move(other.onDownloadFailed);
             interceptSCRequest = std::move(other.interceptSCRequest);
             interceptSCChunk = std::move(other.interceptSCChunk);
+            interceptSCUserAlertsResponse = std::move(other.interceptSCUserAlertsResponse);
             onLimitMaxReqSize = std::move(other.onLimitMaxReqSize);
             onHookNumberOfConnections = std::move(other.onHookNumberOfConnections);
             onHookDownloadRequestSingleUrl = std::move(other.onHookDownloadRequestSingleUrl);
@@ -1498,6 +1506,7 @@ namespace mega {
             onPartialDownload = std::move(other.onPartialDownload);
             onTcpServerSimulateAcceptFailure = std::move(other.onTcpServerSimulateAcceptFailure);
             onTcpServerConnectionClosed = std::move(other.onTcpServerConnectionClosed);
+            onFuseRequest = std::move(other.onFuseRequest);
         }
     };
 
@@ -2493,6 +2502,19 @@ namespace mega {
                 _fn((CLIENT), (NAME)); \
         } \
         while (0)
+
+#define DEBUG_TEST_HOOK_FUSE_REQUEST(TYPE) \
+        do \
+        { \
+            std::function<void(const char*)> _fn; \
+            { \
+                std::lock_guard<std::mutex> _g(globalMegaTestHooks.mMutex); \
+                _fn = globalMegaTestHooks.onFuseRequest; \
+            } \
+            if (_fn) \
+                _fn((TYPE)); \
+        } \
+        while (0)
 #else
     #define DEBUG_TEST_HOOK_HTTPREQ_POST(x)
     #define DEBUG_TEST_HOOK_RAIDBUFFERMANAGER_SETISRAID(x)
@@ -2576,6 +2598,7 @@ namespace mega {
 #define DEBUG_TEST_HOOK_TCP_SERVER_SIMULATE_ACCEPT_FAILURE(OUT_FAIL)
 #define DEBUG_TEST_HOOK_TCP_SERVER_CONNECTION_CLOSED(WASOWNED)
 #define DEBUG_TEST_HOOK_ACTION_PACKET_PROCESSED(CLIENT, NAME)
+#define DEBUG_TEST_HOOK_FUSE_REQUEST(TYPE)
 #endif
 
 } // namespace

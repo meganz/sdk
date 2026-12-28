@@ -87,8 +87,17 @@ public:
     }; // Validate
 }; // TraitsWithMetadata
 
+// A value that can be ordered (so it can live in a tree) but not compared for equality.
+//
+// operator< is required: MSVC 14.4x evaluates std::less<T>::operator()'s body when answering
+// std::is_invocable, so a type without operator< fails KeyTraits' comparator static_assert.
 struct Uncomparable
-{}; // Uncomparable
+{
+    bool operator<(const Uncomparable&) const
+    {
+        return false;
+    }
+}; // Uncomparable
 
 struct UncomparableNode
 {

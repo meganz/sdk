@@ -51,3 +51,92 @@ std::optional<ScopedDestructor> scopedHttpServer(MegaApi* api)
             api->httpServerStop();
         });
 }
+
+std::optional<ScopedDestructor> scopedFtpServer(MegaApi* api)
+{
+    if (!api)
+        return std::nullopt;
+
+    if (!api->ftpServerStart(true, 0))
+        return std::nullopt;
+
+    if (!api->ftpServerIsRunning())
+        return std::nullopt;
+
+    return makeScopedDestructor(
+        [api]()
+        {
+            api->ftpServerStop();
+        });
+}
+
+namespace
+{
+
+struct LocalLinkParts
+{
+    std::string base;
+    std::string token;
+    std::string rest;
+};
+
+std::optional<LocalLinkParts> splitLocalLink(const std::string& link)
+{
+    const size_t schemeEndPos = link.find("://");
+    if (schemeEndPos == std::string::npos)
+    {
+        return std::nullopt;
+    }
+
+    const size_t pathStartPos = link.find('/', schemeEndPos + 3);
+    if (pathStartPos == std::string::npos)
+    {
+        return std::nullopt;
+    }
+
+    const std::string path = link.substr(pathStartPos + 1);
+    const size_t tokenEndPos = path.find('/');
+    if (tokenEndPos == std::string::npos)
+    {
+        return std::nullopt;
+    }
+
+    return LocalLinkParts{link.substr(0, pathStartPos + 1),
+                          path.substr(0, tokenEndPos),
+                          path.substr(tokenEndPos + 1)};
+}
+
+} // namespace
+
+std::string linkWithoutToken(const std::string& link)
+{
+    const auto parts = splitLocalLink(link);
+    if (!parts)
+    {
+        return link;
+    }
+
+    return parts->base + parts->rest;
+}
+
+std::string linkWithToken(const std::string& link, const std::string& token)
+{
+    const auto parts = splitLocalLink(link);
+    if (!parts)
+    {
+        return link;
+    }
+
+    return parts->base + token + "/" + parts->rest;
+}
+
+std::string linkToken(const std::string& link)
+{
+    const auto parts = splitLocalLink(link);
+    if (!parts)
+    {
+        return {};
+    }
+
+    return parts->token;
+}

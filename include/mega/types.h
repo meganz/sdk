@@ -1935,6 +1935,15 @@ public:
         return mList.size();
     }
 
+    /**
+     * @brief Removes every element from the cache.
+     */
+    void clear()
+    {
+        mMap.clear();
+        mList.clear();
+    }
+
 private:
     // The front of the list is the most recently used element.
     // The back of the list is the least recently used element.

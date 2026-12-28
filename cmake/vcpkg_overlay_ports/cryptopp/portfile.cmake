@@ -7,6 +7,8 @@ vcpkg_from_github(
   REF "CRYPTOPP_${CRYPTOPP_VERSION}"
   SHA512 3ec33b107ab627a514e1ebbc4b6522ee8552525f36730d9b5feb85e61ba7fc24fd36eb6050e328c6789ff60d47796beaa8eebf7dead787a34395294fae9bb733
   HEAD_REF master
+  PATCHES
+      msvc-arm-no-masm.patch
 )
 
 vcpkg_from_github(
@@ -19,6 +21,7 @@ vcpkg_from_github(
       patch.patch
       cryptopp.patch
       apple-silicon-hw-crypto.patch
+      msvc-arm-no-acle-header.patch
 )
 
 file(COPY "${CMAKE_SOURCE_PATH}/cryptopp" DESTINATION "${SOURCE_PATH}")
@@ -43,8 +46,9 @@ if("pem-pack" IN_LIST FEATURES)
     file(INSTALL ${PEM_PACK_FILES} DESTINATION "${CURRENT_PACKAGES_DIR}/include/${PORT}")
 endif()
 
-# disable assembly on ARM Windows to fix broken build
-if (VCPKG_TARGET_IS_WINDOWS AND VCPKG_TARGET_ARCHITECTURE MATCHES "^arm")
+# disable assembly on 32-bit ARM Windows to fix broken build; arm64 builds its ARMv8 code since
+# msvc-arm-no-masm.patch
+if (VCPKG_TARGET_IS_WINDOWS AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm")
     set(CRYPTOPP_DISABLE_ASM "ON")
 elseif(NOT DEFINED CRYPTOPP_DISABLE_ASM) # Allow disabling using a triplet file
     set(CRYPTOPP_DISABLE_ASM "OFF")

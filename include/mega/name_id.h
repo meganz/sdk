@@ -40,6 +40,8 @@ static constexpr nameid psts_v2 = makeNameid("psts_v2");
 static constexpr nameid pses = makeNameid("pses");
 static constexpr nameid ph = makeNameid("ph");
 static constexpr nameid ass = makeNameid("ass");
+static constexpr nameid ls = makeNameid("ls");
+static constexpr nameid puu = makeNameid("puu");
 #ifdef ENABLE_CHAT
 static constexpr nameid mcsmp = makeNameid("mcsmp");
 static constexpr nameid mcsmr = makeNameid("mcsmr");

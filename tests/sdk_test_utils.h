@@ -1,6 +1,7 @@
 #ifndef INCLUDE_TESTS_SDK_TEST_UTILS_H_
 #define INCLUDE_TESTS_SDK_TEST_UTILS_H_
 
+#include "mega/logging.h"
 #include "megaapi.h"
 #include "stdfs.h"
 
@@ -570,5 +571,103 @@ private:
     mutable std::mutex mMutex;
     std::vector<std::shared_ptr<T>> mTrackers;
 };
+
+namespace sdk_test
+{
+
+// Records every SDK log message at the most verbose level, forwarding each to another logger.
+// Keep instances alive for the whole run: a thread may still be inside log() just after stop().
+class LogCapture: public ::mega::Logger
+{
+public:
+    explicit LogCapture(::mega::Logger& forwardTo):
+        mForwardTo{forwardTo}
+    {}
+
+    void start()
+    {
+        {
+            std::lock_guard g{mMutex};
+            mMessages.clear();
+        }
+        mPreviousLevel = ::mega::SimpleLogger::getLogLevel();
+        ::mega::SimpleLogger::setLogLevel(::mega::logMax);
+        ::mega::SimpleLogger::setOutputClass(this);
+    }
+
+    void stop()
+    {
+        ::mega::SimpleLogger::setOutputClass(&mForwardTo);
+        ::mega::SimpleLogger::setLogLevel(mPreviousLevel);
+    }
+
+    void log(const char* time,
+             int loglevel,
+             const char* source,
+             const char* message
+#ifdef ENABLE_LOG_PERFORMANCE
+             ,
+             const char** directMessages,
+             size_t* directMessagesSizes,
+             unsigned numberMessages
+#endif
+             ) override
+    {
+        std::string entry = message ? message : "";
+#ifdef ENABLE_LOG_PERFORMANCE
+        for (unsigned i = 0; i < numberMessages; ++i)
+        {
+            entry.append(directMessages[i], directMessagesSizes[i]);
+        }
+#endif
+        {
+            std::lock_guard g{mMutex};
+            mMessages.push_back(std::move(entry));
+        }
+
+        mForwardTo.log(time,
+                       loglevel,
+                       source,
+                       message
+#ifdef ENABLE_LOG_PERFORMANCE
+                       ,
+                       directMessages,
+                       directMessagesSizes,
+                       numberMessages
+#endif
+        );
+    }
+
+    // Messages containing needle, restricted to those also containing scope if given
+    std::vector<std::string> messagesContaining(const std::string& needle,
+                                                const std::string& scope = {}) const
+    {
+        std::lock_guard g{mMutex};
+        std::vector<std::string> found;
+        for (const auto& m: mMessages)
+        {
+            if (m.find(needle) != std::string::npos &&
+                (scope.empty() || m.find(scope) != std::string::npos))
+            {
+                found.push_back(m);
+            }
+        }
+        return found;
+    }
+
+    size_t size() const
+    {
+        std::lock_guard g{mMutex};
+        return mMessages.size();
+    }
+
+private:
+    ::mega::Logger& mForwardTo;
+    mutable std::mutex mMutex;
+    std::vector<std::string> mMessages;
+    ::mega::LogLevel mPreviousLevel{::mega::logInfo};
+};
+
+} // namespace sdk_test
 
 #endif // INCLUDE_TESTS_SDK_TEST_UTILS_H_

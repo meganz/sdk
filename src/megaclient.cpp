@@ -467,6 +467,13 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
                      << toNodeHandle(s->h);
             auth = false;
         }
+        else if (s->outgoing == 0 && checkaccess(n.get(), OWNERPRELOGIN))
+        {
+            // Inbound share keys are only valid for nodes shared with us.
+            LOG_warn << "Attempt to set an inbound sharekey on an own node foiled: "
+                     << toNodeHandle(s->h);
+            auth = false;
+        }
 
         // if the sharekey can decrypt encrypted node's attributes (if still encrypted)...
         if (auth && n->testShareKey(s->key))
@@ -695,6 +702,15 @@ void MegaClient::mergenewshare(NewShare *s, bool notify, bool skipWriteInDb)
                         {
                             n->inshare.reset(new Share(finduser(s->peer, 1), s->access, s->ts, NULL));
                             n->inshare->user->sharing.insert(n->nodehandle);
+
+                            // The key for this inshare may have been received before the share
+                            // itself. Retry its promotion once this batch of action packets is
+                            // processed.
+                            if (statecurrent &&
+                                mKeyManager.isUnverifiedInShare(n->nodehandle, s->peer))
+                            {
+                                mKeyManager.requestPendingInSharesPromotion();
+                            }
                         }
 
                         if (notify)
@@ -3333,6 +3349,12 @@ void MegaClient::exec()
                 switch (static_cast<reqstatus_t>(pendingscUserAlerts->status))
                 {
                     case REQ_SUCCESS:
+#ifdef MEGASDK_DEBUG_TEST_HOOKS_ENABLED
+                        if (megaTestHooks.interceptSCUserAlertsResponse)
+                        {
+                            megaTestHooks.interceptSCUserAlertsResponse(pendingscUserAlerts->in);
+                        }
+#endif
                         if (*pendingscUserAlerts->in.c_str() == '{')
                         {
                             JSON json;
@@ -5364,6 +5386,11 @@ void MegaClient::locallogout(bool removecaches, [[maybe_unused]] bool keepSyncsC
 #ifdef USE_MEDIAINFO
     mediaFileInfo = MediaFileInfo();
 #endif
+    // drop pending Set/SetElement notifications before destroying the objects
+    // they point to, otherwise notifypurgesets() / notifypurgesetelements() /
+    // updatescsets() / updatescsetelements() would dereference dangling pointers
+    setnotify.clear();
+    setelementnotify.clear();
     mSets.clear();
     mSetElements.clear();
     stopSetPreview();
@@ -5760,6 +5787,19 @@ void MegaClient::sc_procEoo(std::unique_lock<recursive_mutex>& nodeTreeIsChangin
     mergenewshares(1);
     applykeys();
 
+    // An inshare whose key was pending may have been merged in this batch.
+    // We can promote it now.
+    if (mKeyManager.takePendingInSharesPromotionRequest() && mKeyManager.promotePendingInShares())
+    {
+        LOG_debug << "Promoting pending inshares after processing action packets";
+        mKeyManager.commit(
+            [this]()
+            {
+                // Changes to apply in the commit
+                mKeyManager.promotePendingInShares();
+            }); // No completion callback in this case
+    }
+
     // with actionpacket spoonfeeding, just finishing a batch does not mean we
     // are up to date yet - keep going while "ir":1
     if (!statecurrent && !insca_notlast)
@@ -5991,7 +6031,10 @@ std::shared_ptr<Node> MegaClient::sc_procActionPacketWithoutCommonTags(JSON& jso
                 // node addition
                 {
                     if (!loggedIntoFolder())
+                    {
                         useralerts.beginNotingSharedNodes();
+                        useralerts.beginNotingOwnNodes();
+                    }
                     handle originatingUser = sc_newnodes(json);
                     mergenewshares(1);
 
@@ -6001,7 +6044,10 @@ std::shared_ptr<Node> MegaClient::sc_procActionPacketWithoutCommonTags(JSON& jso
                     }
 
                     if (!loggedIntoFolder())
+                    {
                         useralerts.convertNotedSharedNodes(true, originatingUser);
+                        useralerts.convertNotedOwnNodes();
+                    }
                 }
             }
             break;
@@ -7276,6 +7322,10 @@ handle MegaClient::sc_newnodes(JSON& json)
 
             case makeNameid("ou"):
                 originatingUser = json.gethandle(USERHANDLE);
+                break;
+
+            case makeNameid("puf"):
+                useralerts.notePublicUploadFolder(json.gethandle(NODEHANDLE));
                 break;
 
             case EOO:
@@ -11081,6 +11131,19 @@ int MegaClient::readnode(JSON* j,
                     warn("File node without file size");
                 }
             }
+            else if (nodeKey)
+            {
+                string decodedKey;
+                JSON::copystring(&decodedKey, nodeKey);
+                if (!decodedKey.empty())
+                {
+                    // Root/special nodes (ROOT, VAULT, RUBBISH) carry no node key. A key
+                    // here is unexpected server data: rejecting it keeps an oversized,
+                    // never-decrypted key from reaching the fixed-size buffers in
+                    // ShareNodeKeys::add().
+                    warn("Special node carrying a node key");
+                }
+            }
         }
 
         if (fa && t != FILENODE)
@@ -11230,6 +11293,10 @@ int MegaClient::readnode(JSON* j,
                 if (u != me && !ISUNDEF(u) && !fetchingnodes && !loggedIntoFolder())
                 {
                     useralerts.noteSharedNode(u, t, ts, n.get(), name_id::put);
+                }
+                else if (u == me && !fetchingnodes && !loggedIntoFolder())
+                {
+                    useralerts.noteOwnNode(t, ts, n.get());
                 }
 
                 if (nn && nni >= 0 && nni < int(nn->size()))
@@ -14823,10 +14890,28 @@ error MegaClient::exportnode(
         return API_EARGS;
     }
 
-    if (n->plink && !del && !n->plink->takendown
-            && (ets == n->plink->ets) && !n->plink->isExpired()
-            && ( (writable && n->plink->mAuthKey.size()) || (!writable && !n->plink->mAuthKey.size()) )
-                 )
+    // Reuse the cached link only if it already has the requested access. For a folder that is the
+    // access of its EXP share: FULL for writable, RDONLY for read-only. The write key alone is not
+    // enough: a session drops an error code received from the API as the key, so a writable link
+    // may have no key here.
+    const auto linkAccessMatches = [&n, writable]()
+    {
+        if (n->type == FILENODE)
+        {
+            return true; // a file has no EXP share; the key check decides
+        }
+        if (!n->outshares)
+        {
+            return false;
+        }
+        auto it = n->outshares->find(0); // key 0 is for the EXP share
+        return it != n->outshares->end() && it->second->access == (writable ? FULL : RDONLY);
+    };
+
+    if (n->plink && !del && !n->plink->takendown && (ets == n->plink->ets) &&
+        !n->plink->isExpired() &&
+        ((writable && n->plink->mAuthKey.size()) || (!writable && !n->plink->mAuthKey.size())) &&
+        linkAccessMatches())
     {
         if (ststatus == STORAGE_PAYWALL)
         {
@@ -15998,13 +16083,14 @@ void MegaClient::resumeTransferFromDB()
             {
                 requiredStatxfer = false;
                 t = it->second;
-                assert(t->localfilename == file->getLocalname());
+                assert(t->localfilename.empty() || t->localfilename == file->getLocalname());
                 it = multi_cachedtransfers[type].erase(it);
                 t->tag = tag;
                 file->tag = tag;
 
                 file->file_it = t->files.insert(t->files.end(), file);
                 file->transfer = t;
+                app->file_added(file);
                 auto parent = mNodeManager.getNodeByHandle(data.parentHandle);
                 if (!parent)
                 {
@@ -17232,7 +17318,29 @@ error MegaClient::trackKey(attr_t keyType, handle uh, const std::string &pubKey)
                 }
                 return API_EKEY;
             }
-            //else --> verify signature, despite fingerprint does not match (it will be checked again later)
+
+            LOG_err << "Failed to track public key in " << User::attr2string(authringType)
+                    << " for user " << userID << ": fingerprint mismatch";
+            app->key_modified(uh, keyType);
+            sendevent(99451, "Key modification detected");
+
+            // A changed signed key is never re-trusted, so the signature check is skipped now.
+            bool downgraded = false;
+            if (authring->getAuthMethod(uh) == AUTH_METHOD_SIGNATURE)
+            {
+                LOG_warn << "Clearing verified status in " << User::attr2string(authringType)
+                         << " for user " << userID << " after a key changed";
+                authring->update(uh, AUTH_METHOD_UNKNOWN);
+                // apply the downgrade right away, don't wait for it to be persisted
+                updateActiveAuthring(authringType, uh, AUTH_METHOD_UNKNOWN);
+                downgraded = true;
+            }
+
+            if (downgraded || temporalAuthring)
+            {
+                updateAuthring(authring, authringType, temporalAuthring, uh);
+            }
+            return API_EKEY;
         }
         else
         {
@@ -21703,6 +21811,13 @@ bool MegaClient::procaesp(JSON& j)
 
         if (ok)
         {
+            // Sets/SetElements notified before this point (e.g. by `asp`/`ass` action
+            // packets queued while notifypurge() was blocked during fetchnodes) point
+            // into the maps replaced below and would be left dangling, drop them, the
+            // app will reload all Sets after fetchnodes anyway
+            setnotify.clear();
+            setelementnotify.clear();
+
             // save new data
             mSets.swap(newSets);
             mSetElements.swap(newElements);
@@ -21815,10 +21930,13 @@ size_t MegaClient::decryptAllSets(map<handle, Set>& newSets, map<handle, element
                 e = decryptElementData(itE->second, itS->second.key());
                 if (e != API_OK)
                 {
-                    LOG_err << "Failed to decrypt element attributes. "
-                            << "Element id = " << toHandle(itE->first) << ", Element key << " << Base64::btoa(itE->second.key())
-                            << ", Set id = " << toHandle(itS->first) << ", Set key = " << Base64::btoa(itS->second.key()) << ", e = " << e;
-                    assert(false && "failed to decrypt Element attributes"); // failed to decrypt Element attributes
+                    // Not asserting here: in public Set preview the Element data comes from
+                    // another user, so a failure to decrypt it is a valid (untrusted input) path
+                    LOG_err << "Failed to decrypt element data. "
+                            << "Element id = " << toHandle(itE->first)
+                            << ", Element key length = " << itE->second.key().size()
+                            << ", Set id = " << toHandle(itS->first)
+                            << ", Set key length = " << itS->second.key().size() << ", e = " << e;
 
                     itE = itEls->second.erase(itE);
                     continue;
@@ -21843,8 +21961,10 @@ size_t MegaClient::decryptAllSets(map<handle, Set>& newSets, map<handle, element
                     if (!itE->second.nodeMetadata())
                     {
                         LOG_err << "Invalid node for element. "
-                                << "Element id = " << toHandle(itE->first) << ", Element key << " << Base64::btoa(itE->second.key())
-                                << ", Set id = " << toHandle(itS->first) << ", Set key = " << Base64::btoa(itS->second.key());
+                                << "Element id = " << toHandle(itE->first)
+                                << ", Element key length = " << itE->second.key().size()
+                                << ", Set id = " << toHandle(itS->first)
+                                << ", Set key length = " << itS->second.key().size();
                         itE = itEls->second.erase(itE);
                         continue;
                     }
@@ -21893,7 +22013,16 @@ error MegaClient::decryptSetData(Set& s)
         }
 
         // decrypt Set key using the master key
+        const size_t encryptedKeyLength = s.key().size();
         s.setKey(decryptKey(s.key(), key));
+        if (s.key().size() != SETNODEKEYLENGTH)
+        {
+            // decryptKey() returns an empty string for a non block-aligned input
+            LOG_err << "Sets: Set key rejected [encrypted length = " << encryptedKeyLength
+                    << ", decrypted length = " << s.key().size()
+                    << ", Set id = " << toHandle(s.id()) << "]";
+            return API_EKEY;
+        }
     }
 
     // decrypt attrs
@@ -21918,8 +22047,29 @@ error MegaClient::decryptElementData(SetElement& el, const string& setKey)
         return API_EINTERNAL;
     }
 
-    tmpnodecipher.setkey(&setKey);
+    if (!tmpnodecipher.setkey(&setKey))
+    {
+        LOG_err << "Sets: Set key has invalid length " << setKey.size()
+                << " when decrypting Element key [el.id = " << toHandle(el.id())
+                << ", set = " << toHandle(el.set()) << "]";
+        return API_EKEY;
+    }
+
+    const size_t encryptedKeyLength = el.key().size();
     el.setKey(decryptKey(el.key(), tmpnodecipher));
+
+    // The decrypted Element key is the key of the referenced file node, and it will be used
+    // to set up a SymmCipher (which only accepts 16 or 32 bytes). Reject anything else here,
+    // so that an invalid key (e.g. supplied by the owner of a shared Set) never reaches
+    // the crypto primitives.
+    if (el.key().size() != FILENODEKEYLENGTH && el.key().size() != FOLDERNODEKEYLENGTH)
+    {
+        // decryptKey() returns an empty string for a non block-aligned input
+        LOG_err << "Sets: Element key rejected [encrypted length = " << encryptedKeyLength
+                << ", decrypted length = " << el.key().size() << ", el.id = " << toHandle(el.id())
+                << ", set = " << toHandle(el.set()) << "]";
+        return API_EKEY;
+    }
 
     // decrypt attrs
     if (el.hasEncrAttrs())
@@ -21937,6 +22087,13 @@ error MegaClient::decryptElementData(SetElement& el, const string& setKey)
 
 string MegaClient::decryptKey(const string& encryptedKey, SymmCipher& cipher) const
 {
+    // AES-CBC without padding requires whole blocks. Not logging here: callers
+    // know the context (Set / Element id) and report the rejection themselves.
+    if (encryptedKey.empty() || (encryptedKey.size() % SymmCipher::BLOCKSIZE) != 0)
+    {
+        return string();
+    }
+
     unique_ptr<byte[]> decrKey(new byte[encryptedKey.size()]{0});
     std::copy_n(encryptedKey.begin(), encryptedKey.size(), decrKey.get());
     if (!cipher.cbc_decrypt(decrKey.get(), encryptedKey.size()))
@@ -22263,6 +22420,13 @@ bool MegaClient::decryptNodeMetadata(SetElement::NodeMetadata& nodeMeta,
                                      const string& encryptionKey)
 {
     SymmCipher* cipher = getRecycledTemporaryNodeCipher(&encryptionKey);
+    if (!cipher) // key length not accepted by SymmCipher (only 16 or 32 bytes are valid)
+    {
+        LOG_err << "Sets: invalid key length " << encryptionKey.size()
+                << " when decrypting node attributes. Node Handle = " << toNodeHandle(nodeMeta.h);
+        return false;
+    }
+
     std::unique_ptr<byte[]> buf;
     buf.reset(Node::decryptattr(cipher, nodeMeta.at.c_str(), nodeMeta.at.size()));
     if (!buf)
@@ -24319,6 +24483,37 @@ bool KeyManager::addPendingOutShare(handle sharehandle, std::string uid)
 
 bool KeyManager::addPendingInShare(std::string sharehandle, handle userHandle, std::string encrytedKey)
 {
+    handle nodeHandle = 0;
+    Base64::atob(sharehandle.c_str(), (byte*)&nodeHandle, MegaClient::NODEHANDLE);
+
+    switch (checkPendingInShareBinding(nodeHandle, userHandle))
+    {
+        case PendingInShareBinding::OWN_NODE:
+            // Keys for own nodes are never received from other users
+            LOG_err << "Discarding inshare key for node " << sharehandle << " from "
+                    << toHandle(userHandle) << ": node is in own tree";
+            return false;
+
+        case PendingInShareBinding::SENDER_MISMATCH:
+        {
+            // Do not let a user who has not shared the node replace the key sent by someone else
+            // (typically the sharer) while it is still pending.
+            auto it = mPendingInShares.find(sharehandle);
+            if (it != mPendingInShares.end() && it->second.first != userHandle)
+            {
+                LOG_warn << "Not replacing pending inshare key for node " << sharehandle << " from "
+                         << toHandle(it->second.first) << " with a key from "
+                         << toHandle(userHandle) << ": node not shared by the sender";
+                return false;
+            }
+            break;
+        }
+
+        case PendingInShareBinding::VALID:
+        case PendingInShareBinding::UNKNOWN:
+            break;
+    }
+
     mPendingInShares[sharehandle] = pair<handle, string>(userHandle, encrytedKey);
     return true;
 }
@@ -24610,7 +24805,6 @@ void KeyManager::propagateKeysForNestedShares(handle promotedNodeHandle,
 bool KeyManager::promotePendingShares()
 {
     bool attributeUpdated = false;
-    bool newshares = false;
     std::vector<std::string> keysToDelete;
 
     for (const auto& [nodehandle, newShareeUIDList]: mPendingOutShares)
@@ -24648,6 +24842,57 @@ bool KeyManager::promotePendingShares()
         keysToDelete.clear();
     }
 
+    if (promotePendingInShares())
+    {
+        attributeUpdated = true;
+    }
+
+    return attributeUpdated;
+}
+
+KeyManager::PendingInShareBinding KeyManager::checkPendingInShareBinding(handle nodeHandle,
+                                                                         handle sender)
+{
+    std::shared_ptr<Node> node =
+        mClient.mNodeManager.getNodeByHandle(NodeHandle().set6byte(nodeHandle));
+    if (!node)
+    {
+        // The node may arrive later (e.g. the key was received before the node itself)
+        return PendingInShareBinding::UNKNOWN;
+    }
+
+    // Share keys for our own nodes are never received from other users
+    if (mClient.checkaccess(node.get(), OWNERPRELOGIN))
+    {
+        return PendingInShareBinding::OWN_NODE;
+    }
+
+    // Only the user who shared the (nearest) inshare with us can send keys for nodes within it.
+    // This covers inshare roots, nested inshares and keys propagated for nested shares (see
+    // propagateKeysForNestedShares()).
+    for (const Node* p = node.get(); p; p = p->parent.get())
+    {
+        if (p->inshare)
+        {
+            if (!p->inshare->user)
+            {
+                return PendingInShareBinding::UNKNOWN;
+            }
+            return p->inshare->user->userhandle == sender ? PendingInShareBinding::VALID :
+                                                            PendingInShareBinding::SENDER_MISMATCH;
+        }
+    }
+
+    // Not in own tree and no inshare in the ancestry: the inshare has not been merged yet
+    return PendingInShareBinding::UNKNOWN;
+}
+
+bool KeyManager::promotePendingInShares()
+{
+    bool attributeUpdated = false;
+    bool newshares = false;
+    std::vector<std::string> keysToDelete;
+
     for (const auto& it : mPendingInShares)
     {
         handle nodeHandle = 0;
@@ -24655,6 +24900,34 @@ bool KeyManager::promotePendingShares()
 
         handle userHandle = it.second.first;
         std::string encryptedShareKey = it.second.second;
+
+        // Make sure the key is bound to a node that the sender has actually shared with us.
+        switch (checkPendingInShareBinding(nodeHandle, userHandle))
+        {
+            case PendingInShareBinding::VALID:
+                break;
+
+            case PendingInShareBinding::OWN_NODE:
+                LOG_err << "Discarding pending inshare key for node " << toNodeHandle(nodeHandle)
+                        << " from " << toHandle(userHandle) << ": node is in own tree";
+                keysToDelete.push_back(it.first);
+                attributeUpdated = true;
+                continue;
+
+            case PendingInShareBinding::SENDER_MISMATCH:
+                // Not applied, but not discarded either: it cannot be ruled out that the key
+                // becomes valid later (e.g. local tree not up to date, nested shares involving
+                // other accounts). It is replaced if the sharer sends a key for the same node.
+                LOG_debug << "Skipping pending inshare key for node " << toNodeHandle(nodeHandle)
+                          << " from " << toHandle(userHandle) << ": node not shared by the sender";
+                continue;
+
+            case PendingInShareBinding::UNKNOWN:
+                LOG_verbose << "Keeping pending inshare key for node " << toNodeHandle(nodeHandle)
+                            << " from " << toHandle(userHandle)
+                            << ": node or its share not available yet";
+                continue;
+        }
 
         auto skit = mShareKeys.find(nodeHandle);
         if (!verificationRequired(userHandle))
@@ -24768,6 +25041,13 @@ bool KeyManager::isUnverifiedInShare(handle nodeHandle, handle userHandle)
     return false;
 }
 
+bool KeyManager::takePendingInSharesPromotionRequest()
+{
+    bool requested = mPendingInSharesPromotionRequested;
+    mPendingInSharesPromotionRequested = false;
+    return requested;
+}
+
 void KeyManager::loadShareKeys()
 {
     for (const auto& it : mShareKeys)
@@ -24778,6 +25058,13 @@ void KeyManager::loadShareKeys()
         std::shared_ptr<Node> n = mClient.nodebyhandle(sharehandle);
         if (n && !n->sharekey)
         {
+            // Do not set the share key on own nodes that are not shared (no outshares, pending
+            // outshares or folder links).
+            if (!n->isShared() && mClient.checkaccess(n.get(), OWNERPRELOGIN))
+            {
+                continue;
+            }
+
             std::unique_ptr<NewShare> newShare(new NewShare(sharehandle, n->inshare ? 0 : -1,
                                                      UNDEF, ACCESS_UNKNOWN,
                                                      0, (byte *)shareKey.data()));
@@ -24834,6 +25121,7 @@ void KeyManager::reset()
     mPostRegistration = false;
     nextQueue.clear();
     activeQueue.clear();
+    mPendingInSharesPromotionRequested = false;
 }
 
 string KeyManager::toString() const
@@ -25612,7 +25900,8 @@ string KeyManager::computeSymmetricKey(handle user)
     if (!attribute || !attribute->isValid())
     {
         LOG_warn << "Unable to generate symmetric key. Public key not cached.";
-        if (mClient.statecurrent && mClient.mAuthRingsTemp.find(ATTR_CU25519_PUBK) == mClient.mAuthRingsTemp.end())
+        if (mClient.statecurrent &&
+            mClient.mAuthRingsTemp.find(ATTR_AUTHCU255) == mClient.mAuthRingsTemp.end())
         {
             // if statecurrent=true -> contact keys should have been fetched
             // if no temporal authring for Cu25519 -> contact keys should be in cache
@@ -25620,6 +25909,16 @@ string KeyManager::computeSymmetricKey(handle user)
             assert(false);
             mClient.sendevent(99464, "KeyMgr / Ed/Cu retrieval failed");
         }
+        return std::string();
+    }
+
+    // The authring check and the key used must agree: a cached key that replaced the
+    // signature-verified one is not used until its own signature is verified.
+    if (!isCachedCu25519Verified(user, attribute->value()))
+    {
+        LOG_warn << "Unable to generate symmetric key for " << toHandle(user)
+                 << ": cached Cu25519 key is not the signature-verified one";
+
         return std::string();
     }
 
@@ -25643,6 +25942,14 @@ string KeyManager::computeSymmetricKey(handle user)
 
     sharedKey.resize(CryptoPP::AES::BLOCKSIZE);
     return sharedKey;
+}
+
+bool KeyManager::isCachedCu25519Verified(handle user, const std::string& pubKey) const
+{
+    auto it = mClient.mAuthRings.find(ATTR_AUTHCU255);
+    return it != mClient.mAuthRings.end() &&
+           it->second.getAuthMethod(user) == AUTH_METHOD_SIGNATURE &&
+           it->second.getFingerprint(user) == AuthRing::fingerprint(pubKey);
 }
 
 bool KeyManager::decodeRSAKey()

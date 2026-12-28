@@ -2453,8 +2453,7 @@ ScanResult AndroidFileSystemAccess::directoryScan(const LocalPath& targetPath,
                lhs.fingerprint.size == rhs.fingerprint.size;
     };
 
-    // Where we store file information.
-    struct stat metadata;
+    struct stat targetStat;
 
     // Try and get information about the scan target.
     bool scanTarget_followSymLink = true; // Follow symlink for the parent directory, so we retrieve
@@ -2462,36 +2461,33 @@ ScanResult AndroidFileSystemAccess::directoryScan(const LocalPath& targetPath,
     std::shared_ptr<AndroidFileWrapper> targetWrapper =
         AndroidFileWrapper::getAndroidFileWrapper(targetPath, false, true);
     std::optional<std::string> uriPath = targetWrapper ? targetWrapper->getPath() : std::nullopt;
-    if (!uriPath.has_value() || stat(uriPath->c_str(), &metadata) == -1)
+    if (!uriPath.has_value() || stat(uriPath->c_str(), &targetStat) == -1)
     {
-        LOG_warn << "Failed to directoryScan: "
-                 << "Unable to stat(...) scan target: " << targetPath
+        LOG_warn << "Failed to directoryScan: " << "Unable to stat(...) scan target: " << targetPath
                  << ". Error code was: " << errno;
 
         return SCAN_INACCESSIBLE;
     }
 
     // Is the scan target a directory?
-    if (!S_ISDIR(metadata.st_mode))
+    if (!S_ISDIR(targetStat.st_mode))
     {
-        LOG_warn << "Failed to directoryScan: "
-                 << "Scan target is not a directory: " << targetPath;
+        LOG_warn << "Failed to directoryScan: " << "Scan target is not a directory: " << targetPath;
 
         return SCAN_INACCESSIBLE;
     }
 
     // Are we scanning the directory we think we are?
-    if (expectedFsid != (handle)metadata.st_ino)
+    if (expectedFsid != (handle)targetStat.st_ino)
     {
-        LOG_warn << "Failed to directoryScan: "
-                 << "Scan target mismatch on expected FSID: " << targetPath << " was "
-                 << expectedFsid << " now " << (handle)metadata.st_ino;
+        LOG_warn << "Failed to directoryScan: " << "Scan target mismatch on expected FSID: "
+                 << targetPath << " was " << expectedFsid << " now " << (handle)targetStat.st_ino;
 
         return SCAN_FSID_MISMATCH;
     }
 
     // What device is this directory on?
-    auto device = metadata.st_dev;
+    auto device = targetStat.st_dev;
 
     // Batch metadata retrieval — single JNI call regardless of directory size.
     auto childrenMetadata = targetWrapper->getChildrenWithMetadata();
@@ -2550,7 +2546,7 @@ ScanResult AndroidFileSystemAccess::directoryScan(const LocalPath& targetPath,
         }
 
         result.type = FILENODE;
-        result.fingerprint.size = metadata.st_size;
+        result.fingerprint.size = childStat.st_size;
 
         // Check if existing fingerprint can be reused (same inode, mtime, size).
         auto it = known.find(result.localname);
@@ -2565,12 +2561,20 @@ ScanResult AndroidFileSystemAccess::directoryScan(const LocalPath& targetPath,
         // 1-IPC-per-directory for the listing; only the per-file open is via SAF.
         // (The earlier PosixFileAccess::fopen() shortcut was removed because it
         // produced fingerprint/scan instability that stalled sync.)
+        // No updatelocalname(): nonblocking mode makes openf() close the descriptor fopen()
+        // holds and open the document again. ~AndroidFileAccess closes it at scope exit.
         LocalPath childUriPath = LocalPath::fromURIPath(childMeta.uri);
         AndroidFileAccess fAccess(nullptr);
-        fAccess.updatelocalname(childUriPath, true);
         if (!fAccess.fopen(childUriPath, OPEN_RDONLY, FSLogging::logOnError))
         {
             LOG_warn << "directoryScan: unable to open for fingerprinting: " << childMeta.name;
+            continue;
+        }
+
+        if (fAccess.type != FILENODE)
+        {
+            LOG_warn << "directoryScan: not a file anymore, skipping fingerprint: "
+                     << childMeta.name << " (type=" << fAccess.type << ")";
             continue;
         }
         result.fingerprint.genfingerprint(&fAccess);
