@@ -125,8 +125,11 @@ try
     auto& dispatcher = platform::dispatcher(*filesystem);
     std::wstring path_;
 
-    if (auto status = normalizePath("canDelete", path, path_); !NT_SUCCESS(status))
-        return status;
+    // The path's only used for logging here and there's nothing to reject if
+    // it can't be normalized: it was accepted when the file was opened. Treat
+    // it as if it weren't provided, as cleanup(...) does below.
+    if (!NT_SUCCESS(normalizePath("canDelete", path, path_)))
+        path_.clear();
 
     FUSEDebugF("canDelete: context: %p, path: %s", context, fromWideString(path_).c_str());
 
